@@ -228,6 +228,17 @@ impl StatBox {
         }
     }
 
+    /// Shift+Page Up/Down: moves the selection by as many players as the box
+    /// shows, as SubSpace 1.35 does, stopping at either end. Hidden, the box
+    /// comes back; in the Frequency view this is the same as Page Up/Down.
+    pub fn page(&mut self, down: bool) {
+        match self.view {
+            View::Hidden | View::Frequency => self.move_selection(down),
+            _ if down => self.selected += self.rows,
+            _ => self.selected = self.selected.saturating_sub(self.rows),
+        }
+    }
+
     /// Esc then PgDn (`grow`) or PgUp: one row more or fewer, between
     /// [`MIN_ROWS`] and what the screen has room for. The box can be hidden while
     /// it is sized; the size is kept for when it comes back.
@@ -747,6 +758,44 @@ mod tests {
         assert_eq!(sb.selected(), Some(0));
         sb.cycle();
         assert_eq!(sb.ticked_team_member(), None);
+    }
+
+    /// Shift+PgUp/PgDn move the tick a whole box at a time, and stop at the
+    /// ends of the list.
+    #[test]
+    fn shift_pages_through_the_list() {
+        let ps: Vec<Entry> = (0..30)
+            .map(|i| p(i, &format!("p{i:02}"), 0, 0, 0, 0))
+            .collect();
+        let mut sb = StatBox::default();
+        sb.fit(480.0);
+        for _ in 0..3 {
+            sb.resize(false);
+        }
+        assert_eq!(sb.rows, 10);
+        sb.page(true);
+        let shown = names(&sb.layout(0, &ps).unwrap());
+        assert_eq!(sb.selected(), Some(10));
+        assert_eq!(shown.first().map(String::as_str), Some("p01"));
+        assert_eq!(shown.last().map(String::as_str), Some("p10"));
+        sb.page(true);
+        sb.page(true);
+        sb.layout(0, &ps);
+        assert_eq!(sb.selected(), Some(29), "the last player");
+        sb.page(false);
+        sb.layout(0, &ps);
+        assert_eq!(sb.selected(), Some(19));
+        sb.page(false);
+        sb.page(false);
+        sb.layout(0, &ps);
+        assert_eq!(sb.selected(), Some(0), "the first player");
+        // Hidden, it brings the box back, as PgUp/PgDn do.
+        let mut sb = StatBox {
+            view: View::Hidden,
+            ..Default::default()
+        };
+        sb.page(true);
+        assert_eq!(sb.view, View::Names);
     }
 
     #[test]

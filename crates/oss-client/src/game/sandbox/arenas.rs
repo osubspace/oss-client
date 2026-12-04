@@ -173,7 +173,16 @@ impl Sandbox {
         // The same keys reach the game as actions too; while the list is up,
         // Page Up and Page Down are its and not the stat box's, and Esc closes
         // the list rather than opening the menu.
-        edges.retain(|e| !matches!(e, Action::StatBoxUp | Action::StatBoxDown | Action::Menu));
+        edges.retain(|e| {
+            !matches!(
+                e,
+                Action::StatBoxUp
+                    | Action::StatBoxDown
+                    | Action::StatBoxPageUp
+                    | Action::StatBoxPageDown
+                    | Action::Menu
+            )
+        });
         if go {
             self.go_to_chosen_arena();
         }

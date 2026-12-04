@@ -1116,8 +1116,17 @@ impl Sandbox {
                         net.flush();
                     }
                 }
-                Action::StatBoxUp => self.statbox.move_selection(false),
-                Action::StatBoxDown => self.statbox.move_selection(true),
+                // A settings file written before the page keys existed binds
+                // PgUp and PgDn with any modifier, so Shift+PgUp can arrive as
+                // both; the page is what was meant.
+                Action::StatBoxUp if !edges.contains(&Action::StatBoxPageUp) => {
+                    self.statbox.move_selection(false)
+                }
+                Action::StatBoxDown if !edges.contains(&Action::StatBoxPageDown) => {
+                    self.statbox.move_selection(true)
+                }
+                Action::StatBoxPageUp => self.statbox.page(false),
+                Action::StatBoxPageDown => self.statbox.page(true),
                 Action::ZoomIn => self.scale = (self.scale + 1).min(8),
                 Action::ZoomOut => self.scale = self.scale.saturating_sub(1).max(1),
                 _ => {}
