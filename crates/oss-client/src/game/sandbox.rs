@@ -821,6 +821,14 @@ impl Sandbox {
         }
         ticks += self.run_ticks(Some(input), &mut edges, MAX_TICKS_PER_FRAME);
         self.send_position_if_due();
+        // The report leaves now, with any shots the ticks queued, as the original
+        // client hands a position packet to the socket as it builds it (nullspace
+        // `SendPositionPacket`, MIT). Until this they left only through the flush
+        // at the end of `check_flags`, which returns before it while flags are
+        // hidden (the first seconds in an arena), so they waited for the next frame.
+        if let Some(net) = self.net.as_mut() {
+            net.flush();
+        }
         self.check_flags();
         if self.world.tick / 100 != (self.world.tick.wrapping_sub(ticks)) / 100 {
             let me = self.me();
