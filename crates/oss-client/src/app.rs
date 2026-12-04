@@ -2174,6 +2174,11 @@ fn form_frame(
         choice = None;
         from_command_line = false;
     }
+    // Where the password about to go came from -- never the password, nor
+    // its length -- so a log of refusals says which password each one was.
+    if matches!(choice, Some(Choice::Connect(_))) {
+        log::info!("login password: {}", login.password_source());
+    }
     // Unticking Remember deletes the saved password. Done last in the frame,
     // whatever else it chose -- a Play in the same frame included, after which
     // this screen would not run again -- and before the store can next be
@@ -4673,6 +4678,91 @@ mod saved_password_on_the_form {
             f.login.password.is_empty(),
             "a typed one cleared stays so too"
         );
+    }
+
+    /// Cleared, the box never gets the saved password back behind the
+    /// player's back, so Enter -- pressed at once, after a pause, or again
+    /// and again -- never sends it. And the saved password sent untouched and
+    /// refused as wrong is deleted however it came into the box: filled when
+    /// the form opened, filled again when the zone was picked again, or back
+    /// with the form after a login that timed out.
+    #[test]
+    fn a_cleared_box_never_sends_the_saved_password_and_a_refused_one_is_deleted() {
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        f.frame(&[backspace()]);
+        for wait in [0, 100, 500, 1000, 3000] {
+            f.idle(wait);
+            match f.frame(&[enter()]) {
+                Some(Choice::Connect(o)) => panic!("sent {:?} after {wait} ms", o.password),
+                _ => assert!(f.login.password.is_empty(), "after {wait} ms"),
+            }
+        }
+
+        type Fill = fn(&mut Form);
+        let ways: [(&str, Fill); 3] = [
+            ("filled as the form opened", |f| f.filled()),
+            ("filled again as the zone was picked again", |f| {
+                f.filled();
+                f.frame(&[backspace()]);
+                f.idle(1000);
+                f.walk_to_zone_b();
+                f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
+                f.frame(&[]);
+                f.filled();
+            }),
+            ("back with the form after a timeout", |f| {
+                f.filled();
+                assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+                f.back(None);
+            }),
+        ];
+        for (how, fill) in ways {
+            let (mut f, mem) = Form::with_both();
+            fill(&mut f);
+            assert_eq!(f.login.password_source(), "saved, untouched", "{how}");
+            assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()), "{how}");
+            f.back(WRONG);
+            f.frame(&[]);
+            assert!(gone_from(&mem, &account("Pilot", A)), "{how}: deleted");
+        }
+    }
+
+    /// The log line at Play says where the password came from, and never
+    /// what it is.
+    #[test]
+    fn where_the_password_came_from() {
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        assert_eq!(f.login.password_source(), "saved, untouched");
+        f.type_text("x");
+        assert_eq!(f.login.password_source(), "typed");
+        assert_eq!(f.play(&[enter()]), (A.into(), "x".into()));
+        f.back(None);
+        assert_eq!(f.login.password_source(), "typed", "back with the form");
+
+        // Typed before the name was filled in.
+        let mut f = Form::new(Arc::new(MemoryStore::default()));
+        f.login.name.clear();
+        f.type_text("early1");
+        f.login.name = "Pilot".into();
+        assert_eq!(f.login.password_source(), "typed");
+
+        // Given on the command line.
+        let mut base = Login::default().into_base();
+        base.password = "FromCli1".into();
+        base.name = "Pilot".into();
+        base.server = A.into();
+        let login = Login::load(None, None, Box::new(base));
+        assert_eq!(login.password_source(), "from the command line");
+
+        // Saved by an older build, longer than a login can carry.
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&account("Pilot", A), &"x".repeat(40))
+            .expect("saved");
+        let mut f = Form::new(mem);
+        f.until(|l| l.recalled.is_some());
+        assert_eq!(f.login.password_source(), "saved, shortened to fit the box");
     }
 
     /// A key takes back a waiting Play: the store answering afterwards does

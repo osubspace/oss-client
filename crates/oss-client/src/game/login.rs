@@ -491,6 +491,32 @@ impl Login {
             .then(|| oss_credstore::account(&self.name, &self.server))
     }
 
+    /// Where the password in the box came from, for the log line at Play:
+    /// never the password, nor how long it is.
+    ///
+    /// * `saved, untouched` -- exactly the saved one the store put there; a
+    ///   wrong-password refusal of it deletes it.
+    /// * `typed` -- a key has gone into the box for this name and zone, or
+    ///   it was typed before they were filled in.
+    /// * `saved, shortened to fit the box` -- the saved one, longer than a
+    ///   login can carry (from an older build), so cut; not deleted on a
+    ///   refusal, since what was refused is not what was saved.
+    /// * `from the command line` -- given with `--password`, untouched.
+    pub fn password_source(&self) -> &'static str {
+        let who = self.account();
+        if self.saved_in_box {
+            "saved, untouched"
+        } else if who.is_some() && self.typed_for == who {
+            "typed"
+        } else if who.is_some() && self.recalled == who && self.offered == who {
+            "saved, shortened to fit the box"
+        } else if who.is_some() && self.recalled == who {
+            "from the command line"
+        } else {
+            "typed"
+        }
+    }
+
     /// The form coming back after a login made from it, refused, cancelled,
     /// timed out or after the game; `wrong_password` when the zone refused it
     /// as a wrong password.
