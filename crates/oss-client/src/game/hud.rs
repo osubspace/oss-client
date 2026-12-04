@@ -32,6 +32,7 @@ pub fn draw(s: &mut Sandbox, c: &Canvas, r: &mut Renderer) {
     }
     draw_radar(s, c, r);
     draw_messages(s, c, r);
+    s.draw_safety(c, r);
 }
 
 /// Top of the item icon columns.
