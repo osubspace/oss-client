@@ -1059,11 +1059,6 @@ impl Sandbox {
         let strokes = kept.as_slice();
         if edges.contains(&Action::Menu) {
             self.menu = !self.menu;
-            // Continuum shows the whole chat buffer while the menu is open
-            // (nullspace `Game.cpp`); leaving it puts the log back at the newest.
-            if !self.menu {
-                self.chat.scroll_to_bottom();
-            }
             edges.clear();
             return;
         }
@@ -1127,8 +1122,17 @@ impl Sandbox {
                         net.flush();
                     }
                 }
-                Action::StatBoxUp => self.statbox.move_selection(false),
-                Action::StatBoxDown => self.statbox.move_selection(true),
+                // A settings file written before the page keys existed binds
+                // PgUp and PgDn with any modifier, so Shift+PgUp can arrive as
+                // both; the page is what was meant.
+                Action::StatBoxUp if !edges.contains(&Action::StatBoxPageUp) => {
+                    self.statbox.move_selection(false)
+                }
+                Action::StatBoxDown if !edges.contains(&Action::StatBoxPageDown) => {
+                    self.statbox.move_selection(true)
+                }
+                Action::StatBoxPageUp => self.statbox.page(false),
+                Action::StatBoxPageDown => self.statbox.page(true),
                 Action::ZoomIn => self.scale = (self.scale + 1).min(8),
                 Action::ZoomOut => self.scale = self.scale.saturating_sub(1).max(1),
                 _ => {}
@@ -1179,6 +1183,7 @@ impl Sandbox {
                 .statbox
                 .selected()
                 .filter(|&pid| pid != self.me_id as i16),
+            team: self.statbox.ticked_team_member(),
             last_private: self.chat.last_private(),
             squad: &me_squad,
         };
@@ -2190,7 +2195,7 @@ impl Sandbox {
         self.crowned.clear();
         self.crown_deadline = None;
         self.effects.clear();
-        self.statbox = StatBox::default();
+        self.statbox.new_arena();
         self.last_killed = None;
         self.last_killer = None;
     }
@@ -2733,6 +2738,7 @@ impl Sandbox {
 
     fn draw_statbox(&mut self, c: &Canvas, r: &mut Renderer) {
         let entries = self.statbox_entries();
+        self.statbox.fit(c.view_h);
         let Some(l) = self.statbox.layout(self.viewer_pid(), &entries) else {
             // Measured: with the player list closed Continuum puts reference 3 at the
             // screen origin, on top of reference 0, rather than leaving it where the

@@ -43,6 +43,10 @@ pub enum Action {
     StatBox,
     StatBoxUp,
     StatBoxDown,
+    /// Move the stat box selection a whole box up or down: Continuum's PrevPage
+    /// and NextPage.
+    StatBoxPageUp,
+    StatBoxPageDown,
     /// Hold to show the whole-map radar.
     BigRadar,
     /// Show the frame-rate line.
@@ -60,7 +64,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 33] = [
+    pub const ALL: [Action; 35] = [
         Action::Forward,
         Action::Backward,
         Action::Left,
@@ -86,6 +90,8 @@ impl Action {
         Action::StatBox,
         Action::StatBoxUp,
         Action::StatBoxDown,
+        Action::StatBoxPageUp,
+        Action::StatBoxPageDown,
         Action::BigRadar,
         Action::ShowFps,
         Action::ZoomIn,
@@ -124,6 +130,8 @@ impl Action {
             Action::StatBox => "statbox",
             Action::StatBoxUp => "statbox_up",
             Action::StatBoxDown => "statbox_down",
+            Action::StatBoxPageUp => "statbox_page_up",
+            Action::StatBoxPageDown => "statbox_page_down",
             Action::BigRadar => "big_radar",
             Action::ShowFps => "show_fps",
             Action::ZoomIn => "zoom_in",
@@ -197,8 +205,12 @@ impl Default for Bindings {
             (Action::Thor, K::F6, Any),
             (Action::Menu, K::Escape, Any),
             (Action::StatBox, K::F2, Any),
-            (Action::StatBoxUp, K::PageUp, Any),
-            (Action::StatBoxDown, K::PageDown, Any),
+            // With Shift, a whole box at a time: Continuum's default keys for
+            // PrevPage and NextPage, and what SubSpace 1.35 does with Shift held.
+            (Action::StatBoxUp, K::PageUp, None),
+            (Action::StatBoxDown, K::PageDown, None),
+            (Action::StatBoxPageUp, K::PageUp, Shift),
+            (Action::StatBoxPageDown, K::PageDown, Shift),
             (Action::BigRadar, K::AltLeft, Any),
             (Action::BigRadar, K::AltRight, Any),
             (Action::ShowFps, K::F12, Any),
@@ -1050,6 +1062,28 @@ impl InputState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A settings file saved before the page keys existed lists `statbox_up`
+    /// and `statbox_down` and nothing for the pages. It still gets Shift+PgUp and
+    /// Shift+PgDn, because the file is read over the default table.
+    #[test]
+    fn an_older_settings_file_still_pages_the_stat_box() {
+        let (cfg, warnings) =
+            crate::config::Config::parse("[keys]\nstatbox_up = PageUp\nstatbox_down = PageDown\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let shift = |key| Binding {
+            key,
+            mods: Mods::Shift,
+        };
+        assert_eq!(
+            cfg.bindings.get(Action::StatBoxPageUp),
+            &[shift(KeyCode::PageUp)]
+        );
+        assert_eq!(
+            cfg.bindings.get(Action::StatBoxPageDown),
+            &[shift(KeyCode::PageDown)]
+        );
+    }
 
     #[test]
     fn a_key_is_the_chat_line_s_only_once_there_is_a_line() {

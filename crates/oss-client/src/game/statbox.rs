@@ -6,6 +6,12 @@
 //! F7 attaches to as a turret. Layout follows Continuum's: an 8×12 font, a
 //! header line with the player count, then one 12-pixel row per player. This module
 //! only lays the box out; drawing is in [`super::sandbox`].
+//!
+//! With the menu up, Page Up and Page Down size the box instead: one row fewer or
+//! one more, from a single row up to a third of the screen's height, starting at
+//! twenty. That is SubSpace 1.35's "PgUp/PgDn = Adjust stat box", and nullspace's
+//! `StatBox::OnAction` (`StatBox.cpp:72-96`), whose sliding view starts at twenty
+//! rows and never goes below one (`StatBox.cpp:62-63`, `StatBox.h:40-50`).
 
 use super::view::color;
 
@@ -15,8 +21,12 @@ const HEADER_HEIGHT: f32 = 14.0;
 /// Room for the selection/spectator marker before each name.
 const MARKER_WIDTH: f32 = 8.0;
 const ROW: f32 = 12.0;
-/// Rows shown at once.
-const ROWS: usize = 20;
+/// Rows shown at once until Esc then PgUp/PgDn says otherwise: SubSpace 1.35's
+/// default, and nullspace's (`StatBox.cpp:63`).
+pub const DEFAULT_ROWS: usize = 20;
+/// The fewest rows Esc then PgUp leaves: one, in SubSpace 1.35 and in nullspace
+/// (`SlidingView::Decrement`, `StatBox.h:47-50`).
+pub const MIN_ROWS: usize = 1;
 /// Names are cut to this many characters.
 const NAME_CHARS: usize = 12;
 
@@ -147,7 +157,7 @@ fn digits(n: i64) -> f32 {
     n.to_string().len() as f32
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct StatBox {
     pub view: View,
     /// Index into the sorted list.
@@ -156,6 +166,43 @@ pub struct StatBox {
     top: usize,
     /// Player at the selection, from the last layout.
     selected_pid: Option<i16>,
+    /// Rows the player has asked for with Esc then PgUp/PgDn.
+    rows: usize,
+    /// Most rows the screen has room for, from [`StatBox::fit`]. The box shows
+    /// the smaller of the two, so a screen that is small for a moment (a change
+    /// of pixel scale, a window dragged smaller) does not lose the size asked for.
+    max_rows: usize,
+    /// The Frequency view's tick, which is on a team.
+    team: TeamTick,
+}
+
+/// The Frequency view lists teams, and PgUp/PgDn move a tick of its own through
+/// them, as SubSpace 1.35 does; the player tick stays where it was.
+#[derive(Debug, Clone, Copy, Default)]
+struct TeamTick {
+    /// Row of the ticked team, in the view's order.
+    index: usize,
+    /// First team row shown.
+    top: usize,
+    /// The ticked team's number, so the tick stays with that team as others come
+    /// and go. `None` straight after PgUp/PgDn, when `index` decides.
+    freq: Option<i16>,
+    /// A player on the ticked team: a `"` message sent from this view goes to it.
+    member: Option<i16>,
+}
+
+impl Default for StatBox {
+    fn default() -> Self {
+        Self {
+            view: View::default(),
+            selected: 0,
+            top: 0,
+            selected_pid: None,
+            rows: DEFAULT_ROWS,
+            max_rows: usize::MAX,
+            team: TeamTick::default(),
+        }
+    }
 }
 
 impl StatBox {
@@ -164,20 +211,81 @@ impl StatBox {
         self.view = self.view.next();
     }
 
-    /// Page Up/Down: moves the selection; shows the box if hidden.
+    /// Page Up/Down: moves the selection; shows the box if hidden. In the
+    /// Frequency view, which lists teams rather than players, they move the team
+    /// tick instead, as SubSpace 1.35 does.
     pub fn move_selection(&mut self, down: bool) {
-        if self.view == View::Hidden {
-            self.view = View::Names;
-        } else if down {
-            self.selected += 1;
-        } else {
-            self.selected = self.selected.saturating_sub(1);
+        match self.view {
+            View::Hidden => self.view = View::Names,
+            View::Frequency => {
+                self.team.freq = None;
+                if down {
+                    self.team.index += 1;
+                } else {
+                    self.team.index = self.team.index.saturating_sub(1);
+                }
+            }
+            _ if down => self.selected += 1,
+            _ => self.selected = self.selected.saturating_sub(1),
         }
+    }
+
+    /// Shift+Page Up/Down: moves the selection by as many players as the box
+    /// shows, as SubSpace 1.35 does, stopping at either end. Hidden, the box
+    /// comes back; in the Frequency view this is the same as Page Up/Down.
+    pub fn page(&mut self, down: bool) {
+        match self.view {
+            View::Hidden | View::Frequency => self.move_selection(down),
+            _ if down => self.selected += self.shown(),
+            _ => self.selected = self.selected.saturating_sub(self.shown()),
+        }
+    }
+
+    /// Esc then PgDn (`grow`) or PgUp: one row more or fewer, between
+    /// [`MIN_ROWS`] and what the screen has room for. The box can be hidden while
+    /// it is sized; the size is kept for when it comes back.
+    pub fn resize(&mut self, grow: bool) {
+        let shown = self.shown();
+        self.rows = if grow {
+            (shown + 1).min(self.max_rows)
+        } else {
+            shown.saturating_sub(1).max(MIN_ROWS)
+        };
+    }
+
+    /// Rows shown at once: what was asked for, as far as the screen allows.
+    fn shown(&self) -> usize {
+        self.rows.min(self.max_rows)
+    }
+
+    /// The screen is `view_h` game pixels high. The box may take a third of it,
+    /// counted in 12-pixel rows, which is SubSpace 1.35's limit: 13 rows at
+    /// 640×480, 21 at 1024×768. A box bigger than that is shown cut down to it.
+    pub fn fit(&mut self, view_h: f32) {
+        self.max_rows = ((view_h.max(0.0) / (3.0 * ROW)) as usize).max(MIN_ROWS);
+    }
+
+    /// A new arena: a fresh list, in the size the player gave the box.
+    pub fn new_arena(&mut self) {
+        *self = StatBox {
+            rows: self.rows,
+            max_rows: self.max_rows,
+            ..StatBox::default()
+        };
     }
 
     /// The selected player, as of the last layout.
     pub fn selected(&self) -> Option<i16> {
         self.selected_pid
+    }
+
+    /// In the Frequency view, a player on the ticked team, as of the last layout:
+    /// SubSpace 1.35 sends a `"` message typed there to that team. `None` in the
+    /// other views, where the player tick decides.
+    pub fn ticked_team_member(&self) -> Option<i16> {
+        (self.view == View::Frequency)
+            .then_some(self.team.member)
+            .flatten()
     }
 
     /// Sorts `players` for the current view and lays the box out. `me` is your
@@ -193,10 +301,10 @@ impl StatBox {
         self.selected_pid = order.get(self.selected).map(|e| e.pid);
         if self.selected < self.top {
             self.top = self.selected;
-        } else if self.selected >= self.top + ROWS {
-            self.top = self.selected + 1 - ROWS;
+        } else if self.selected >= self.top + self.shown() {
+            self.top = self.selected + 1 - self.shown();
         }
-        self.top = self.top.min(order.len().saturating_sub(ROWS));
+        self.top = self.top.min(order.len().saturating_sub(self.shown()));
         let mut l = Layout::default();
         let count = players.len().to_string();
         let width = match self.view {
@@ -231,7 +339,7 @@ impl StatBox {
                 self.full(&mut l, &order, my_freq, &count);
                 452.0
             }
-            View::Frequency => frequency(&mut l, &order, my_freq, self.selected_pid),
+            View::Frequency => frequency(&mut l, &order, my_freq, self.shown(), &mut self.team),
             View::Hidden => unreachable!(),
         };
         let bottom = l
@@ -256,7 +364,7 @@ impl StatBox {
             .iter()
             .enumerate()
             .skip(self.top)
-            .take(ROWS)
+            .take(self.shown())
             .enumerate()
         {
             let y = BORDER + HEADER_HEIGHT + 1.0 + row as f32 * ROW;
@@ -271,7 +379,7 @@ impl StatBox {
         let mut lines = 0;
         let mut previous: Option<i16> = order.get(self.top.wrapping_sub(1)).map(|e| e.freq);
         for (i, e) in order.iter().enumerate().skip(self.top) {
-            if lines >= ROWS {
+            if lines >= self.shown() {
                 break;
             }
             if previous != Some(e.freq) {
@@ -293,7 +401,7 @@ impl StatBox {
                 previous = Some(e.freq);
                 y += ROW;
                 lines += 1;
-                if lines >= ROWS {
+                if lines >= self.shown() {
                     break;
                 }
             }
@@ -352,8 +460,15 @@ fn points_width(players: &[Entry]) -> f32 {
     (digits(max) * 8.0).max(8.0)
 }
 
-/// Frequency: one row per team with summed points, wins, losses and flags.
-fn frequency(l: &mut Layout, order: &[&Entry], my_freq: i16, selected: Option<i16>) -> f32 {
+/// Frequency: one row per team with summed points, wins, losses and flags, at most
+/// `rows` of them, scrolled to keep the team tick in view.
+fn frequency(
+    l: &mut Layout,
+    order: &[&Entry],
+    my_freq: i16,
+    rows: usize,
+    tick: &mut TeamTick,
+) -> f32 {
     let mut teams: Vec<(i16, i64, i64, i64, i64)> = Vec::new();
     for e in order {
         match teams.iter_mut().find(|t| t.0 == e.freq) {
@@ -384,9 +499,25 @@ fn frequency(l: &mut Layout, order: &[&Entry], my_freq: i16, selected: Option<i1
     l.text(win_x, y0, Align::Right, color::GREEN, "Win");
     l.text(lose_x, y0, Align::Right, color::GREEN, "Lose");
     l.text(width, y0, Align::Right, color::GREEN, "Flag");
-    let selected_freq =
-        selected.and_then(|pid| order.iter().find(|e| e.pid == pid).map(|e| e.freq));
-    for (row, &(freq, points, wins, losses, flags)) in teams.iter().take(ROWS).enumerate() {
+    // The tick follows its team if the list has moved under it, stays on the
+    // list, and the box scrolls no further than it needs to to show it.
+    if let Some(i) = tick.freq.and_then(|f| teams.iter().position(|t| t.0 == f)) {
+        tick.index = i;
+    }
+    tick.index = tick.index.min(teams.len().saturating_sub(1));
+    let shown = rows.min(teams.len());
+    tick.top = tick.top.min(tick.index);
+    tick.top = tick.top.min(teams.len() - shown);
+    if tick.index >= tick.top + shown {
+        tick.top = tick.index + 1 - shown;
+    }
+    tick.freq = teams.get(tick.index).map(|t| t.0);
+    tick.member = tick
+        .freq
+        .and_then(|f| order.iter().find(|e| e.freq == f).map(|e| e.pid));
+    for (row, &(freq, points, wins, losses, flags)) in
+        teams.iter().skip(tick.top).take(shown).enumerate()
+    {
         let y = BORDER + HEADER_HEIGHT + 1.0 + row as f32 * ROW;
         let c = row_color(freq == my_freq);
         l.text(freq_x, y, Align::Right, c, format!("{freq:4}"));
@@ -394,7 +525,7 @@ fn frequency(l: &mut Layout, order: &[&Entry], my_freq: i16, selected: Option<i1
         l.text(win_x, y, Align::Right, c, wins.to_string());
         l.text(lose_x, y, Align::Right, c, losses.to_string());
         l.text(width, y, Align::Right, c, flags.to_string());
-        if selected_freq == Some(freq) {
+        if tick.freq == Some(freq) {
             l.markers.push((BORDER, y + 3.0, Marker::Selected));
         }
     }
@@ -517,7 +648,7 @@ mod tests {
         let l = sb.layout(0, &ps).unwrap();
         assert_eq!(sb.selected(), Some(25));
         let shown = names(&l);
-        assert_eq!(shown.len(), ROWS);
+        assert_eq!(shown.len(), DEFAULT_ROWS);
         assert_eq!(shown.last().map(String::as_str), Some("p25"));
         assert_eq!(l.markers.len(), 1);
         for _ in 0..100 {
@@ -525,6 +656,173 @@ mod tests {
         }
         sb.layout(0, &ps);
         assert_eq!(sb.selected(), Some(29));
+    }
+
+    /// Esc then PgUp/PgDn: one row fewer or more, never below one and never more
+    /// than a third of the screen, and the list scrolls within whatever size the
+    /// box has.
+    #[test]
+    fn the_menu_keys_size_the_box() {
+        let ps: Vec<Entry> = (0..40)
+            .map(|i| p(i, &format!("p{i:02}"), 0, 0, 0, 0))
+            .collect();
+        let mut sb = StatBox::default();
+        // 1024x768: a third of 768 is 256 pixels, which is 21 rows of 12.
+        sb.fit(768.0);
+        assert_eq!(names(&sb.layout(0, &ps).unwrap()).len(), DEFAULT_ROWS);
+        for _ in 0..10 {
+            sb.resize(true);
+        }
+        assert_eq!(names(&sb.layout(0, &ps).unwrap()).len(), 21, "a third");
+        for _ in 0..30 {
+            sb.resize(false);
+        }
+        let l = sb.layout(0, &ps).unwrap();
+        assert_eq!(names(&l).len(), MIN_ROWS, "never below one row");
+        // The box is a header and one row high.
+        assert_eq!(l.rect.3, HEADER_HEIGHT + 2.0 + ROW);
+        sb.resize(true);
+        sb.resize(true);
+        // Three rows, and the tick still pulls the list along under it.
+        for _ in 0..10 {
+            sb.move_selection(true);
+        }
+        let shown = names(&sb.layout(0, &ps).unwrap());
+        assert_eq!(shown, ["p08", "p09", "p10"]);
+        // A smaller screen cuts the box down: 640x480 has room for 13.
+        let mut sb = StatBox::default();
+        sb.fit(480.0);
+        assert_eq!(names(&sb.layout(0, &ps).unwrap()).len(), 13);
+        sb.resize(true);
+        assert_eq!(names(&sb.layout(0, &ps).unwrap()).len(), 13);
+        // The size outlives a change of arena; the rest of the box does not.
+        sb.resize(false);
+        sb.cycle();
+        sb.new_arena();
+        assert_eq!(sb.view, View::default());
+        assert_eq!(names(&sb.layout(0, &ps).unwrap()).len(), 12);
+    }
+
+    /// A screen that is small for a moment -- Ctrl+= to a bigger pixel scale,
+    /// a window dragged smaller -- shows fewer rows, and the box comes back to
+    /// the size asked for when there is room again.
+    #[test]
+    fn a_small_screen_for_a_moment_keeps_the_size() {
+        let ps: Vec<Entry> = (0..40)
+            .map(|i| p(i, &format!("p{i:02}"), 0, 0, 0, 0))
+            .collect();
+        let mut sb = StatBox::default();
+        sb.fit(135.0);
+        assert_eq!(names(&sb.layout(0, &ps).unwrap()).len(), 3);
+        sb.fit(1080.0);
+        assert_eq!(names(&sb.layout(0, &ps).unwrap()).len(), DEFAULT_ROWS);
+        // Sizing while the cap holds it down steps from what is on screen, so
+        // the first PgUp is one row fewer, not one of several silent presses.
+        sb.fit(480.0);
+        sb.resize(false);
+        assert_eq!(names(&sb.layout(0, &ps).unwrap()).len(), 12);
+    }
+
+    /// In the Frequency view the list is of teams, and PgUp/PgDn move a tick
+    /// through them, scrolling the box to keep it in view; the player tick stays
+    /// put, and a `"` message goes to the ticked team.
+    #[test]
+    fn page_keys_tick_a_team_in_the_frequency_view() {
+        let ps: Vec<Entry> = (0..6).map(|i| p(i, &format!("p{i}"), i, 0, 0, 0)).collect();
+        let mut sb = StatBox {
+            view: View::Frequency,
+            ..Default::default()
+        };
+        sb.fit(480.0);
+        for _ in 0..9 {
+            sb.resize(false);
+        }
+        assert_eq!(sb.rows, 4);
+        let rows = |l: &Layout| -> Vec<String> {
+            l.texts
+                .iter()
+                .filter(|t| t.y > BORDER + HEADER_HEIGHT && t.x == 41.0 + BORDER)
+                .map(|t| t.text.trim().to_string())
+                .collect()
+        };
+        // The team the tick is on, by the row its marker is level with.
+        let ticked = |l: &Layout| -> String {
+            let (_, my, _) = l.markers[0];
+            let t = l
+                .texts
+                .iter()
+                .find(|t| t.y + 3.0 == my && t.x == 41.0 + BORDER);
+            t.unwrap().text.trim().to_string()
+        };
+        let l = sb.layout(0, &ps).unwrap();
+        assert_eq!(rows(&l), ["0", "1", "2", "3"]);
+        assert_eq!(ticked(&l), "0");
+        for _ in 0..4 {
+            sb.move_selection(true);
+        }
+        let l = sb.layout(0, &ps).unwrap();
+        assert_eq!(rows(&l), ["1", "2", "3", "4"]);
+        assert_eq!(ticked(&l), "4");
+        assert_eq!(sb.ticked_team_member(), Some(4));
+        // The tick stops at the last team.
+        for _ in 0..5 {
+            sb.move_selection(true);
+        }
+        let l = sb.layout(0, &ps).unwrap();
+        assert_eq!(rows(&l), ["2", "3", "4", "5"]);
+        assert_eq!(ticked(&l), "5");
+        // Up, and the box does not scroll until the tick reaches its top.
+        sb.move_selection(false);
+        sb.move_selection(false);
+        let l = sb.layout(0, &ps).unwrap();
+        assert_eq!(rows(&l), ["2", "3", "4", "5"]);
+        assert_eq!(ticked(&l), "3");
+        // The tick stays with its team when one above it leaves.
+        let fewer: Vec<Entry> = ps.iter().filter(|e| e.freq != 1).cloned().collect();
+        let l = sb.layout(0, &fewer).unwrap();
+        assert_eq!(ticked(&l), "3");
+        // The player tick did not move, and the other views have no team tick.
+        assert_eq!(sb.selected(), Some(0));
+        sb.cycle();
+        assert_eq!(sb.ticked_team_member(), None);
+    }
+
+    /// Shift+PgUp/PgDn move the tick a whole box at a time, and stop at the
+    /// ends of the list.
+    #[test]
+    fn shift_pages_through_the_list() {
+        let ps: Vec<Entry> = (0..30)
+            .map(|i| p(i, &format!("p{i:02}"), 0, 0, 0, 0))
+            .collect();
+        let mut sb = StatBox::default();
+        sb.fit(480.0);
+        for _ in 0..3 {
+            sb.resize(false);
+        }
+        assert_eq!(sb.rows, 10);
+        sb.page(true);
+        let shown = names(&sb.layout(0, &ps).unwrap());
+        assert_eq!(sb.selected(), Some(10));
+        assert_eq!(shown.first().map(String::as_str), Some("p01"));
+        assert_eq!(shown.last().map(String::as_str), Some("p10"));
+        sb.page(true);
+        sb.page(true);
+        sb.layout(0, &ps);
+        assert_eq!(sb.selected(), Some(29), "the last player");
+        sb.page(false);
+        sb.layout(0, &ps);
+        assert_eq!(sb.selected(), Some(19));
+        sb.page(false);
+        sb.page(false);
+        sb.layout(0, &ps);
+        assert_eq!(sb.selected(), Some(0), "the first player");
+        // Hidden, it brings the box back, as PgUp/PgDn do.
+        let mut sb = StatBox {
+            view: View::Hidden,
+            ..Default::default()
+        };
+        sb.page(true);
+        assert_eq!(sb.view, View::Names);
     }
 
     #[test]

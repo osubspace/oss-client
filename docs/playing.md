@@ -23,7 +23,7 @@ rather than "the keys".
 | Enter | Send what you have typed |
 | F1 | Help pages (F1 or Page Down turns the page, Page Up goes back, Esc closes). A zone that sends its own help pages, as some do inside their LVZ files, has them shown first, and this client's own page follows |
 | F2 | Cycle the stat box views |
-| Page Up / Page Down | Select a player in the stat box (and scroll the chat log while the menu is open) |
+| Page Up / Page Down | Select a player in the stat box; with Shift, a whole box at a time. In the stat box's Frequency view they pick a team instead, and a `"` message goes to that team |
 | F3 | Zone browser (on the login screen) |
 | F5 | Offline sandbox (on the login screen) |
 | F11 | Spectator mode on and off, as in Continuum (off goes back to the ship you last flew) |
@@ -36,7 +36,10 @@ B bombs, X mines, Y multifire. Every key and button is rebindable on the setting
 (Esc then O in the game, or F2 on the start-up screen; see [settings.md](settings.md)) or in
 the settings file.
 
-While the menu is open the whole chat log is on screen, and Page Up/Down scroll it.
+While the menu is open the whole chat log is on screen, and Page Up/Down make the player
+list a row shorter or longer: from one row up to a third of the screen's height, starting at
+twenty, as SubSpace's own menu has it ("PgUp/PgDn = Adjust stat box"). The menu stays up while
+you do it. Neither SubSpace nor Continuum scrolls the chat log back, and nor does this client.
 
 Esc then A, or typing `?arena`, shows the zone's arenas in a box at the top of the screen,
 yours first and marked `>`, each with how many are playing in it. Page Up and Page Down

@@ -8,6 +8,7 @@
 %Y ?quit          %WBack to the login screen
 %pOn the menu (Esc)
 %Y A              %WThe arena list: PgUp, PgDn and Enter
+%Y PgUp/PgDn      %WFewer or more rows in the player list
 %Y O              %WOptions: keys, sound, screen, macros
 %Y F              %WFrame rate and ping
 %pIn anything you send
