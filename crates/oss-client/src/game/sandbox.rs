@@ -39,6 +39,7 @@ mod arenas;
 mod commands;
 mod help;
 mod menu;
+mod safety;
 
 const TICK: Duration = Duration::from_millis(10);
 /// Most sim ticks run per frame before we give up catching up (e.g. after a stall).
@@ -172,6 +173,9 @@ pub struct Sandbox {
     /// to the front end rather than ending the program, and it waits until you have
     /// half your energy, so that quitting cannot dodge a death.
     leaving: bool,
+    /// `Misc:SafetyLimit`: hundredths left on a safe tile; zero or less is no
+    /// count running (see `sandbox/safety.rs`).
+    safety_left: i32,
     /// The wait is over: the app takes you back to the front end.
     pub leave: bool,
     /// The player chose Options in the menu; the app opens the settings window.
@@ -443,6 +447,7 @@ impl Sandbox {
             big_radar: false,
             fps: FpsCounter::default(),
             leaving: false,
+            safety_left: 0,
             leave: false,
             open_settings: false,
             screenshot_request: false,
@@ -820,6 +825,7 @@ impl Sandbox {
             self.leave = true;
         }
         ticks += self.run_ticks(Some(input), &mut edges, MAX_TICKS_PER_FRAME);
+        self.step_safety(ticks);
         self.send_position_if_due();
         self.check_flags();
         if self.world.tick / 100 != (self.world.tick.wrapping_sub(ticks)) / 100 {
@@ -2155,6 +2161,7 @@ impl Sandbox {
             self.attachments.len(),
         );
         self.arena_change = true;
+        self.safety_left = 0;
         let new_id = if self.is_replay() {
             self.me_id
         } else {
