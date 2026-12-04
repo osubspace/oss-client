@@ -49,6 +49,23 @@ const FALLBACK: [[f32; 4]; 5] = [
 ];
 
 /// Maps game pixels to physical pixels for one frame.
+///
+/// **Everything is rounded once, to the screen pixel, and the camera with it.**
+/// A world position becomes `round(x * scale)` screen pixels, less the camera's
+/// own `round(cam * scale)`; a sprite's size becomes `round(w * scale)`; and a
+/// sprite drawn by its centre is moved back by half its size *after* that
+/// rounding, as a whole number of screen pixels. So:
+///
+/// - your own ship, which the camera follows, sits on the same screen pixel
+///   whatever the scale, including the middle ones such as 1.25, where its half
+///   size is 22.5 screen pixels and rounding that with the position would move
+///   it a pixel back and forth;
+/// - a ship or a shot moves one screen pixel at a time, as the map does, rather
+///   than a whole game pixel (two screen pixels at scale 2) at a time;
+/// - something still on the map stays still against the map while you fly.
+///
+/// At scale 1 this is what both original clients do: whole pixels, the ship and
+/// the camera each rounded (nullspace `Game.cpp`, `PlayerManager.cpp`).
 pub struct Canvas {
     pub atlas: TextureId,
     pub white: Region,
@@ -97,8 +114,17 @@ impl Canvas {
 
     fn to_screen(&self, x: f32, y: f32) -> (f32, f32) {
         (
-            (x * self.scale).round() - self.cam_phys.0 + self.half.0,
-            (y * self.scale).round() - self.cam_phys.1 + self.half.1,
+            screen_edge(x, 0.0, self.scale, self.cam_phys.0, self.half.0),
+            screen_edge(y, 0.0, self.scale, self.cam_phys.1, self.half.1),
+        )
+    }
+
+    /// A sprite's size in screen pixels: whole, and the same wherever it is, so
+    /// nothing changes shape as it moves.
+    fn size_px(&self, region: Region) -> (f32, f32) {
+        (
+            (region.w as f32 * self.scale).round(),
+            (region.h as f32 * self.scale).round(),
         )
     }
 
@@ -118,15 +144,8 @@ impl Canvas {
             return;
         }
         let (px, py) = self.to_screen(x, y);
-        r.quad(
-            self.atlas,
-            region,
-            px,
-            py,
-            region.w as f32 * self.scale,
-            region.h as f32 * self.scale,
-            color,
-        );
+        let (w, h) = self.size_px(region);
+        r.quad(self.atlas, region, px, py, w, h, color);
     }
 
     /// Draws `region` of `texture` with its top-left at world pixel (x, y).
@@ -135,25 +154,33 @@ impl Canvas {
             return;
         }
         let (px, py) = self.to_screen(x, y);
-        r.quad(
-            texture,
-            region,
-            px,
-            py,
-            region.w as f32 * self.scale,
-            region.h as f32 * self.scale,
-            [1.0; 4],
-        );
+        let (w, h) = self.size_px(region);
+        r.quad(texture, region, px, py, w, h, [1.0; 4]);
     }
 
-    /// Draws `region` centred on world pixel (x, y).
+    /// Draws `region` centred on world position (x, y).
     pub fn world_centered(&self, r: &mut Renderer, region: Region, x: f32, y: f32) {
-        self.world(
-            r,
-            region,
-            (x - region.w as f32 / 2.0).round(),
-            (y - region.h as f32 / 2.0).round(),
-        );
+        self.world_centered_tint(r, region, x, y, [1.0; 4]);
+    }
+
+    /// Draws `region` centred on world position (x, y), tinted. The centre is
+    /// rounded to the screen pixel and the half size taken off after, in whole
+    /// screen pixels: see [`Canvas`].
+    pub fn world_centered_tint(
+        &self,
+        r: &mut Renderer,
+        region: Region,
+        x: f32,
+        y: f32,
+        color: [f32; 4],
+    ) {
+        if region.w == 0 {
+            return;
+        }
+        let (w, h) = self.size_px(region);
+        let px = screen_edge(x, w, self.scale, self.cam_phys.0, self.half.0);
+        let py = screen_edge(y, h, self.scale, self.cam_phys.1, self.half.1);
+        r.quad(self.atlas, region, px, py, w, h, color);
     }
 
     /// Draws `region` at UI position (game pixels from the top-left), optionally
@@ -186,15 +213,13 @@ impl Canvas {
         }
         let s = self.scale;
         let (w, h) = size.unwrap_or((region.w as f32, region.h as f32));
-        r.quad(
-            texture,
-            region,
-            (x * s).round(),
-            (y * s).round(),
-            (w * s).round(),
-            (h * s).round(),
-            color,
-        );
+        // Both edges rounded and the size taken between them, so that pieces
+        // laid edge to edge -- a panel's three one-pixel plies, a row of glyphs
+        // -- still meet at a middle scale, where rounding a position and a size
+        // apart leaves a gap or an overlap of a pixel.
+        let (x0, w) = ui_span(x, w, s);
+        let (y0, h) = ui_span(y, h, s);
+        r.quad(texture, region, x0, y0, w, h, color);
     }
 
     pub fn rect(&self, r: &mut Renderer, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
@@ -276,6 +301,25 @@ impl Canvas {
     pub fn text_right(&self, r: &mut Renderer, right: f32, y: f32, color: u32, s: &str) {
         self.text(r, right - s.chars().count() as f32 * 8.0, y, color, s);
     }
+}
+
+/// The screen pixel at which something `size_px` screen pixels across starts,
+/// when its centre is at world coordinate `at` (for `size_px` 0, where world
+/// coordinate `at` lands). One axis; `cam_phys` is the camera already rounded
+/// to the screen pixel and `half` the screen's centre.
+///
+/// The position is rounded once, the half size is taken off after as a whole
+/// number of pixels, and the camera is rounded the same way as the position:
+/// so the ship the camera follows is at the same screen pixel in every frame.
+fn screen_edge(at: f32, size_px: f32, scale: f32, cam_phys: f32, half: f32) -> f32 {
+    (at * scale).round() - cam_phys + half - (size_px / 2.0).floor()
+}
+
+/// Where an interface piece from `at` to `at + len` game pixels lands at
+/// `scale`: its first screen pixel and how many it covers. One axis.
+fn ui_span(at: f32, len: f32, scale: f32) -> (f32, f32) {
+    let start = (at * scale).round();
+    (start, ((at + len) * scale).round() - start)
 }
 
 /// Tiles drawn in the main tile pass (animated objects and fly-under tiles are drawn
@@ -564,17 +608,14 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
             };
             labels.push((ux, uy, col, label));
         }
-        c.world_tint(
-            r,
-            region,
-            (x - 18.0).round(),
-            (y - 18.0).round(),
-            [1.0, 1.0, 1.0, alpha_tint],
-        );
+        c.world_centered_tint(r, region, x, y, [1.0, 1.0, 1.0, alpha_tint]);
     }
 
+    // Not rounded here: `world_to_ui` is already a whole screen pixel, and
+    // rounding it again in game pixels would move the name a whole game pixel
+    // at a time while its ship moves a screen pixel at a time.
     for (ux, uy, col, label) in labels {
-        c.text(r, ux.round(), uy.round(), col, &label);
+        c.text(r, ux, uy, col, &label);
     }
 
     // --- Fly-under tiles (drawn over ships) ------------------------------------------------
@@ -605,4 +646,113 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
     }
 
     s.lvz.draw(layer::AFTER_SHIPS, c, ui, r, t, &s.screen_refs);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every scale the settings offer, the middle ones among them.
+    const SCALES: [f32; 7] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+
+    /// The camera rounded as [`Canvas::new`] rounds it.
+    fn cam_phys(cam: f32, scale: f32) -> f32 {
+        (cam * scale).round()
+    }
+
+    /// Your own ship, which the camera follows, never leaves its screen pixel
+    /// as it flies -- at the middle scales too, where its half size is not a
+    /// whole number of screen pixels (36 x 1.25 = 45, half of it 22.5). Before,
+    /// at scale 2 it sat in three places a pixel apart.
+    #[test]
+    fn your_own_ship_stays_on_one_screen_pixel() {
+        for scale in SCALES {
+            let w = (36.0 * scale).round();
+            let mut seen = Vec::new();
+            for i in 0..4000 {
+                let cam = 8192.0 + i as f32 * 0.037;
+                let x = screen_edge(cam, w, scale, cam_phys(cam, scale), 960.0);
+                if !seen.contains(&x) {
+                    seen.push(x);
+                }
+            }
+            assert_eq!(seen.len(), 1, "scale {scale}: {seen:?}");
+        }
+    }
+
+    /// Tiles laid side by side meet exactly, with no seam and no overlap,
+    /// wherever the camera is: a tile is a whole number of screen pixels at
+    /// every scale offered, and each lands where the last one ended.
+    #[test]
+    fn tiles_meet_at_every_scale() {
+        for scale in SCALES {
+            let w = (16.0 * scale).round();
+            assert_eq!(w, 16.0 * scale, "scale {scale} gives a whole tile");
+            for i in 0..500 {
+                let cam = 3000.0 + i as f32 * 0.11;
+                let c = cam_phys(cam, scale);
+                for t in 180..200 {
+                    let here = screen_edge(t as f32 * 16.0, 0.0, scale, c, 960.0);
+                    let next = screen_edge((t + 1) as f32 * 16.0, 0.0, scale, c, 960.0);
+                    assert_eq!(next - here, w, "scale {scale}, camera {cam}, tile {t}");
+                }
+            }
+        }
+    }
+
+    /// A ship that is not moving stays still against the map while the camera
+    /// moves: both are rounded the same way, once.
+    #[test]
+    fn something_still_stays_still_against_the_map() {
+        for scale in SCALES {
+            let w = (36.0 * scale).round();
+            let mut gaps = Vec::new();
+            for i in 0..2000 {
+                let cam = 5000.0 + i as f32 * 0.053;
+                let c = cam_phys(cam, scale);
+                let ship = screen_edge(5123.4, w, scale, c, 960.0);
+                let tile = screen_edge(5120.0, 0.0, scale, c, 960.0);
+                if !gaps.contains(&(ship - tile)) {
+                    gaps.push(ship - tile);
+                }
+            }
+            assert_eq!(gaps.len(), 1, "scale {scale}: {gaps:?}");
+        }
+    }
+
+    /// At scale 1 a ship lands where it always has: `round(x - 18)` less the
+    /// camera, which is what both original clients do.
+    #[test]
+    fn scale_one_puts_a_ship_where_it_was() {
+        for i in 0..5000 {
+            let (x, cam) = (4000.0 + i as f32 * 0.173, 4100.0 + i as f32 * 0.061);
+            let c = cam_phys(cam, 1.0);
+            let before = (x - 18.0).round() - c + 960.0;
+            assert_eq!(screen_edge(x, 36.0, 1.0, c, 960.0), before, "x {x}");
+        }
+    }
+
+    /// The interface's pieces meet edge to edge at a middle scale. A panel's
+    /// border is three one-pixel plies side by side; rounding each one's place
+    /// and size apart left a gap of a screen pixel between two of them at 1.25.
+    #[test]
+    fn interface_pieces_meet_at_a_middle_scale() {
+        for scale in SCALES {
+            for x in [100.0, 101.0, 37.0, 0.0] {
+                let mut end = None;
+                for ply in 0..3 {
+                    let (start, len) = ui_span(x + ply as f32, 1.0, scale);
+                    assert!(len >= 1.0, "scale {scale}: a ply vanished");
+                    if let Some(end) = end {
+                        assert_eq!(start, end, "scale {scale}, x {x}, ply {ply}");
+                    }
+                    end = Some(start + len);
+                }
+            }
+            // A glyph is a whole number of pixels at every scale offered, so a
+            // line of text keeps an even pitch.
+            let (_, glyph) = ui_span(3.0, 8.0, scale);
+            assert_eq!(glyph, 8.0 * scale, "scale {scale}");
+        }
+    }
 }
