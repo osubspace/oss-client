@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use oss_assets::AssetDirs;
 use oss_proto::objects::layer;
 use oss_session::sim::{
-    ClockStep, arena_world, catch_up_continues, clock_step, own_position, remote_age, remote_state,
-    remote_weapon, report_tick,
+    ClockStep, DrawnShip, arena_world, catch_up_continues, clock_step, own_position, remote_age,
+    remote_state, remote_weapon, report_tick,
 };
 use oss_session::{SPECTATOR, SessionEvent, chat_type};
 use oss_sim::{
@@ -153,6 +153,9 @@ pub struct Sandbox {
     pub(super) radar_line: String,
     /// World tick of the last clock correction (online).
     slew_tick: u32,
+    /// How other players' ships are drawn, by id: their headings eased between
+    /// reports. Drawing only; the world keeps what the reports said.
+    drawn: std::collections::HashMap<u16, DrawnShip>,
     /// The log has said this machine can't run the simulation at full speed.
     said_slow: bool,
     brick_count: usize,
@@ -430,6 +433,7 @@ impl Sandbox {
             screen_refs: [(0.0, 0.0); 12],
             radar_line: String::new(),
             slew_tick: 0,
+            drawn: Default::default(),
             said_slow: false,
             brick_count: 0,
             last: Instant::now(),
@@ -923,6 +927,7 @@ impl Sandbox {
                 ship.turrets = riders.min(u8::MAX as usize) as u8;
             }
             let events = self.world.step(&inputs);
+            self.ease_remote_ships();
             self.turret_and_crown();
             self.step_balls();
             self.handle_events(&events);
@@ -1499,8 +1504,15 @@ impl Sandbox {
                         }
                         continue;
                     }
+                    let (shown, before) = (self.world.ships[i].is_alive(), self.world.ships[i].pos);
                     self.world
                         .place_remote(i, &remote_state(&pos), age, pos.c2s_latency as u32);
+                    let ship = &self.world.ships[i];
+                    // Just shown, or jumped there: drawn as the report has it, not
+                    // eased round from before.
+                    if ship.is_alive() && (!shown || ship.pos != before) {
+                        self.drawn.insert(ship.id, DrawnShip::new(ship.rotation));
+                    }
                     if let Some(w) = pos.weapon.and_then(remote_weapon) {
                         self.world.fire_remote(i, w, &mut sim_events);
                     }
@@ -2250,6 +2262,7 @@ impl Sandbox {
         );
         self.ball_rules = BallRules::from_arena(&world.settings);
         self.world = world;
+        self.drawn.clear();
         self.spectating = own_ship == SPECTATOR;
         self.spec_follow = None;
         self.spec_cam = (8192.0, 8192.0);
@@ -2368,6 +2381,40 @@ impl Sandbox {
             }
         }
         step
+    }
+
+    /// Eases each shown remote ship's drawn heading a tick toward its reported one
+    /// ([`DrawnShip`]). A ship not shown is forgotten, and starts again from its
+    /// report when it is next shown.
+    fn ease_remote_ships(&mut self) {
+        let Self {
+            world,
+            drawn,
+            me_id,
+            ..
+        } = self;
+        let other = |s: &Ship| s.remote && s.id != *me_id && s.is_alive();
+        drawn.retain(|id, _| {
+            world
+                .ship_index(*id)
+                .is_some_and(|i| other(&world.ships[i]))
+        });
+        for ship in world.ships.iter().filter(|s| other(s)) {
+            let turn = world.settings.ships[ship.kind as usize % 8].initial_rotation;
+            drawn
+                .entry(ship.id)
+                .or_insert_with(|| DrawnShip::new(ship.rotation))
+                .tick(ship.rotation, turn);
+        }
+    }
+
+    /// The direction a ship is drawn facing, `alpha` of the way through the tick:
+    /// another player's eased heading ([`DrawnShip`]), or the world's.
+    pub(super) fn drawn_direction(&self, ship: &Ship, alpha: f32) -> u8 {
+        match self.drawn.get(&ship.id).filter(|_| ship.id != self.me_id) {
+            Some(d) => view::lerp_direction(d.prev_heading, d.heading, alpha),
+            None => view::lerp_direction(ship.prev_rotation, ship.rotation, alpha),
+        }
     }
 
     /// Reports what your ship did this tick (weapons, a warp or respawn, greens,
