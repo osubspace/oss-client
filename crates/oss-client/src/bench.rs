@@ -87,7 +87,10 @@ pub(crate) fn run(
         crate::clock::fix(Some(base + *virt));
     };
     crate::clock::fix(Some(base));
-    let scale = options.scale.unwrap_or(1).max(1);
+    // No window, so no display factor: scale 1 unless one is given, held to
+    // the quarter steps the game takes.
+    let scale = crate::config::to_quarter(options.scale.unwrap_or(1.0))
+        .clamp(1.0, crate::config::SCALE_MAX);
     let mut replay_end = None;
     let built = match &options.mode {
         Mode::Replay(path) => {
