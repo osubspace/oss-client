@@ -68,6 +68,8 @@ struct Zone {
     login_fields: Vec<(Vec<u8>, u32, i16)>,
     /// Arena requests received.
     go_arenas: usize,
+    /// The screen size each arena request reported, in order.
+    go_sizes: Vec<(i16, i16)>,
     /// The login reply's demographics byte: non-zero asks for the form.
     demo_data: u8,
     /// The registration form, when one arrived, and how long it was.
@@ -146,6 +148,7 @@ impl Zone {
             C2SPacket::Registration(r) => self.registration = Some((*r, pkt.len())),
             C2SPacket::GoArena(go) => {
                 self.go_arenas += 1;
+                self.go_sizes.push((go.x_res, go.y_res));
                 if let Some(r) = self.redirect.clone() {
                     send(server, &|o| r.encode(o));
                     return;
@@ -280,6 +283,45 @@ fn step(
         client.handle_datagram(*now, &d);
     }
     std::iter::from_fn(|| client.poll_event()).collect()
+}
+
+/// A new screen size goes to the zone with the next arena entry, as the original
+/// clients send it: only in the arena login. Setting it sends nothing by itself.
+#[test]
+fn a_new_screen_size_goes_with_the_next_arena_entry() {
+    let mut now = 1_000u64;
+    let mut server = vie_server();
+    let cfg = SessionConfig {
+        name: "tester".into(),
+        password: "pw".into(),
+        want_lvz: true,
+        resolution: (1280, 800),
+        ..Default::default()
+    };
+    let mut client = Session::new(cfg, now, 0xBEEF);
+    let mut zone = Zone::default();
+    for _ in 0..300 {
+        step(&mut client, &mut server, &mut zone, &mut now);
+    }
+    assert_eq!(zone.go_sizes, [(1280, 800)]);
+    client.set_resolution((1920, 1080));
+    assert_eq!(client.resolution(), (1920, 1080));
+    for _ in 0..300 {
+        step(&mut client, &mut server, &mut zone, &mut now);
+    }
+    assert_eq!(zone.go_sizes, [(1280, 800)], "nothing sent mid-arena");
+    client.change_arena("duel");
+    for _ in 0..300 {
+        step(&mut client, &mut server, &mut zone, &mut now);
+    }
+    assert_eq!(zone.go_sizes, [(1280, 800), (1920, 1080)]);
+    // Held to what the field carries: never negative, never 0.
+    client.set_resolution((40_000, 0));
+    client.change_arena("duel");
+    for _ in 0..300 {
+        step(&mut client, &mut server, &mut zone, &mut now);
+    }
+    assert_eq!(zone.go_sizes[2], (32_767, 1));
 }
 
 fn vie_server() -> Server<u32> {

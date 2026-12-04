@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use oss_assets::AssetDirs;
 use oss_proto::objects::layer;
 use oss_session::sim::{
-    ClockStep, arena_world, catch_up_continues, clock_step, own_position, remote_age, remote_state,
-    remote_weapon, report_tick,
+    ClockStep, DrawnShip, apply_clock_step, arena_world, catch_up_continues, clock_slew,
+    clock_step, drawn_apart, drawn_step, own_position, placed_anew, remote_age, remote_state,
+    remote_weapon, report_tick, ticks_pending,
 };
 use oss_session::{SPECTATOR, SessionEvent, chat_type};
 use oss_sim::{
@@ -154,6 +155,13 @@ pub struct Sandbox {
     pub(super) radar_line: String,
     /// World tick of the last clock correction (online).
     slew_tick: u32,
+    /// Game time a clock correction still owes, in nanoseconds: positive to run
+    /// ahead, negative to hold back ([`clock_slew`]).
+    slew: i64,
+    /// How other players' ships are drawn, by id: their headings eased between
+    /// reports, their places sprung. Drawing only; the world keeps what the
+    /// reports said.
+    drawn: std::collections::HashMap<u16, DrawnShip>,
     /// The log has said this machine can't run the simulation at full speed.
     said_slow: bool,
     brick_count: usize,
@@ -434,6 +442,8 @@ impl Sandbox {
             screen_refs: [(0.0, 0.0); 12],
             radar_line: String::new(),
             slew_tick: 0,
+            slew: 0,
+            drawn: Default::default(),
             said_slow: false,
             brick_count: 0,
             last: Instant::now(),
@@ -513,7 +523,7 @@ impl Sandbox {
     fn camera(&self, alpha: f32) -> (f32, f32) {
         if self.spectating {
             if let Some(ship) = self.followed() {
-                return view::lerp_pos(ship.prev_pos, ship.pos, alpha);
+                return self.drawn_pos(ship, alpha);
             }
             return self.spec_cam;
         }
@@ -810,7 +820,9 @@ impl Sandbox {
             None => {}
         }
 
-        self.acc += dt;
+        let (run, owed) = clock_slew(dt, self.slew);
+        self.slew = owed;
+        self.acc += run;
         // Behind the server after a long frame: catch up before the reports that
         // piled up meanwhile are placed. Placed first, they were placed at a time
         // the world had already passed, and the catch-up then carried every ship
@@ -827,6 +839,14 @@ impl Sandbox {
         ticks += self.run_ticks(Some(input), &mut edges, MAX_TICKS_PER_FRAME);
         self.step_safety(ticks);
         self.send_position_if_due();
+        // The report leaves now, with any shots the ticks queued, as the original
+        // client hands a position packet to the socket as it builds it (nullspace
+        // `SendPositionPacket`, MIT). Until this they left only through the flush
+        // at the end of `check_flags`, which returns before it while flags are
+        // hidden (the first seconds in an arena), so they waited for the next frame.
+        if let Some(net) = self.net.as_mut() {
+            net.flush();
+        }
         self.check_flags();
         if self.world.tick / 100 != (self.world.tick.wrapping_sub(ticks)) / 100 {
             let me = self.me();
@@ -921,6 +941,7 @@ impl Sandbox {
                 ship.turrets = riders.min(u8::MAX as usize) as u8;
             }
             let events = self.world.step(&inputs);
+            self.ease_remote_ships(&events);
             self.turret_and_crown();
             self.step_balls();
             self.handle_events(&events);
@@ -1507,8 +1528,15 @@ impl Sandbox {
                         }
                         continue;
                     }
+                    let (shown, before) = (self.world.ships[i].is_alive(), self.world.ships[i].pos);
                     self.world
                         .place_remote(i, &remote_state(&pos), age, pos.c2s_latency as u32);
+                    let ship = &self.world.ships[i];
+                    // Just shown, or jumped there: drawn as the report has it, not
+                    // eased round or sprung from before.
+                    if placed_anew(ship, shown, before) {
+                        self.drawn.insert(ship.id, DrawnShip::new(ship.rotation));
+                    }
                     if let Some(w) = pos.weapon.and_then(remote_weapon) {
                         self.world.fire_remote(i, w, &mut sim_events);
                     }
@@ -2260,6 +2288,7 @@ impl Sandbox {
         );
         self.ball_rules = BallRules::from_arena(&world.settings);
         self.world = world;
+        self.drawn.clear();
         self.spectating = own_ship == SPECTATOR;
         self.spec_follow = None;
         self.spec_cam = (8192.0, 8192.0);
@@ -2357,27 +2386,78 @@ impl Sandbox {
         };
         let target = net.session.server_ticks(net.now_ms());
         let behind = target.wrapping_sub(self.world.tick) as i32;
-        let pending = (self.acc.as_nanos() / TICK.as_nanos()) as i32;
+        // What a correction still owes counts as due ([`ticks_pending`]); a nudge
+        // or hold is owed and spread over the frames that follow ([`clock_slew`]):
+        // taken in one frame, it moved everything on screen by a tick's motion at
+        // once, or back on a fast screen.
+        let pending = ticks_pending(self.acc, self.slew);
         let since_slew = self.world.tick.wrapping_sub(self.slew_tick);
         let step = clock_step(behind, pending, since_slew);
         match step {
-            ClockStep::Keep => {}
-            ClockStep::Run(n) => self.acc += TICK * n,
-            ClockStep::Nudge => {
-                self.slew_tick = self.world.tick;
-                self.acc += TICK;
-            }
-            ClockStep::Hold => {
-                self.slew_tick = self.world.tick;
-                self.acc = self.acc.saturating_sub(TICK);
-            }
+            ClockStep::Nudge | ClockStep::Hold => self.slew_tick = self.world.tick,
             ClockStep::Jump => {
                 log::debug!("clock: moved {behind} ticks to the server's");
                 self.world.move_clock(target);
-                self.acc = Duration::ZERO;
             }
+            ClockStep::Keep | ClockStep::Run(_) => {}
         }
+        (self.acc, self.slew) = apply_clock_step(step, self.acc, self.slew);
         step
+    }
+
+    /// Eases each shown remote ship's drawn heading a tick toward its reported one,
+    /// and springs its drawn place after the world's ([`DrawnShip`]); `events` are
+    /// the tick's. A ship not shown is forgotten, and starts again from its report
+    /// when it is next shown.
+    ///
+    /// The ship you ride as a turret takes no new change of speed into its drawn
+    /// place: what it had springs out, and it is then drawn where the world has
+    /// it, as you are. Dropped at once when you attached, the host moved by its
+    /// offset in one frame, and the offset built up meanwhile came back in one
+    /// frame when you let go.
+    fn ease_remote_ships(&mut self, events: &[Event]) {
+        let Self {
+            world,
+            drawn,
+            me_id,
+            attached_to,
+            ..
+        } = self;
+        drawn.retain(|id, _| {
+            world
+                .ship_index(*id)
+                .is_some_and(|i| drawn_apart(&world.ships[i], *me_id))
+        });
+        for ship in world.ships.iter().filter(|s| drawn_apart(s, *me_id)) {
+            let turn = world.settings.ships[ship.kind as usize % 8].initial_rotation;
+            let step = drawn_step(ship, events, *attached_to == Some(ship.id));
+            drawn
+                .entry(ship.id)
+                .or_insert_with(|| DrawnShip::new(ship.rotation))
+                .tick(ship.rotation, turn, step);
+        }
+    }
+
+    /// Where a ship is drawn, `alpha` of the way through the tick: another
+    /// player's sprung place ([`DrawnShip`]), or the world's.
+    pub(super) fn drawn_pos(&self, ship: &Ship, alpha: f32) -> (f32, f32) {
+        let (x, y) = view::lerp_pos(ship.prev_pos, ship.pos, alpha);
+        match self.drawn.get(&ship.id).filter(|_| ship.id != self.me_id) {
+            Some(d) => {
+                let (dx, dy) = d.offset_at(alpha);
+                (x + dx, y + dy)
+            }
+            None => (x, y),
+        }
+    }
+
+    /// The direction a ship is drawn facing, `alpha` of the way through the tick:
+    /// another player's eased heading ([`DrawnShip`]), or the world's.
+    pub(super) fn drawn_direction(&self, ship: &Ship, alpha: f32) -> u8 {
+        match self.drawn.get(&ship.id).filter(|_| ship.id != self.me_id) {
+            Some(d) => view::lerp_direction(d.prev_heading, d.heading, alpha),
+            None => view::lerp_direction(ship.prev_rotation, ship.rotation, alpha),
+        }
     }
 
     /// Reports what your ship did this tick (weapons, a warp or respawn, greens,
@@ -2648,6 +2728,18 @@ impl Sandbox {
         }
         let mut c = Canvas::new(&self.art, self.atlas, r.size(), self.scale, cam);
         c.tints = tints;
+        // The size shown now, in game pixels as at login, for the next arena entry:
+        // made larger after connecting, the window's edge was on the zone's slow
+        // feed for the rest of the session.
+        let (w, h) = r.size();
+        let scale = self.scale.max(1);
+        if let Some(net) = self.net.as_mut()
+            && w > 0
+            && h > 0
+        {
+            let size = |v: u32| (v / scale).min(u16::MAX as u32) as u16;
+            net.set_resolution((size(w), size(h)));
+        }
         // The interface (HUD, text, stat box, LVZ screen objects) can be drawn larger
         // than the world for readability.
         let mut ui = Canvas::new(

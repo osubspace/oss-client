@@ -866,6 +866,25 @@ impl Online {
         self.flush();
     }
 
+    /// The screen size the next arena entry reports, in game pixels, here and to a
+    /// zone a redirect leads to ([`Session::set_resolution`]).
+    ///
+    /// [`Session::set_resolution`]: oss_session::Session::set_resolution
+    pub fn set_resolution(&mut self, resolution: (u16, u16)) {
+        if self.session.resolution() == resolution {
+            return;
+        }
+        log::debug!(
+            "screen size to report at the next arena entry: {}x{}",
+            resolution.0,
+            resolution.1
+        );
+        self.session.set_resolution(resolution);
+        if let Some(reach) = self.reach.as_mut() {
+            reach.resolution = resolution;
+        }
+    }
+
     pub fn flush(&mut self) {
         let now = self.now_ms();
         self.session.flush(now);

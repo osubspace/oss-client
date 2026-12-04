@@ -38,6 +38,8 @@ pub struct Ball {
     /// 1/1000 pixel.
     x: i64,
     y: i64,
+    /// Where it was a tick ago, to draw it between the two.
+    prev: (i64, i64),
     /// Pixels per 10 s.
     vx: i32,
     vy: i32,
@@ -201,6 +203,7 @@ impl Balls {
             id: p.ball_id,
             x: 0,
             y: 0,
+            prev: (0, 0),
             vx: 0,
             vy: 0,
             friction: 0,
@@ -250,6 +253,8 @@ impl Balls {
             for _ in 0..catch_up {
                 step_ball(ball, rules.bounce, solid);
             }
+            // Placed, not moved: drawn where the report puts it, not slid there.
+            ball.prev = (ball.x, ball.y);
             ball.timestamp = time;
         } else if time == 0 {
             match owner {
@@ -292,6 +297,7 @@ impl Balls {
         let mut out = Vec::new();
         let playing = me.ship < 8 && me.can_play;
         for ball in self.balls.iter_mut().flatten() {
+            ball.prev = (ball.x, ball.y);
             if ball.state == BallState::World {
                 step_ball(ball, rules.bounce, solid);
                 // A goal by a ball you last carried.
@@ -392,15 +398,21 @@ impl Balls {
         }
     }
 
-    /// Where to draw each ball: (ball, pixel position, phased). Carried balls sit in
-    /// front of their carrier (`ship_at` gives a player's centre, direction and
-    /// radius); balls you just touched are hidden while the server decides.
+    /// Where to draw each ball: (ball, pixel position, phased). A free ball is
+    /// drawn `alpha` of the way from where it was a tick ago to where it is, as
+    /// ships are, and as the original client draws it (nullspace
+    /// `Soccer::GetBallPosition`, MIT); drawn at the last tick it stuttered beside
+    /// them. Carried balls sit in front of their carrier (`ship_at` gives a
+    /// player's centre, direction and radius); balls you just touched are hidden
+    /// while the server decides.
     pub fn visible(
         &self,
         now: u32,
         rules: &BallRules,
+        alpha: f32,
         ship_at: impl Fn(i16) -> Option<(f32, f32, u8, i32)>,
     ) -> Vec<(u8, (f32, f32), bool)> {
+        let t = alpha.clamp(0.0, 1.0) as f64;
         let mut out = Vec::new();
         for b in self.balls.iter().flatten() {
             if b.state == BallState::Carried {
@@ -417,8 +429,8 @@ impl Balls {
             }
             let phased = after(now, b.last_fire) < rules.pass_delay as i32
                 || (touched > 0 && touched < TOUCH_DELAY);
-            let (x, y) = b.pixels();
-            out.push((b.id, (x as f32, y as f32), phased));
+            let at = |a: i64, b: i64| ((a as f64 + (b - a) as f64 * t) / 1000.0) as f32;
+            out.push((b.id, (at(b.prev.0, b.x), at(b.prev.1, b.y)), phased));
         }
         out
     }
@@ -581,6 +593,43 @@ mod tests {
     }
 
     #[test]
+    fn a_free_ball_is_drawn_between_ticks_and_placed_without_sliding() {
+        let mut balls = Balls::default();
+        let r = rules();
+        let far = me(0, 0);
+        // 1000 px per 10 s: 0.1 px a tick (friction starts at 1000/1000).
+        balls.report(
+            &report(0, 1600, 800, 1000, 7, 100),
+            100,
+            &far,
+            &r,
+            |_| Some((1, 2)),
+            &OPEN,
+        );
+        let drawn = |b: &Balls, alpha| b.visible(200, &r, alpha, |_| None)[0].1.0;
+        assert_eq!(drawn(&balls, 0.5), 1600.0, "a report places the ball");
+        balls.step(101, &far, &r, &OPEN, &NO_GOAL);
+        let (from, to) = (drawn(&balls, 0.0), drawn(&balls, 1.0));
+        assert_eq!(from, 1600.0);
+        assert!(to > from);
+        let half = drawn(&balls, 0.5);
+        assert!(
+            (half - (from + to) / 2.0).abs() < 1e-3,
+            "{from} {half} {to}"
+        );
+        // A new report jumps it, whatever the blend.
+        balls.report(
+            &report(0, 3200, 800, 0, 7, 120),
+            120,
+            &far,
+            &r,
+            |_| Some((1, 2)),
+            &OPEN,
+        );
+        assert_eq!(drawn(&balls, 0.3), 3200.0);
+    }
+
+    #[test]
     fn pickup_waits_for_pass_delay_and_carry_then_fire() {
         let mut balls = Balls::default();
         let r = rules();
@@ -598,7 +647,7 @@ mod tests {
         let acts = balls.step(1060, &at, &r, &OPEN, &NO_GOAL);
         assert_eq!(acts, [BallAction::Pickup { id: 2, time: 1000 }]);
         assert!(
-            balls.visible(1065, &r, |_| None).is_empty(),
+            balls.visible(1065, &r, 1.0, |_| None).is_empty(),
             "hidden while asked"
         );
         // The server says we carry it.
@@ -612,7 +661,7 @@ mod tests {
         );
         assert_eq!(balls.carrying(), Some(2));
         // Carried ball is drawn in front (facing right: direction 10).
-        let shown = balls.visible(1071, &r, |_| Some((500.0, 500.0, 10, 14)));
+        let shown = balls.visible(1071, &r, 1.0, |_| Some((500.0, 500.0, 10, 14)));
         assert_eq!(shown.len(), 1);
         assert!((shown[0].1.0 - 510.0).abs() < 0.5);
         // Bombs are allowed to fire normally; guns fire the ball.

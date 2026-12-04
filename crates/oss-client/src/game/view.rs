@@ -567,12 +567,12 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
                 .iter()
                 .find(|sh| sh.id == pid as u16 && sh.is_alive())
                 .map(|sh| {
-                    let (x, y) = lerp_pos(sh.prev_pos, sh.pos, alpha);
+                    let (x, y) = s.drawn_pos(sh, alpha);
                     let radius = world.settings.ships[sh.kind as usize % 8].radius_pixels();
-                    (x, y, sh.direction(), radius)
+                    (x, y, s.drawn_direction(sh, alpha), radius)
                 })
         };
-        for (_, (x, y), phased) in s.balls.visible(world.tick, &s.ball_rules, ship_at) {
+        for (_, (x, y), phased) in s.balls.visible(world.tick, &s.ball_rules, alpha, ship_at) {
             let first = if phased { ball_frames } else { 0 };
             let region = anim_frame(a.powerb, 16, 16, first, ball_frames, 1.0, t);
             c.world_centered(r, region, x, y);
@@ -611,8 +611,8 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
         if cloaked && !is_me && !xradar {
             continue;
         }
-        let (x, y) = lerp_pos(ship.prev_pos, ship.pos, alpha);
-        let dir = lerp_direction(ship.prev_rotation, ship.rotation, alpha);
+        let (x, y) = s.drawn_pos(ship, alpha);
+        let dir = s.drawn_direction(ship, alpha);
         let alpha_tint = if cloaked { 0.35 } else { 1.0 };
         let region = a.ship(ship.kind, dir);
         if !is_me && let Some(label) = s.player_label(ship.id) {

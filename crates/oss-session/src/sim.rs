@@ -3,9 +3,10 @@
 
 use oss_proto::position::weapon_type;
 use oss_proto::{ClientSettings, WeaponInfo};
+use oss_sim::fixed::ROTATION_UNITS;
 use oss_sim::{
-    ArenaSettings, Event, MapObject, RemoteState, RemoteWeapon, RemoteWeaponKind, Ship, TileMap,
-    World, cap, toggle,
+    ArenaSettings, Event, MapObject, Pos, RemoteState, RemoteWeapon, RemoteWeaponKind, Ship,
+    TileMap, World, cap, toggle,
 };
 
 use crate::{OwnPosition, RemotePosition, Session, State};
@@ -35,26 +36,27 @@ pub enum ClockStep {
     Keep,
     /// Behind: run this many more ticks, over the next frames.
     Run(u32),
-    /// A little behind: one tick more.
+    /// A little behind: one tick more, spread over the next frames
+    /// ([`clock_slew`]).
     Nudge,
-    /// A little ahead: one tick fewer.
+    /// A little ahead: one tick fewer, spread over the next frames.
     Hold,
     /// Too far out to run or hold: move the clock.
     Jump,
 }
 
 /// The game clock's step this frame. `behind` is how many ticks the world's clock
-/// is behind the server's, `pending` how many are already due to run, and
-/// `since_slew` how long ago the last [`ClockStep::Nudge`] or [`ClockStep::Hold`]
-/// was.
+/// is behind the server's, `pending` how many are already due to run (counting
+/// what a nudge or hold still owes, [`clock_slew`]), and `since_slew` how long ago
+/// the last [`ClockStep::Nudge`] or [`ClockStep::Hold`] was.
 ///
 /// A frame longer than the simulation runs in one (a stall, entering an arena)
 /// leaves the world behind. All of that is caught up at once: crept back at a tick
 /// in ten, it took the eight seconds after every arena entry, with every ship in
 /// this world drawn that far in the past. A small difference is still nudged
-/// a tick at a time, so the clock's own wobble never shows as a jump; and being
-/// ahead is always held back a tick at a time, since stopping would freeze the
-/// screen.
+/// a tick at a time, and each tick spread over the frames that follow, so the
+/// clock's own wobble never shows as a jump; and being ahead is always held back
+/// a tick at a time, since stopping would freeze the screen.
 pub fn clock_step(behind: i32, pending: i32, since_slew: u32) -> ClockStep {
     if behind.unsigned_abs() > CLOCK_JUMP {
         return ClockStep::Jump;
@@ -70,6 +72,237 @@ pub fn clock_step(behind: i32, pending: i32, since_slew: u32) -> ClockStep {
         }
     } else {
         ClockStep::Keep
+    }
+}
+
+/// About how many ticks apart a zone sends a moving ship near you: a turn
+/// between two reports is eased over this long at least.
+const EASE_TICKS: i64 = 10;
+
+/// The spring that carries a drawn ship back onto the world's, per tick:
+/// critically damped, so it settles in about 0.2 s without overshooting.
+const SPRING_RATE: f32 = 0.15;
+/// Furthest a ship is drawn from where the world has it, in pixels.
+const SPRING_REACH: f32 = 12.0;
+
+/// How another player's ship is drawn, apart from where the world has it, so it
+/// moves as smoothly as your own:
+///
+/// - its heading eased from report to report, so it turns smoothly where the
+///   reports move it two or three of the 40 rotation frames at a time, about nine
+///   times a second;
+/// - its place, sprung: each report sets the ship's speed outright and glides the
+///   rest of the correction in a straight line, so its drawn speed changed at
+///   once at every report, a bend in its path about nine times a second on a
+///   curve. The drawn ship keeps its speed through such a change and is pulled
+///   back onto the world's by a critically damped spring, never more than 12 px
+///   away.
+///
+/// Drawing only: the world keeps the reported heading, which shots leave along,
+/// and its own place, which hits are tested at. The original client sets the
+/// heading from each report and moves the ship as reported (nullspace
+/// `PlayerManager`, MIT), so its other ships turn in those notches and bend at
+/// each report too; this goes beyond it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawnShip {
+    /// The heading drawn, in rotation units (1/40000 turn), now and a tick ago.
+    pub heading: u32,
+    pub prev_heading: u32,
+    /// How far the ship is drawn from where the world has it, in pixels, now and
+    /// a tick ago.
+    pub offset: (f32, f32),
+    pub prev_offset: (f32, f32),
+    /// How fast the offset is changing, pixels a tick.
+    velocity: (f32, f32),
+    /// The world's move of the ship last tick, pixels.
+    last_step: Option<(f32, f32)>,
+}
+
+impl DrawnShip {
+    /// Drawn as the world has it: a ship just shown, or one that jumped.
+    pub fn new(rotation: u32) -> Self {
+        let r = rotation % ROTATION_UNITS;
+        Self {
+            heading: r,
+            prev_heading: r,
+            offset: (0.0, 0.0),
+            prev_offset: (0.0, 0.0),
+            velocity: (0.0, 0.0),
+            last_step: None,
+        }
+    }
+
+    /// One tick.
+    ///
+    /// The drawn heading turns toward `rotation`, the reported one, the short way
+    /// round: at `turn`, the ship's own turn rate in rotation units a tick, or
+    /// faster when it is more than ten ticks of that behind, so it arrives in
+    /// about the time between two reports. More than a quarter turn out (a warp,
+    /// or reports lost) it is drawn there at once.
+    ///
+    /// `step` is how far the world moved the ship this tick, in pixels, or `None`
+    /// when that was not flying (a bounce off a wall, which the drawn ship takes
+    /// with it). A change from last tick's step is a report's correction, or a
+    /// glide ending: the drawn ship does not take it at once but keeps its speed,
+    /// and the spring takes it there.
+    pub fn tick(&mut self, rotation: u32, turn: u32, step: Option<(f32, f32)>) {
+        let n = ROTATION_UNITS as i64;
+        let mut d = (rotation as i64 - self.heading as i64).rem_euclid(n);
+        if d > n / 2 {
+            d -= n;
+        }
+        if d.abs() > n / 4 {
+            self.heading = rotation % ROTATION_UNITS;
+            self.prev_heading = self.heading;
+        } else {
+            let rate = (turn as i64).max((d.abs() + EASE_TICKS - 1) / EASE_TICKS);
+            self.prev_heading = self.heading;
+            self.heading = (self.heading as i64 + d.clamp(-rate, rate)).rem_euclid(n) as u32;
+        }
+
+        self.prev_offset = self.offset;
+        if let (Some(now), Some(last)) = (step, self.last_step) {
+            self.velocity.0 -= now.0 - last.0;
+            self.velocity.1 -= now.1 - last.1;
+        }
+        self.last_step = step;
+        let spring = |o: &mut f32, v: &mut f32| {
+            *v -= SPRING_RATE * SPRING_RATE * *o + 2.0 * SPRING_RATE * *v;
+            *o += *v;
+        };
+        spring(&mut self.offset.0, &mut self.velocity.0);
+        spring(&mut self.offset.1, &mut self.velocity.1);
+        let far = self.offset.0.hypot(self.offset.1);
+        if far > SPRING_REACH {
+            let k = SPRING_REACH / far;
+            self.offset = (self.offset.0 * k, self.offset.1 * k);
+            self.velocity = (self.velocity.0 * k, self.velocity.1 * k);
+        }
+    }
+
+    /// How far the ship is drawn from where the world has it, `alpha` of the way
+    /// through the tick, in pixels.
+    pub fn offset_at(&self, alpha: f32) -> (f32, f32) {
+        let t = alpha.clamp(0.0, 1.0);
+        let (a, b) = (self.prev_offset, self.offset);
+        (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+    }
+}
+
+/// Whether `ship` is drawn through a [`DrawnShip`]: another player's ship, shown.
+/// Your own (`me`) is drawn as the world has it, and a hidden ship's drawn state
+/// is dropped, to start again from its report when it is next shown.
+pub fn drawn_apart(ship: &Ship, me: u16) -> bool {
+    ship.remote && ship.id != me && ship.is_alive()
+}
+
+/// Whether the report just placed (with [`World::place_remote`]) put `ship` down
+/// anew, so that its [`DrawnShip`] starts again from it rather than easing round
+/// or springing from before: the ship was not shown (`shown`, before the report),
+/// or the report moved it from `before` at once, which only a jump does (64 px or
+/// more, or the flash bit); a correction glides and leaves the ship where it was.
+pub fn placed_anew(ship: &Ship, shown: bool, before: Pos) -> bool {
+    ship.is_alive() && (!shown || ship.pos != before)
+}
+
+/// How far the world moved `ship` in the tick that raised `events`, in pixels, for
+/// [`DrawnShip::tick`]; `None` when the drawn ship should not keep its own speed
+/// through it: a bounce off a wall, which it takes as the world does; a move too
+/// far to be flying (over 200 px); or `ridden`, the ship you ride as a turret,
+/// whose drawn place springs out onto the world's and stays there, as you are
+/// drawn.
+pub fn drawn_step(ship: &Ship, events: &[Event], ridden: bool) -> Option<(f32, f32)> {
+    let bounced = events
+        .iter()
+        .any(|e| matches!(e, Event::WallBounce { ship: id, .. } if *id == ship.id));
+    let px = |d: i64| (d as f64 / oss_sim::fixed::POS_SCALE as f64) as f32;
+    let step = (
+        px(ship.pos.x - ship.prev_pos.x),
+        px(ship.pos.y - ship.prev_pos.y),
+    );
+    let flying = !bounced && !ridden && step.0.abs() < 200.0 && step.1.abs() < 200.0;
+    flying.then_some(step)
+}
+
+/// A [`ClockStep::Nudge`] or [`ClockStep::Hold`] is worked off by running the game
+/// clock this many times slower or faster than the frames' own time for each tick
+/// still owed: one part in 50, so a single tick takes half a second.
+pub const CLOCK_SLEW: u32 = 50;
+
+/// Most ticks owed that speed the working off up: at five, the clock runs one part
+/// in ten fast or slow, dev13's average rate of a tick every ten.
+pub const CLOCK_SLEW_MOST: u32 = 5;
+
+/// The game time a frame `dt` long runs while `owed` is still to be worked off, and
+/// what is owed after it. `owed` is in nanoseconds: positive is game time still to
+/// run ahead, negative still to hold back.
+///
+/// Each frame takes `dt / CLOCK_SLEW` for every tick still owed, rounded up, up to
+/// [`CLOCK_SLEW_MOST`] ticks: one tick owed goes at one part in 50, unseen, and
+/// several go as fast as dev13 worked them off, at most a tenth of the frame's time
+/// (a sixth of a tick at 60 frames a second), and never more than a fifth of a
+/// tick in one frame, however long the frame (a tenth of a 30 fps frame would be a
+/// third). At one part in 50 whatever was owed,
+/// a clock several ticks out took five times as long to settle as before, with
+/// every other ship carried forward by the wrong amount meanwhile. A whole tick
+/// added or taken in one frame moved everything by 10 ms of motion in one picture,
+/// a hitch the original client never shows: it never moves its own simulation to
+/// follow the server's clock, and keeps the difference only to stamp and read
+/// packets (nullspace `PlayerManager`, MIT).
+pub fn clock_slew(dt: std::time::Duration, owed: i64) -> (std::time::Duration, i64) {
+    let tick = TICK_NANOS as i64;
+    let parts = owed
+        .unsigned_abs()
+        .div_ceil(tick as u64)
+        .clamp(1, CLOCK_SLEW_MOST as u64) as u128;
+    let most = (dt.as_nanos() * parts / CLOCK_SLEW as u128).min(TICK_NANOS as u128 / 5) as i64;
+    let take = owed.clamp(-most, most);
+    let run = dt.as_nanos() as i64 + take;
+    (
+        std::time::Duration::from_nanos(run.max(0) as u64),
+        owed - take,
+    )
+}
+
+/// A game tick, in nanoseconds.
+const TICK_NANOS: u64 = 10_000_000;
+
+/// Ticks already due to run, for [`clock_step`]'s `pending`: those in `due`, the
+/// game time waiting to run, and those a correction still owes (`owed`, as for
+/// [`clock_slew`]). Counted, a correction is not made again every ten ticks while
+/// the last is still being worked off.
+pub fn ticks_pending(due: std::time::Duration, owed: i64) -> i32 {
+    (due.as_nanos() as i64 + owed).div_euclid(TICK_NANOS as i64) as i32
+}
+
+/// What a [`ClockStep`] does to `due`, the game time waiting to run, and `owed`,
+/// what a correction still owes ([`clock_slew`]); returns the two after it. A nudge
+/// or hold is owed and worked off over the frames that follow; a catch-up runs at
+/// once, with what was owed; moving the clock drops both.
+///
+/// The sum is kept signed through a catch-up: a hold still owed (the game ahead)
+/// stays owed past what is waiting to run. Taken off what was waiting and stopped
+/// at nothing, the rest of the hold was forgiven and the catch-up's ticks added on
+/// top, which left the game further ahead than before, to be held back from
+/// nothing again.
+pub fn apply_clock_step(
+    step: ClockStep,
+    due: std::time::Duration,
+    owed: i64,
+) -> (std::time::Duration, i64) {
+    let tick = TICK_NANOS as i64;
+    match step {
+        ClockStep::Keep => (due, owed),
+        ClockStep::Run(n) => {
+            let total = due.as_nanos() as i64 + owed + n as i64 * tick;
+            (
+                std::time::Duration::from_nanos(total.max(0) as u64),
+                total.min(0),
+            )
+        }
+        ClockStep::Nudge => (due, owed + tick),
+        ClockStep::Hold => (due, owed - tick),
+        ClockStep::Jump => (std::time::Duration::ZERO, 0),
     }
 }
 
@@ -292,6 +525,279 @@ fn level_entries(level: &oss_formats::Level) -> Vec<(u16, u16, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A ship the world stops dead is drawn slowing to a stop and settling back
+    /// onto the world's place, not stopping in one tick; never more than 12 px off,
+    /// and with no swing back past it. A bounce is drawn as the world has it.
+    #[test]
+    fn another_ships_place_is_sprung_after_the_worlds() {
+        let mut d = DrawnShip::new(0);
+        for _ in 0..5 {
+            d.tick(0, 0, Some((3.0, 0.0)));
+        }
+        assert_eq!(d.offset, (0.0, 0.0), "flying steadily: drawn where it is");
+        let mut drawn = Vec::new();
+        for _ in 0..60 {
+            d.tick(0, 0, Some((0.0, 0.0)));
+            drawn.push(d.offset.0);
+        }
+        // The drawn ship's speed over the first ticks: no sudden stop.
+        let speeds: Vec<f32> = std::iter::once(drawn[0])
+            .chain(drawn.windows(2).map(|w| w[1] - w[0]))
+            .collect();
+        assert!(speeds[0] > 2.0, "{speeds:?}");
+        assert!(speeds.windows(2).take(5).all(|w| (w[0] - w[1]).abs() < 1.0));
+        let peak = drawn.iter().cloned().fold(0.0, f32::max);
+        assert!(peak > 3.0 && peak <= 12.0, "{peak}");
+        assert!(drawn.iter().all(|o| *o >= 0.0), "never swings back past");
+        assert!(drawn[59].abs() < 0.05, "settled: {}", drawn[59]);
+        // A bounce is taken with the world, not sprung.
+        let mut d = DrawnShip::new(0);
+        d.tick(0, 0, Some((3.0, 0.0)));
+        d.tick(0, 0, None);
+        d.tick(0, 0, Some((-2.0, 0.0)));
+        assert_eq!(d.offset, (0.0, 0.0));
+    }
+
+    /// The client's rules for which ships are drawn apart from the world, when a
+    /// drawn ship starts again from a report, and what it springs from: on the real
+    /// world's placement of other ships.
+    #[test]
+    fn which_ships_are_drawn_apart_and_when_they_start_again() {
+        let mut map = TileMap::empty();
+        for y in 0..1024 {
+            map.set(600, y, 1);
+        }
+        let mut w = World::new(map, ArenaSettings::default(), 1);
+        let me = 3;
+        w.add_ship(me, 0, 0);
+        let i = w.add_remote_ship(7, 0, 1);
+        let at = |x, x_speed, toggles| RemoteState {
+            x,
+            y: 8000,
+            x_speed,
+            toggles,
+            ..Default::default()
+        };
+        let place = |w: &mut World, st: &RemoteState| {
+            let (shown, before) = (w.ships[i].is_alive(), w.ships[i].pos);
+            w.set_remote_state(i, st, 0);
+            placed_anew(&w.ships[i], shown, before)
+        };
+        // Not drawn apart until shown; never your own ship.
+        assert!(!drawn_apart(&w.ships[i], me));
+        let mine = w.ship_index(me).unwrap();
+        assert!(!drawn_apart(&w.ships[mine], me));
+        // Shown by its first report: starts again.
+        assert!(place(&mut w, &at(8000, 0, 0)));
+        assert!(drawn_apart(&w.ships[i], me));
+        // A small correction glides: carried on.
+        assert!(!place(&mut w, &at(8030, 0, 0)));
+        // 64 px or more, or the flash bit, jumps: starts again.
+        assert!(place(&mut w, &at(8100, 0, 0)));
+        assert!(place(&mut w, &at(8104, 0, toggle::FLASH)));
+        // Killed and hidden: not drawn apart, and a report kept hidden is not a
+        // new start; the first one shown after is.
+        let mut ev = Vec::new();
+        w.kill_ship(7, me, &mut ev);
+        assert!(!drawn_apart(&w.ships[i], me));
+        assert!(!place(&mut w, &at(8104, 0, 0)));
+        w.settings.enter_delay = 0;
+        w.ships[i].state = oss_sim::ShipState::Dead {
+            respawn_tick: w.tick,
+        };
+        assert!(place(&mut w, &at(8200, 0, 0)));
+
+        // Flying: the world's step, in pixels, unless ridden.
+        w.set_remote_state(i, &at(9500, 1000, toggle::FLASH), 0);
+        let ev = w.step(&[]);
+        assert_eq!(drawn_step(&w.ships[i], &ev, false), Some((1.0, 0.0)));
+        assert_eq!(drawn_step(&w.ships[i], &ev, true), None, "ridden");
+        // Into the wall at x = 9600: the bounce is taken as the world takes it.
+        let mut bounced = false;
+        for _ in 0..1000 {
+            let ev = w.step(&[]);
+            if ev.iter().any(|e| matches!(e, Event::WallBounce { .. })) {
+                assert_eq!(drawn_step(&w.ships[i], &ev, false), None);
+                bounced = true;
+                break;
+            }
+            assert!(drawn_step(&w.ships[i], &ev, false).is_some());
+        }
+        assert!(bounced);
+        // A move too far to be flying.
+        w.ships[i].prev_pos = Pos::from_pixels(8000, 8000);
+        assert_eq!(drawn_step(&w.ships[i], &[], false), None);
+    }
+
+    /// Each step's sums, and the one that went wrong: a catch-up while a hold is
+    /// still owed keeps the hold, rather than forgiving it.
+    #[test]
+    fn a_clock_step_keeps_what_is_owed() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let tick = 10_000_000i64;
+        let due = ms(7);
+        assert_eq!(apply_clock_step(ClockStep::Keep, due, 3), (due, 3));
+        assert_eq!(apply_clock_step(ClockStep::Nudge, due, 0), (due, tick));
+        assert_eq!(apply_clock_step(ClockStep::Hold, due, 0), (due, -tick));
+        assert_eq!(apply_clock_step(ClockStep::Jump, due, -tick), (ms(0), 0));
+        // Behind with a nudge owed: run at once, with the nudge.
+        assert_eq!(
+            apply_clock_step(ClockStep::Run(12), due, tick),
+            (ms(7 + 10 + 120), 0)
+        );
+        // Ahead by 30 held back, then 15 behind: the hold is not forgiven.
+        let (due, owed) = apply_clock_step(ClockStep::Run(15), due, -30 * tick);
+        assert_eq!((due, owed), (ms(0), 7_000_000 - 15 * tick));
+        assert_eq!(ticks_pending(due, owed), -15);
+        // What is owed counts as already due, either way.
+        assert_eq!(ticks_pending(ms(25), tick), 3);
+        assert_eq!(ticks_pending(ms(5), -tick), -1);
+    }
+
+    /// A model of the frame loop around [`clock_step`], [`clock_slew`] and
+    /// [`apply_clock_step`], in the order `Sandbox::update` runs them: the clock
+    /// settles within two ticks of the server's and stays there, near as fast as
+    /// dev13 did (which took 0.6-0.7 s for 9 ticks out, 3.2 s for 30, 1.3 s for 60
+    /// ahead then 20 back), and no frame runs more than a tenth of its time fast or
+    /// slow.
+    #[test]
+    fn the_game_clock_settles_after_the_servers_moves() {
+        use std::time::Duration;
+        let tick = Duration::from_millis(10);
+        let frame = Duration::from_micros(16_667);
+        // Seconds to settle after the last move, and the furthest a frame's game
+        // time was from its own.
+        let settle = |moves: &[(u64, i64)]| {
+            let (mut due, mut owed, mut world, mut slewed) = (Duration::ZERO, 0i64, 0u32, 0u32);
+            let (mut settled, mut longest) = (None, Duration::ZERO);
+            let last = moves.iter().map(|m| m.0).max().unwrap_or(0);
+            for f in 1..3000u32 {
+                let wall = frame * f;
+                let ms = wall.as_millis() as u64;
+                let (run, left) = clock_slew(frame, owed);
+                owed = left;
+                due += run;
+                let moved: i64 = moves.iter().filter(|m| ms >= m.0).map(|m| m.1).sum();
+                let server = (ms as i64 / 10 + moved) as u32;
+                let behind = server.wrapping_sub(world) as i32;
+                let step = clock_step(behind, ticks_pending(due, owed), world.wrapping_sub(slewed));
+                match step {
+                    ClockStep::Nudge | ClockStep::Hold => slewed = world,
+                    ClockStep::Jump => world = server,
+                    _ => longest = longest.max(run.abs_diff(frame)),
+                }
+                (due, owed) = apply_clock_step(step, due, owed);
+                while due >= tick {
+                    due -= tick;
+                    world += 1;
+                }
+                let out = server.wrapping_sub(world) as i32;
+                if out.abs() > 2 {
+                    settled = None;
+                } else if ms >= last && settled.is_none() {
+                    settled = Some((ms - last) as f64 / 1000.0);
+                }
+            }
+            (settled.unwrap_or(f64::INFINITY), longest)
+        };
+        // Worked off at one part in 50 whatever was owed, these took 3.1, 3.2,
+        // 13.5 and 15.5 s.
+        for (moves, within) in [
+            (vec![(10_000, -9)], 2.0),
+            (vec![(10_000, 9)], 2.0),
+            (vec![(10_000, -30)], 5.0),
+            // A catch-up while the hold of the first move is still owed.
+            (vec![(10_000, -60), (13_000, 20)], 3.0),
+        ] {
+            let (settled, longest) = settle(&moves);
+            assert!(settled <= within, "{moves:?}: {settled} s");
+            assert!(longest <= frame / 10, "{moves:?}: {longest:?}");
+        }
+    }
+
+    /// A tick's correction is spread a fiftieth of each frame, either way, and
+    /// adds up to exactly the tick.
+    #[test]
+    fn a_clock_correction_is_spread_over_frames() {
+        use std::time::Duration;
+        let tick = Duration::from_millis(10).as_nanos() as i64;
+        let frame = Duration::from_micros(16_667);
+        for sign in [1, -1] {
+            let (mut owed, mut ran, mut frames) = (sign * tick, 0i64, 0);
+            while owed != 0 {
+                let (run, left) = clock_slew(frame, owed);
+                let extra = run.as_nanos() as i64 - frame.as_nanos() as i64;
+                assert!(extra.abs() <= frame.as_nanos() as i64 / 50, "{extra}");
+                assert_eq!(extra.signum(), sign);
+                ran += extra;
+                owed = left;
+                frames += 1;
+            }
+            assert_eq!(ran, sign * tick);
+            assert_eq!(frames, 30, "half a second at 60 frames a second");
+        }
+        // Nothing owed: the frame's own time.
+        assert_eq!(clock_slew(frame, 0), (frame, 0));
+        // Several ticks owed go faster, a part in 50 for each, up to one in ten.
+        for (ticks, parts) in [(2, 2), (3, 3), (5, 5), (9, 5), (30, 5)] {
+            for sign in [1, -1] {
+                let (run, _) = clock_slew(frame, sign * ticks * tick);
+                let extra = run.as_nanos() as i64 - frame.as_nanos() as i64;
+                assert_eq!(
+                    extra,
+                    sign * frame.as_nanos() as i64 * parts / 50,
+                    "{ticks}"
+                );
+            }
+        }
+        // Never more than a fifth of a tick in one frame, however long it is.
+        let slow = Duration::from_micros(33_333);
+        let (run, _) = clock_slew(slow, -9 * tick);
+        assert_eq!(slow.as_nanos() as i64 - run.as_nanos() as i64, tick / 5);
+        // 1.5 ticks owed counts as two.
+        let (run, _) = clock_slew(frame, tick * 3 / 2);
+        assert_eq!(
+            run.as_nanos() as i64 - frame.as_nanos() as i64,
+            frame.as_nanos() as i64 * 2 / 50
+        );
+    }
+
+    /// A report that turns the ship three rotation frames is drawn turning one
+    /// frame at a time, at the ship's turn rate, and arrives before the next
+    /// report; a large turn is drawn at once; north is crossed the short way round.
+    #[test]
+    fn another_ships_heading_is_eased_between_reports() {
+        let mut d = DrawnShip::new(10_000);
+        assert_eq!((d.heading, d.prev_heading), (10_000, 10_000));
+        // Turning at 300 a tick, reported 11 ticks apart: 3300 in one report.
+        let mut frames = vec![d.heading / 1000];
+        for _ in 0..11 {
+            d.tick(13_300, 300, None);
+            frames.push(d.heading / 1000);
+        }
+        assert_eq!(d.heading, 13_300, "there by the next report");
+        assert_eq!(d.prev_heading, 13_030);
+        assert!(frames.windows(2).all(|w| w[1] - w[0] <= 1), "{frames:?}");
+        // Further behind than ten ticks of turning: faster, to arrive in ten.
+        let mut d = DrawnShip::new(0);
+        d.tick(8_000, 100, None);
+        assert_eq!(d.heading, 800);
+        // Across north, the short way round.
+        let mut d = DrawnShip::new(39_500);
+        d.tick(500, 300, None);
+        assert_eq!(d.heading, 39_800);
+        d.tick(500, 300, None);
+        assert_eq!(d.heading, 100);
+        d.tick(500, 300, None);
+        d.tick(500, 300, None);
+        assert_eq!(d.heading, 500);
+        // More than a quarter turn out: there at once, with nothing to blend.
+        let mut d = DrawnShip::new(0);
+        d.tick(20_000, 300, None);
+        assert_eq!((d.heading, d.prev_heading), (20_000, 20_000));
+    }
 
     /// Walls kept in an eLVL `TILE` chunk are walls to fly into, as they are
     /// squares in the security checksum.

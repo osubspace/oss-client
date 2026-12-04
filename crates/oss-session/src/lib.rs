@@ -1369,8 +1369,8 @@ impl Session {
             ship: self.cfg.ship.min(SPECTATOR),
             allow_audio: 0,
             obscenity_filter: 0,
-            x_res: self.cfg.resolution.0 as i16,
-            y_res: self.cfg.resolution.1 as i16,
+            x_res: reported_size(self.cfg.resolution.0),
+            y_res: reported_size(self.cfg.resolution.1),
             arena_type,
             arena,
             optional_graphics: self.optional_graphics(),
@@ -2108,6 +2108,24 @@ impl Session {
         self.request_news();
     }
 
+    /// The screen size, in game pixels, that the next arena entry reports.
+    ///
+    /// The size goes to the zone only in the arena login (C2S `0x01`), as with the
+    /// original clients: no other packet a client sends carries it, and ASSS sets
+    /// a player's size from that packet alone (`arenaman.c`). A zone decides from it how far away a ship may be and still
+    /// be sent at full rate, so a size kept from before a resize leaves the edge
+    /// of a larger window on the slow feed. A new size takes effect at the next
+    /// entry ([`Session::change_arena`], or the zone moving you), not mid-arena:
+    /// sending the login again would enter the arena again.
+    pub fn set_resolution(&mut self, resolution: (u16, u16)) {
+        self.cfg.resolution = resolution;
+    }
+
+    /// The screen size the next arena entry reports ([`Session::set_resolution`]).
+    pub fn resolution(&self) -> (u16, u16) {
+        self.cfg.resolution
+    }
+
     /// Changes arena, as Continuum's `?go` does: no argument (or an empty one) for
     /// any public arena, a number for that public arena, any other text for a named
     /// arena. nullspace `ChatController::HandleInputCommands`.
@@ -2120,8 +2138,8 @@ impl Session {
             ship,
             allow_audio: 0,
             obscenity_filter: 0,
-            x_res: self.cfg.resolution.0 as i16,
-            y_res: self.cfg.resolution.1 as i16,
+            x_res: reported_size(self.cfg.resolution.0),
+            y_res: reported_size(self.cfg.resolution.1),
             arena_type,
             arena: name,
             optional_graphics: self.optional_graphics(),
@@ -2903,6 +2921,13 @@ fn redirect_target(r: &s2c::Redirect) -> Option<(std::net::SocketAddrV4, Option<
 fn fixed_to_string(b: &[u8]) -> String {
     let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     String::from_utf8_lossy(&b[..end]).trim_end().to_string()
+}
+
+/// A screen size as the arena login carries it: a signed 16-bit field, so held to
+/// 1..=32767. Cast as it was, a width over 32767 went out negative, and a window
+/// narrower than the pixel scale as 0.
+fn reported_size(v: u16) -> i16 {
+    v.clamp(1, i16::MAX as u16) as i16
 }
 
 /// How Continuum encodes a `?go` argument: nothing is any public arena, digits are
