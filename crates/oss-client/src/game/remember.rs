@@ -16,9 +16,11 @@
 //!   first key typed into a password put there this way replaces it rather
 //!   than adding to it, and Backspace clears it. If the name or zone changes
 //!   while it is still there untouched, it is taken out again.
-//! * **A box emptied again** before any login has been made with the saved
-//!   password offered gets it back once it has stood empty and untouched for
-//!   a moment, from the answer already in hand: the store is not asked again.
+//! * **Once the player has typed or deleted in the box**, it is theirs for that
+//!   name and zone ([`Login::typed_for`]): the store never fills it again,
+//!   however long it stands empty, as SubSpace put its saved password in the
+//!   box once, at start, and never again. Choosing another name or zone is a
+//!   new choice, and the saved password for that one is offered.
 //! * **After a login that did not get in**, made after the saved password was
 //!   offered, the form no longer offers it for that name and zone
 //!   ([`Login::came_back`]): a player who clears the box to try again gets an
@@ -227,10 +229,6 @@ pub struct Recall {
     unreadable: Option<String>,
     /// The store's answer for an account: its saved password, or none.
     found: Option<(String, Option<String>)>,
-    /// Since when the password box has stood empty with no key going into it.
-    empty_since: Option<Instant>,
-    /// [`Login::edits`] as last seen, to notice a key going into the box.
-    seen_edits: u64,
     /// When the store last filled the box, and ticked Remember with it.
     filled_at: Option<Instant>,
 }
@@ -256,14 +254,6 @@ impl Recall {
             }
         }
 
-        if !login.password.is_empty() || login.edits != self.seen_edits {
-            self.empty_since = None;
-        }
-        self.seen_edits = login.edits;
-        if login.password.is_empty() && self.empty_since.is_none() {
-            self.empty_since = Some(now);
-        }
-
         let Some(who) = login.account() else {
             self.watching = None;
             return;
@@ -275,23 +265,21 @@ impl Recall {
                 return;
             }
         };
+        // A box the player has typed or deleted in, for the name and zone the
+        // form names now, is theirs: never filled, however long it stands
+        // empty. A player who clears a saved password to type the right one
+        // must not have the old one put back, one Enter from a wrong try.
         if now.duration_since(since) < SETTLE
             || !login.password.is_empty()
             || login.closed.contains(&who)
+            || login.typed_for.as_ref() == Some(&who)
         {
             return;
         }
         if let Some((answered, saved)) = &self.found
             && *answered == who
         {
-            // Filled only once the box has stood empty, with no key going in,
-            // for a moment: a player clearing it to type is not interrupted.
-            let quiet = self
-                .empty_since
-                .is_some_and(|t| now.duration_since(t) >= SETTLE);
-            if let Some(password) = saved
-                && quiet
-            {
+            if let Some(password) = saved {
                 // The box holds at most what a login can send. A saved password
                 // longer than that -- from an older build -- is not what goes
                 // out, so it does not count as the saved one sent untouched.
@@ -348,9 +336,14 @@ impl Recall {
     /// the new zone's name if it let us in.
     ///
     /// What the player typed is never taken out: it is theirs, whichever zone
-    /// they then pick.
+    /// they then pick. But a box the player cleared stays theirs only while the
+    /// form names the same account ([`Login::typed_for`]): a new name or zone
+    /// is a new choice, and its saved password is offered.
     pub fn follow(&mut self, login: &mut Login) -> bool {
         let who = login.account();
+        if login.typed_for.is_some() && login.typed_for != who {
+            login.typed_for = None;
+        }
         if let Some(set_for) = &login.remember_for
             && who.as_ref() != Some(set_for)
         {
@@ -370,19 +363,19 @@ impl Recall {
 
     /// What the store said about the account the form names now: `Some(true)`
     /// when its saved password is in the box, `Some(false)` when there is none
-    /// to offer, `None` while it has not been asked, is still answering, or a
-    /// saved password it gave is about to go back into an emptied box.
+    /// to offer -- nothing saved, or a box the store does not fill: closed by a
+    /// refusal, or the player's ([`Login::typed_for`]) -- and `None` while it
+    /// has not been asked or is still answering. A Play on a box the player
+    /// cleared is therefore never held for the store: it asks for a password
+    /// at once.
     pub fn answer_for(&self, login: &Login) -> Option<bool> {
         let who = login.account()?;
         if login.recalled.as_ref() == Some(&who) {
             return Some(true);
         }
-        if login.closed.contains(&who) {
+        if login.closed.contains(&who) || login.typed_for.as_ref() == Some(&who) {
             return Some(false);
         }
-        // A saved password in hand, the box emptied: it comes back once the box
-        // has stood empty a moment, and a Play in the meantime is not held to
-        // send it unseen -- the player sees it return and presses again.
         if let Some((answered, saved)) = &self.found
             && *answered == who
         {

@@ -3004,9 +3004,11 @@ mod saved_password_on_the_form {
         }
     }
 
-    /// A login made before the store had answered, that timed out: clearing the
-    /// box still brings the saved password. Typed before the store looked;
-    /// and a store that answered only after Play gave up waiting for it.
+    /// A login made with a password typed before the store had answered, that
+    /// timed out: the box is the player's, and cleared it stays empty -- but
+    /// the zone picked again offers the saved password. And a store that
+    /// answered only after Play gave up waiting for it fills a box no key has
+    /// gone into.
     #[test]
     fn the_saved_password_is_offered_when_the_store_had_not_answered() {
         let (mut f, _) = Form::with_both();
@@ -3016,6 +3018,13 @@ mod saved_password_on_the_form {
         // saved password is not offered in its place.)
         f.back(None);
         f.hold_backspace(8);
+        f.idle(2000);
+        f.wait_frames(20);
+        assert!(f.login.password.is_empty(), "cleared, it stays so");
+        assert_eq!(f.recall.answer_for(&f.login), Some(false));
+        f.walk_to_zone_b();
+        f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
+        f.frame(&[]);
         f.filled();
         assert_eq!(f.recall.answer_for(&f.login), Some(true));
 
@@ -3175,8 +3184,9 @@ mod saved_password_on_the_form {
 
     /// A login made with the saved password that timed out, was cancelled,
     /// lost its connection, or was refused for any reason but a wrong password
-    /// -- a lock-out included -- proves nothing about the password: emptied,
-    /// the box gets it back. Only a wrong-password refusal closes it.
+    /// -- a lock-out included -- proves nothing about the password: the box
+    /// comes back with it, and the zone picked again offers it again. Only a
+    /// wrong-password refusal closes it.
     #[test]
     fn only_a_wrong_password_stops_the_saved_one_being_offered() {
         use oss_proto::s2c::login_code;
@@ -3190,19 +3200,27 @@ mod saved_password_on_the_form {
             f.filled();
             assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
             f.back(refused);
+            assert_eq!(f.login.password, SAVED, "refused: {refused:?}");
             f.frame(&[backspace()]);
             assert!(f.login.password.is_empty());
+            f.walk_to_zone_b();
+            f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
+            f.frame(&[]);
             f.until(|l| !l.password.is_empty());
             assert_eq!(f.login.password, SAVED, "refused: {refused:?}");
         }
 
-        // A wrong-password refusal does: emptied, the box stays empty.
+        // A wrong-password refusal does: the box comes back empty, and the
+        // zone picked again does not offer it.
         let (mut f, _) = Form::with_both();
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
         f.back(Some(login_code::BAD_PASSWORD));
-        f.frame(&[backspace()]);
+        assert!(f.login.password.is_empty());
+        f.walk_to_zone_b();
+        f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
         f.idle(2000);
+        f.wait_frames(20);
         assert!(f.login.password.is_empty(), "not offered again");
     }
 
@@ -3798,20 +3816,6 @@ mod saved_password_on_the_form {
             mem.load(&account("Pilot", A)).expect("read").as_deref(),
             Some(SAVED)
         );
-    }
-
-    /// Backspace on the saved password and Enter straight after sends
-    /// nothing, though the saved password is about to come back: it returns
-    /// where the player can see it, and they press again.
-    #[test]
-    fn enter_on_an_emptied_box_waits_for_the_player_not_the_store() {
-        let (mut f, _) = Form::with_both();
-        f.filled();
-        f.frame(&[backspace()]);
-        assert!(f.frame(&[enter()]).is_none());
-        sends_nothing(&mut f);
-        f.until(|l| l.password == SAVED);
-        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
     }
 
     /// A password the command line put on the form is replaced by the first
@@ -4570,18 +4574,105 @@ mod saved_password_on_the_form {
         assert!(f.login.password.is_empty(), "nothing sent, nothing filled");
     }
 
-    /// A box the player empties is filled again only once it has stood empty,
-    /// with no key going in, for a moment.
+    /// The saved password in the box, Remember ticked, and the player clears
+    /// it -- one Backspace, a key then Backspace, or Backspace held. The box
+    /// stays empty however long it stands; Enter on it sends nothing and asks
+    /// for a password at once; and what the player then types is what goes.
     #[test]
-    fn an_emptied_box_is_refilled_only_after_a_pause() {
+    fn a_saved_password_the_player_clears_stays_cleared() {
+        type Clear = fn(&mut Form);
+        let ways: [(&str, Clear); 3] = [
+            ("one Backspace", |f| {
+                f.frame(&[backspace()]);
+            }),
+            ("a key, then Backspace", |f| {
+                f.type_text("q");
+                f.frame(&[backspace()]);
+            }),
+            ("Backspace held", |f| f.hold_backspace(40)),
+        ];
+        for (how, clear) in ways {
+            let (mut f, _) = Form::with_both();
+            f.filled();
+            assert!(f.login.remember, "{how}: ticked with it");
+            clear(&mut f);
+            assert!(f.login.password.is_empty(), "{how}: cleared");
+            f.idle(3000);
+            f.wait_frames(20);
+            assert!(f.login.password.is_empty(), "{how}: and stays cleared");
+            assert!(f.login.remember, "{how}: still ticked");
+            assert_eq!(f.recall.answer_for(&f.login), Some(false), "{how}");
+
+            assert!(f.frame(&[enter()]).is_none(), "{how}: Enter sends nothing");
+            assert!(f.hold.is_none(), "{how}: nor waits for the store");
+            assert_eq!(f.login.error.as_deref(), Some("Enter your password"));
+            f.wait_frames(20);
+            assert!(f.login.password.is_empty(), "{how}: still empty");
+
+            f.type_text("typed-new");
+            assert_eq!(f.play(&[enter()]), (A.into(), "typed-new".into()), "{how}");
+        }
+    }
+
+    /// A cleared box is the player's until the name or zone changes: picking
+    /// another zone and coming back is picking the name and zone afresh, and
+    /// the saved password is offered again then, and only then.
+    #[test]
+    fn a_cleared_box_is_offered_the_saved_password_again_only_on_a_new_choice() {
         let (mut f, _) = Form::with_both();
         f.filled();
-        f.type_text("q");
         f.frame(&[backspace()]);
-        f.idle(200);
-        assert!(f.login.password.is_empty(), "not straight away");
-        f.idle(400);
-        assert_eq!(f.login.password, SAVED);
+        f.idle(1000);
+        assert!(f.login.password.is_empty());
+
+        f.walk_to_zone_b();
+        f.until(|l| l.recalled.is_some());
+        assert_eq!(f.login.password, SAVED_B, "zone B's own");
+        f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
+        assert_eq!(f.login.server, A);
+        f.frame(&[]);
+        f.filled();
+
+        // And the same with the name: changed and changed back.
+        f.login.focus_on(Field::Password);
+        f.frame(&[backspace()]);
+        f.idle(1000);
+        assert!(f.login.password.is_empty());
+        f.login.name = "Pilo".into();
+        f.frame(&[]);
+        f.login.name = "Pilot".into();
+        f.filled();
+    }
+
+    /// The form back after a login that timed out, holding what was sent, and
+    /// the player clears it: it stays cleared, as on the first form. The same
+    /// with a password the player typed.
+    #[test]
+    fn a_box_cleared_after_the_form_comes_back_stays_cleared() {
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.back(None);
+        assert_eq!(f.login.password, SAVED, "back with what was sent");
+        f.frame(&[backspace()]);
+        f.idle(3000);
+        f.wait_frames(20);
+        assert!(f.login.password.is_empty(), "stays cleared");
+        assert!(f.frame(&[enter()]).is_none(), "and Enter sends nothing");
+
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        f.frame(&[backspace()]);
+        f.type_text("typed1");
+        assert_eq!(f.play(&[enter()]), (A.into(), "typed1".into()));
+        f.back(None);
+        f.hold_backspace(10);
+        f.idle(3000);
+        f.wait_frames(20);
+        assert!(
+            f.login.password.is_empty(),
+            "a typed one cleared stays so too"
+        );
     }
 
     /// A key takes back a waiting Play: the store answering afterwards does
@@ -4662,14 +4753,13 @@ mod saved_password_on_the_form {
         f.type_text("abc");
         assert_eq!(f.play(&[enter()]), (A.into(), "abc".into()));
 
-        // A pause after clearing: the saved password comes back, and the next
-        // key replaces it.
+        // A pause after clearing: the box stays as the player left it.
         let (mut f, _) = Form::with_both();
         f.filled();
         f.type_text("x");
         f.frame(&[backspace()]);
         f.idle(600);
-        assert_eq!(f.login.password, SAVED, "back after a pause");
+        assert!(f.login.password.is_empty(), "not back after a pause");
         f.type_text("abc");
         assert_eq!(f.play(&[enter()]), (A.into(), "abc".into()));
     }
@@ -4698,23 +4788,6 @@ mod saved_password_on_the_form {
             Some("NewOne7"),
             "let in: the new one"
         );
-    }
-
-    /// One stray key, then Backspace, before anything was sent: the saved
-    /// password comes back. And Play on the emptied box waits for it rather
-    /// than sending nothing.
-    #[test]
-    fn a_stray_key_does_not_lose_the_saved_password() {
-        let (mut f, _) = Form::with_both();
-        f.filled();
-        f.type_text("q");
-        f.frame(&[backspace()]);
-        assert!(f.login.password.is_empty());
-        // Enter at once sends nothing; the saved password comes back where
-        // the player can see it, and goes when they press again.
-        assert!(f.frame(&[enter()]).is_none());
-        f.until(|l| l.password == SAVED);
-        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
     }
 
     /// Unticking Remember deletes the saved password, and the copy the form

@@ -152,9 +152,15 @@ pub struct Login {
     /// wrong -- changed in another client, say -- and kept, it would be offered
     /// again, one Enter from another wrong try.
     pub saved_in_box: bool,
-    /// How many keys have gone into the password box, Backspace included, so
-    /// the store can tell a box the player is working in from one left empty.
-    pub edits: u64,
+    /// The account the form named when a key last went into the password box,
+    /// Backspace included. While the form still names it, the box is the
+    /// player's: the store never fills it, cleared or not, as SubSpace's box
+    /// was never filled again once its saved password had been put there at
+    /// start. A change of name or zone ends it ([`Recall::follow`]), and the
+    /// saved password for what is then named is offered as on a new form.
+    ///
+    /// [`Recall::follow`]: super::remember::Recall::follow
+    pub typed_for: Option<String>,
     /// This machine has a password store, so the Remember line is on the form.
     vault: bool,
     /// The account whose saved password the player has just unticked, for the
@@ -189,7 +195,7 @@ impl fmt::Debug for Login {
             .field("closed", &self.closed)
             .field("remember_for", &self.remember_for)
             .field("saved_in_box", &self.saved_in_box)
-            .field("edits", &self.edits)
+            .field("typed_for", &self.typed_for)
             .field("vault", &self.vault)
             .field("forget", &self.forget)
             .field("base", &self.base)
@@ -219,7 +225,7 @@ impl Default for Login {
             closed: Vec::new(),
             remember_for: None,
             saved_in_box: false,
-            edits: 0,
+            typed_for: None,
             vault: false,
             forget: None,
             base: Box::new(ServerOptions {
@@ -596,7 +602,7 @@ impl Login {
                 && (stroke.text.is_some_and(|c| !c.is_control())
                     || stroke.key == Some(KeyCode::Backspace));
             if editing {
-                self.edits = self.edits.wrapping_add(1);
+                self.typed_for = self.account();
                 self.saved_in_box = false;
                 if self.recalled.take().is_some() {
                     self.password.clear();
