@@ -158,7 +158,16 @@ pub struct Sandbox {
     brick_count: usize,
     last: Instant,
     acc: Duration,
+    /// Seconds since the game started, for animations, effect lifetimes and
+    /// screen objects: `played` as an `f32`, which is what they read.
     pub(super) clock: f32,
+    /// The running total `clock` is read from. Summed in a `Duration`, which
+    /// is exact, rather than in the `f32` itself: at a high frame rate each
+    /// frame's step falls below the `f32`'s resolution once the clock is a few
+    /// hours old, and it then stops advancing altogether (at 3,000 frames a
+    /// second, after about 2.3 hours), freezing every animation and leaving
+    /// every effect on screen for good.
+    played: Duration,
     pub(super) effects: Vec<Effect>,
     pub(super) menu: bool,
     pub(super) fps_view: hud::FpsView,
@@ -435,6 +444,7 @@ impl Sandbox {
             last: crate::clock::now(),
             acc: Duration::ZERO,
             clock: 0.0,
+            played: Duration::ZERO,
             effects: Vec::new(),
             menu: false,
             fps_view: Default::default(),
@@ -688,7 +698,8 @@ impl Sandbox {
             .saturating_duration_since(self.last)
             .min(Duration::from_millis(250));
         self.last = now;
-        self.clock += dt.as_secs_f32();
+        self.played += dt;
+        self.clock = self.played.as_secs_f32();
         self.fps.frame(now);
         while self.scripted.last().is_some_and(|(t, _)| self.clock >= *t) {
             if let Some((_, line)) = self.scripted.pop() {
@@ -3010,6 +3021,29 @@ mod tests {
         assert_eq!(super::view::lerp_pos(a, b, 12.0), (110.0, 100.0));
         assert_eq!(super::view::lerp_pos(a, b, -1.0), (100.0, 100.0));
         assert_eq!(lerp_direction(1_000, 3_000, 9.0), 3);
+    }
+
+    /// The clock animations read stood still after a few hours at a high frame
+    /// rate, because each frame's step was added to an `f32` that had grown too
+    /// large to take it. Summed in a `Duration` it keeps time; only the reading
+    /// is an `f32`.
+    #[test]
+    fn the_animation_clock_keeps_time_after_hours_at_a_high_frame_rate() {
+        use std::time::Duration;
+        let frame = Duration::from_micros(333); // 3,000 frames a second
+        let four_hours = Duration::from_secs(4 * 3600);
+        let mut played = four_hours;
+        let mut old = four_hours.as_secs_f32();
+        for _ in 0..3_000 {
+            played += frame;
+            old += frame.as_secs_f32();
+        }
+        let moved = played.as_secs_f32() - four_hours.as_secs_f32();
+        assert!(
+            (moved - 0.999).abs() < 0.002,
+            "a second of frames, {moved}s"
+        );
+        assert_eq!(old, four_hours.as_secs_f32(), "the old sum stood still");
     }
 
     #[test]
