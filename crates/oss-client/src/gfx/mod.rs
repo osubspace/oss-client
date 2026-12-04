@@ -812,6 +812,52 @@ impl Renderer {
         self.uploaded += rgba.len() as u64;
     }
 
+    /// Replaces one rectangle of a texture, `rect` as (x, y, w, h) in texels,
+    /// from `rgba`: the whole texture's pixels, `width` texels to a row, of
+    /// which only that rectangle is sent. A rectangle that does not fit in the
+    /// texture, or pixels too short to hold it, are ignored.
+    pub fn update_texture_rect(
+        &mut self,
+        id: TextureId,
+        rgba: &[u8],
+        width: u32,
+        (x, y, w, h): (u32, u32, u32, u32),
+    ) {
+        let Some(t) = self.gpu(id) else {
+            return;
+        };
+        let fits = w > 0
+            && h > 0
+            && width == t.width
+            && x.checked_add(w).is_some_and(|r| r <= t.width)
+            && y.checked_add(h).is_some_and(|b| b <= t.height)
+            && rgba.len() >= (t.width * t.height * 4) as usize;
+        if !fits {
+            log::warn!("texture rectangle update out of bounds ignored");
+            return;
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &t.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: u64::from(y * width + x) * 4,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.uploaded += u64::from(w * h * 4);
+    }
+
     /// Queues a quad at physical-pixel rectangle (x, y, w, h) showing `region` of
     /// `texture`, tinted by `color` (multiplied).
     #[allow(clippy::too_many_arguments)]
