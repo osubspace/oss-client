@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 /// A stage of a frame, in the order a frame passes through them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
+    /// The game's own frame: input, network and simulation (outside the
+    /// renderer). Timed by `--bench`; a windowed run leaves it out.
+    Update,
     /// The game building its vertex list on the CPU (outside the renderer).
     Draw,
     /// Waiting for room under the in-flight bound.
@@ -34,12 +37,16 @@ pub enum Stage {
     Submit,
     /// `queue.present`.
     Present,
+    /// Waiting for the GPU to finish the frame ([`super::Renderer::finish`]):
+    /// only an offscreen renderer does, so only `--bench` reports it.
+    Gpu,
     /// Everything above, plus whatever else the frame did.
     Frame,
 }
 
 impl Stage {
-    const ALL: [Stage; 8] = [
+    const ALL: [Stage; 10] = [
+        Stage::Update,
         Stage::Draw,
         Stage::Wait,
         Stage::Acquire,
@@ -47,6 +54,7 @@ impl Stage {
         Stage::Encode,
         Stage::Submit,
         Stage::Present,
+        Stage::Gpu,
         Stage::Frame,
     ];
 
@@ -56,6 +64,7 @@ impl Stage {
 
     fn name(self) -> &'static str {
         match self {
+            Stage::Update => "update",
             Stage::Draw => "draw",
             Stage::Wait => "wait",
             Stage::Acquire => "acquire",
@@ -63,6 +72,7 @@ impl Stage {
             Stage::Encode => "encode",
             Stage::Submit => "submit",
             Stage::Present => "present",
+            Stage::Gpu => "gpu",
             Stage::Frame => "FRAME",
         }
     }
@@ -82,6 +92,8 @@ pub struct FrameWork {
     pub quad_px: u64,
     /// Whether the starfield pass ran.
     pub stars: bool,
+    /// Texture bytes uploaded for the frame.
+    pub uploaded: u64,
 }
 
 /// Microsecond samples for one stage.
@@ -128,7 +140,7 @@ impl Samples {
 /// Records stage timings for the frames of one run.
 pub struct Perf {
     enabled: bool,
-    stages: [Samples; 8],
+    stages: [Samples; 10],
     /// Set at the start of each stage by [`Perf::begin`].
     mark: Instant,
     /// When the run started, for the overall frame rate.
@@ -144,6 +156,9 @@ pub struct Perf {
     total_vertices: u64,
     total_draws: u64,
     total_quad_px: u64,
+    total_uploaded: u64,
+    /// Frames that uploaded any texture bytes at all.
+    upload_frames: u64,
 }
 
 impl Perf {
@@ -164,7 +179,22 @@ impl Perf {
             total_vertices: 0,
             total_draws: 0,
             total_quad_px: 0,
+            total_uploaded: 0,
+            upload_frames: 0,
         }
+    }
+
+    /// Recording from now, whatever `OSS_PERF` says, and reporting only when
+    /// asked: what `--bench` times its frames with.
+    pub fn recording() -> Self {
+        let mut p = Self::from_env();
+        let now = Instant::now();
+        p.enabled = true;
+        p.interval = None;
+        p.started = now;
+        p.mark = now;
+        p.last_report = now;
+        p
     }
 
     /// What a value of `OSS_PERF` means: whether to record, and how often to
@@ -224,6 +254,8 @@ impl Perf {
             self.total_vertices += u64::from(work.vertices);
             self.total_draws += u64::from(work.draws);
             self.total_quad_px += work.quad_px;
+            self.total_uploaded += work.uploaded;
+            self.upload_frames += u64::from(work.uploaded > 0);
         }
     }
 
@@ -267,6 +299,12 @@ impl Perf {
             self.total_draws as f64 / self.frames.max(1) as f64,
             self.total_quad_px as f64 / self.frames.max(1) as f64,
             if self.work.stars { "on" } else { "off" },
+        );
+        log::info!(
+            "perf [{label}] texture uploads: {} KB in {} of {} frames",
+            self.total_uploaded / 1024,
+            self.upload_frames,
+            self.frames,
         );
         log::info!(
             "perf [{label}] {:>8} {:>7} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",

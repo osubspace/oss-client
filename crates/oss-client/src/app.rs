@@ -243,6 +243,8 @@ pub struct Options {
     /// plays by itself once the password store has looked up the password saved
     /// for that name and zone, or waits for one to be typed when there is none.
     pub form_plays_itself: bool,
+    /// `--bench`: time the game's frames with no window, then exit.
+    pub bench: Option<crate::bench::Bench>,
 }
 
 /// Waiting for the zone: shows progress until the arena is ready.
@@ -404,6 +406,9 @@ Put the game graphics in assets/classic beside the program, or point --assets-di
         Mode::Sandbox { map: None, .. } => crate::game::default_map::default_map(),
         Mode::Zone(_) | Mode::Login(_) | Mode::Replay(_) => Vec::new(),
     };
+    if let Some(bench) = &options.bench {
+        return crate::bench::run(&options, bench, &dir, &level);
+    }
 
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Poll);

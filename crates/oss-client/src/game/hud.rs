@@ -23,6 +23,11 @@ pub struct RadarCache {
     built_for: u32,
     /// Map revision it was built from (doors and bricks change the picture).
     revision: u64,
+    /// The image as it was last uploaded.
+    pixels: Vec<u8>,
+    /// The map's tiles it was drawn from, so that a change to a few of them
+    /// redraws and uploads a few pixels rather than the whole image.
+    cells: Vec<u8>,
 }
 
 pub fn draw(s: &mut Sandbox, c: &Canvas, r: &mut Renderer) {
@@ -104,12 +109,8 @@ pub(super) fn map_coordinate(x: f32, y: f32) -> String {
 /// local time, so the time zone comes from `jiff`, which `env_logger` already brings
 /// in; if the system zone can't be read it falls back to UTC rather than failing.
 pub(super) fn radar_text(x: f32, y: f32) -> String {
-    let now = jiff::Zoned::now();
-    format!(
-        "{}  {}",
-        clock_text(now.hour(), now.minute()),
-        map_coordinate(x, y)
-    )
+    let (hour, minute) = crate::clock::local_hour_minute();
+    format!("{}  {}", clock_text(hour, minute), map_coordinate(x, y))
 }
 
 /// A 12-hour clock with no leading zero on the hour, as nullspace's `sprintf` writes
@@ -508,17 +509,35 @@ fn ensure_radar(s: &mut Sandbox, r: &mut Renderer, view_w: u32) {
     // as in nullspace.
     let zoom = s.map_zoom().unwrap_or(DEFAULT_MAP_ZOOM).max(1);
     let full_dim = (view_w * 8 / zoom).clamp(64, 4096);
-    if s.radar.as_ref().is_some_and(|rd| {
-        rd.built_for == view_w && rd.revision == revision && rd.full_dim == full_dim
-    }) {
-        return;
+    if let Some(rd) = s.radar.as_mut()
+        && rd.built_for == view_w
+        && rd.full_dim == full_dim
+    {
+        if rd.revision == revision {
+            return;
+        }
+        // Doors opening and closing are most of what changes the map, and in
+        // some arenas they change every tick: redrawing the whole image for them,
+        // and sending all of it to the GPU, was most of a frame at 1080p. Only
+        // the tiles that changed are redrawn, and only their pixels go.
+        let now = s.world.map.cells();
+        if let Some(rects) = redraw_changed(&mut rd.pixels, &mut rd.cells, now, full_dim) {
+            for rect in rects {
+                r.update_texture_rect(rd.texture, &rd.pixels, full_dim, rect);
+            }
+            rd.revision = revision;
+            return;
+        }
     }
     let pixels = radar_image(&s.world.map, full_dim);
+    let cells = s.world.map.cells().to_vec();
     match &mut s.radar {
         Some(rd) if rd.full_dim == full_dim => {
             r.update_texture(rd.texture, &pixels);
             rd.built_for = view_w;
             rd.revision = revision;
+            rd.pixels = pixels;
+            rd.cells = cells;
         }
         Some(rd) => {
             r.recreate_texture(rd.texture, full_dim, full_dim, &pixels);
@@ -527,6 +546,8 @@ fn ensure_radar(s: &mut Sandbox, r: &mut Renderer, view_w: u32) {
                 full_dim,
                 built_for: view_w,
                 revision,
+                pixels,
+                cells,
             };
         }
         None => {
@@ -536,8 +557,138 @@ fn ensure_radar(s: &mut Sandbox, r: &mut Renderer, view_w: u32) {
                 full_dim,
                 built_for: view_w,
                 revision,
+                pixels,
+                cells,
             });
         }
+    }
+}
+
+/// Past this many changed tiles the whole radar image is redrawn instead: an
+/// arena change, say, rather than doors.
+const RADAR_REDRAW_LIMIT: usize = 16 * 1024;
+
+/// A rectangle of the radar image: x, y, width, height, in pixels.
+type Rect = (u32, u32, u32, u32);
+
+/// Brings `pixels`, the radar image `dim` square drawn from `cells`, up to date
+/// with the map's tiles `now`, redrawing only the pixels of tiles that changed,
+/// exactly as [`radar_image`] would draw them. Returns rectangles of the image
+/// that together cover every pixel that may differ from what was uploaded, or
+/// `None` if so much changed that the image should be drawn again from scratch.
+fn redraw_changed(pixels: &mut [u8], cells: &mut [u8], now: &[u8], dim: u32) -> Option<Vec<Rect>> {
+    const N: usize = 1024;
+    if cells.len() != N * N || now.len() != N * N || pixels.len() != (dim * dim * 4) as usize {
+        return None;
+    }
+    // Doors are reported as changed every time their timer comes round, even
+    // when they come out as they were -- in some arenas every tick, and nothing
+    // on the map moves. A straight comparison of the whole map says so fastest.
+    if cells == now {
+        return Some(Vec::new());
+    }
+    let mut changed = Vec::new();
+    // Compared eight tiles at a time: the whole map is a megabyte, and on a
+    // frame where doors moved this is most of the work.
+    let (was, is) = (cells.as_chunks::<8>().0, now.as_chunks::<8>().0);
+    for (i, (old, new)) in was.iter().zip(is).enumerate() {
+        if old != new {
+            changed.extend((0..8).filter(|&j| old[j] != new[j]).map(|j| i * 8 + j));
+            if changed.len() > RADAR_REDRAW_LIMIT {
+                return None;
+            }
+        }
+    }
+    cells.copy_from_slice(now);
+    let n = dim as usize;
+    let mut dirty: Vec<Rect> = Vec::with_capacity(changed.len());
+    for i in changed {
+        let (tx, ty) = ((i % N) as u32, (i / N) as u32);
+        if dim < 1024 {
+            // One pixel stands for several tiles and shows the last of them
+            // drawn, in the order `radar_image` draws them: so the pixel is
+            // worked out again from all of its tiles.
+            let (px, py) = (tx * dim / 1024, ty * dim / 1024);
+            let (xs, ys) = (radar_tiles_of(px, dim), radar_tiles_of(py, dim));
+            let shown = ys
+                .rev()
+                .flat_map(|y| {
+                    let row = &now[y as usize * N..];
+                    xs.clone().rev().map(move |x| row[x as usize])
+                })
+                .find(|&id| !radar_skips(id));
+            let rgba = shown.map_or(RADAR_BG, radar_color);
+            let at = (py as usize * n + px as usize) * 4;
+            pixels[at..at + 4].copy_from_slice(&rgba);
+            dirty.push((px, py, 1, 1));
+        } else {
+            let rgba = radar_color(now[i]);
+            let (xs, ys) = (radar_pixels_of(tx, dim), radar_pixels_of(ty, dim));
+            for y in ys.clone() {
+                for x in xs.clone() {
+                    let at = (y as usize * n + x as usize) * 4;
+                    pixels[at..at + 4].copy_from_slice(&rgba);
+                }
+            }
+            dirty.push((xs.start, ys.start, xs.len() as u32, ys.len() as u32));
+        }
+    }
+    Some(merge_rows(dirty))
+}
+
+/// Joins rectangles into bands of rows: every rectangle whose rows touch or
+/// overlap a band's goes into it, and each band becomes one rectangle as wide as
+/// what is in it. A handful of uploads rather than one per door, without
+/// sending the whole width of the map between two doors far apart.
+fn merge_rows(mut rects: Vec<Rect>) -> Vec<Rect> {
+    rects.sort_unstable_by_key(|r| (r.1, r.0));
+    let mut out: Vec<Rect> = Vec::new();
+    for (x, y, w, h) in rects {
+        match out.last_mut() {
+            Some(b) if y <= b.1 + b.3 => {
+                let (x0, x1) = (b.0.min(x), (b.0 + b.2).max(x + w));
+                b.3 = (b.1 + b.3).max(y + h) - b.1;
+                (b.0, b.2) = (x0, x1 - x0);
+            }
+            _ => out.push((x, y, w, h)),
+        }
+    }
+    out
+}
+
+/// The tiles one pixel of a radar `dim` across (under 1024) stands for, along one
+/// axis: those `t` with `t * dim / 1024 == p`.
+fn radar_tiles_of(p: u32, dim: u32) -> std::ops::Range<u32> {
+    let lo = (p * 1024).div_ceil(dim);
+    let hi = ((p + 1) * 1024).div_ceil(dim).min(1024);
+    lo..hi
+}
+
+/// The pixels one tile covers on a radar `dim` across (1024 or more), along one
+/// axis: those `g` with `g * 1024 / dim == t`.
+fn radar_pixels_of(t: u32, dim: u32) -> std::ops::Range<u32> {
+    let lo = (t * dim).div_ceil(1024);
+    let hi = ((t + 1) * dim).div_ceil(1024).min(dim);
+    lo..hi
+}
+
+/// The radar's background, which empty space, flags and the tiles with no
+/// picture are drawn as.
+const RADAR_BG: [u8; 4] = [10, 25, 10, 255];
+
+/// A tile the downsampled radar leaves out, so that the wall beside it shows.
+fn radar_skips(id: u8) -> bool {
+    id == 0 || id == tile::FLAG || id > 241
+}
+
+/// A tile's colour on the radar, as Continuum's.
+fn radar_color(id: u8) -> [u8; 4] {
+    match id {
+        0 | tile::FLAG | 242.. => RADAR_BG,
+        tile::SAFE => [24, 82, 24, 255],
+        tile::GOAL => [255, 57, 8, 255],
+        tile::FIRST_DOOR..=tile::LAST_DOOR => [173, 173, 173, 255],
+        _ => [90, 90, 90, 255],
     }
 }
 
@@ -805,16 +956,8 @@ pub(super) fn fps_line_y(statbox_bottom: f32) -> f32 {
 
 /// Builds the whole-map radar image, `dim`×`dim` RGBA. Colours match Continuum's radar.
 pub fn radar_image(map: &TileMap, dim: u32) -> Vec<u8> {
-    const BG: [u8; 4] = [10, 25, 10, 255];
-    let color = |id: u8| -> [u8; 4] {
-        match id {
-            0 | tile::FLAG | 242.. => BG,
-            tile::SAFE => [24, 82, 24, 255],
-            tile::GOAL => [255, 57, 8, 255],
-            tile::FIRST_DOOR..=tile::LAST_DOOR => [173, 173, 173, 255],
-            _ => [90, 90, 90, 255],
-        }
-    };
+    const BG: [u8; 4] = RADAR_BG;
+    let color = radar_color;
     let n = dim as usize;
     let mut out = vec![0u8; n * n * 4];
     for px in out.as_chunks_mut::<4>().0 {
@@ -826,7 +969,7 @@ pub fn radar_image(map: &TileMap, dim: u32) -> Vec<u8> {
             let dy = (y * dim / 1024) as usize;
             for x in 0..1024u32 {
                 let id = map.get(x as i32, y as i32);
-                if id == 0 || id == tile::FLAG || id > 241 {
+                if radar_skips(id) {
                     continue;
                 }
                 let i = (dy * n + (x * dim / 1024) as usize) * 4;
@@ -1020,6 +1163,90 @@ mod tests {
         let img = radar_image(&map, 512);
         let i = (250 * 512 + 250) * 4;
         assert_eq!(&img[i..i + 4], &[90, 90, 90, 255]);
+    }
+
+    /// A made-up arena: walls, safe zone, goals, flags and a scattering of doors,
+    /// some of them open (an open door is a flag tile, as the sim leaves it).
+    fn arena_with_doors(seed: u32) -> (TileMap, Vec<(i32, i32)>) {
+        let mut rng = seed;
+        let mut next = move || {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            rng >> 8
+        };
+        let mut map = TileMap::empty();
+        let mut doors = Vec::new();
+        for _ in 0..40_000 {
+            let (x, y) = ((next() % 1024) as i32, (next() % 1024) as i32);
+            let id = match next() % 10 {
+                0 => tile::SAFE,
+                1 => tile::GOAL,
+                2 => tile::FLAG,
+                3 => 250,
+                4 | 5 => {
+                    doors.push((x, y));
+                    tile::FIRST_DOOR + (next() % 8) as u8
+                }
+                _ => 1 + (next() % 160) as u8,
+            };
+            map.set(x, y, id);
+        }
+        (map, doors)
+    }
+
+    /// Doors opening and closing redraw only their own pixels, and the picture
+    /// that results is exactly the one drawn from scratch -- at every radar size,
+    /// shrunk (where one pixel stands for several tiles and shows the last one
+    /// drawn) or grown -- and the rectangles sent to the GPU cover every pixel
+    /// that changed.
+    #[test]
+    fn a_door_changing_redraws_the_radar_exactly_as_from_scratch() {
+        for dim in [64, 312, 640, 1000, 1024, 1536, 1920] {
+            let (mut map, doors) = arena_with_doors(dim);
+            let mut pixels = radar_image(&map, dim);
+            let mut cells = map.cells().to_vec();
+            for round in 0..6u32 {
+                let mut uploaded = pixels.clone();
+                for (k, &(x, y)) in doors.iter().enumerate() {
+                    if (k as u32 + round).is_multiple_of(3) {
+                        let shut = map.get(x, y) == tile::FLAG;
+                        let id = tile::FIRST_DOOR + (k % 8) as u8;
+                        map.set(x, y, if shut { id } else { tile::FLAG });
+                    }
+                }
+                let rects = redraw_changed(&mut pixels, &mut cells, map.cells(), dim)
+                    .expect("a few thousand doors are redrawn in place");
+                let fresh = radar_image(&map, dim);
+                assert!(pixels == fresh, "radar {dim}, round {round}: the picture");
+                let n = dim as usize;
+                for (x, y, w, h) in rects {
+                    for row in y..y + h {
+                        let at = (row as usize * n + x as usize) * 4;
+                        let len = w as usize * 4;
+                        uploaded[at..at + len].copy_from_slice(&pixels[at..at + len]);
+                    }
+                }
+                assert!(uploaded == fresh, "radar {dim}, round {round}: the uploads");
+            }
+        }
+    }
+
+    /// An arena change is not redrawn tile by tile: past a limit the whole
+    /// image is drawn again.
+    #[test]
+    fn a_whole_new_map_is_drawn_from_scratch() {
+        let (old, _) = arena_with_doors(1);
+        let (new, _) = arena_with_doors(2);
+        let mut pixels = radar_image(&old, 312);
+        let mut cells = old.cells().to_vec();
+        assert_eq!(
+            redraw_changed(&mut pixels, &mut cells, new.cells(), 312),
+            None
+        );
+        assert_eq!(
+            redraw_changed(&mut pixels, &mut cells, old.cells(), 312),
+            Some(Vec::new()),
+            "and nothing changed is nothing to send"
+        );
     }
 
     #[test]

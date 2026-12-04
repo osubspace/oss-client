@@ -401,7 +401,7 @@ impl Online {
             session,
             source: Source::Replay {
                 player: Box::new(player),
-                start: Instant::now(),
+                start: crate::clock::now(),
                 ended: false,
             },
             cache: MapCache::new(std::env::temp_dir()),
@@ -451,7 +451,9 @@ impl Online {
     pub fn now_ms(&self) -> u64 {
         match &self.source {
             Source::Live(d) => d.now_ms(),
-            Source::Replay { start, .. } => start.elapsed().as_millis() as u64,
+            Source::Replay { start, .. } => crate::clock::now()
+                .saturating_duration_since(*start)
+                .as_millis() as u64,
         }
     }
 

@@ -102,6 +102,15 @@ Options:
   --quit-at <secs>          Leave after this many seconds (testing; with
                             OSS_PERF set, prints the frame-time distribution)
   --autopilot               Fly and shoot automatically (testing)
+  --bench <WxH>             With --replay or --sandbox: draw the game at this
+                            size with no window, on a fixed clock, and print how
+                            long each stage of a frame took (testing)
+  --bench-fps <n>           Frames a second of game time to draw (default 300)
+  --bench-from <secs>       Run this far into the arena before timing frames
+  --bench-for <secs>        Time this many seconds (default: to the end of the
+                            replay; 20 in the sandbox)
+  --bench-shots <dir>       Also save a frame every --bench-every seconds
+                            (default 10) and log a hash of its pixels
   --send <secs>:<line>      Type this line in game <secs> after the arena loads,
                             as if you had typed it (repeatable; testing)
   -h, --help                Show this help
@@ -201,6 +210,8 @@ fn parse_args(
     let mut directories = Vec::new();
     let mut open_zones = false;
     let mut security = None;
+    let mut bench_size = None;
+    let mut bench = crate::bench::Bench::default();
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
@@ -298,6 +309,25 @@ fn parse_args(
             "--attach" => attach = Some(value("--attach")?),
             "--record" => record = Some(PathBuf::from(value("--record")?)),
             "--replay" => replay = Some(PathBuf::from(value("--replay")?)),
+            "--bench" => {
+                bench_size = Some(
+                    crate::bench::parse_size(&value("--bench")?)
+                        .ok_or("--bench needs <width>x<height>, e.g. 1920x1080")?,
+                );
+            }
+            "--bench-fps" => {
+                bench.fps = value("--bench-fps")?
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=10_000).contains(n))
+                    .ok_or("--bench-fps must be 1-10000")?;
+            }
+            "--bench-from" => bench.from = secs_value("--bench-from", &value("--bench-from")?)?,
+            "--bench-for" => bench.secs = Some(secs_value("--bench-for", &value("--bench-for")?)?),
+            "--bench-shots" => bench.shots = Some(PathBuf::from(value("--bench-shots")?)),
+            "--bench-every" => {
+                bench.shot_every = secs_value("--bench-every", &value("--bench-every")?)?.max(0.01)
+            }
             "--settings" => open_settings = true,
             "--press" => {
                 let arg = value("--press")?;
@@ -426,6 +456,7 @@ fn parse_args(
     // tap's down ahead of its up when both land on the same instant.
     press.sort_by(|a, b| a.at.total_cmp(&b.at));
     pointer.sort_by(|a, b| a.at.total_cmp(&b.at));
+    let bench = bench_size.map(|size| crate::bench::Bench { size, ..bench });
     if let Some(path) = replay {
         if sandbox || server.is_some() {
             return Err("--replay can't be combined with --sandbox or --server".into());
@@ -467,6 +498,7 @@ fn parse_args(
             login_file: None,
             saved: Default::default(),
             form_plays_itself: false,
+            bench,
         }));
     }
     let mut form_plays_itself = false;
@@ -555,11 +587,20 @@ fn parse_args(
         login_file: None,
         saved: Default::default(),
         form_plays_itself,
+        bench,
     }))
 }
 
 /// Reads the settings file and fills in what the command line didn't set.
 /// The `<seconds>:<key>` both `--press` and `--hold` start with.
+/// A number of seconds for one of the `--bench` options: 0 to a day.
+fn secs_value(flag: &str, v: &str) -> Result<f32, String> {
+    v.parse::<f32>()
+        .ok()
+        .filter(|s| (0.0..=86_400.0).contains(s))
+        .ok_or_else(|| format!("{flag} takes a number of seconds"))
+}
+
 fn scripted_key(flag: &str, arg: &str) -> Result<(f32, winit::keyboard::KeyCode), String> {
     let (at, name) = arg
         .split_once(':')

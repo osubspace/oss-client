@@ -67,9 +67,11 @@
 //! packets.
 
 pub mod app;
+pub mod bench;
 pub mod cli;
 
 mod audio;
+mod clock;
 mod config;
 mod game;
 mod gfx;
