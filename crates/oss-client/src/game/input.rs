@@ -1063,6 +1063,28 @@ impl InputState {
 mod tests {
     use super::*;
 
+    /// A settings file saved before the page keys existed lists `statbox_up`
+    /// and `statbox_down` and nothing for the pages. It still gets Shift+PgUp and
+    /// Shift+PgDn, because the file is read over the default table.
+    #[test]
+    fn an_older_settings_file_still_pages_the_stat_box() {
+        let (cfg, warnings) =
+            crate::config::Config::parse("[keys]\nstatbox_up = PageUp\nstatbox_down = PageDown\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let shift = |key| Binding {
+            key,
+            mods: Mods::Shift,
+        };
+        assert_eq!(
+            cfg.bindings.get(Action::StatBoxPageUp),
+            &[shift(KeyCode::PageUp)]
+        );
+        assert_eq!(
+            cfg.bindings.get(Action::StatBoxPageDown),
+            &[shift(KeyCode::PageDown)]
+        );
+    }
+
     #[test]
     fn a_key_is_the_chat_line_s_only_once_there_is_a_line() {
         // SubSpace and Continuum have no chat mode, so the keyboard is shared. The

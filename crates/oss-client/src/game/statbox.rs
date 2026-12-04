@@ -166,9 +166,11 @@ pub struct StatBox {
     top: usize,
     /// Player at the selection, from the last layout.
     selected_pid: Option<i16>,
-    /// Rows shown at once: Esc then PgUp/PgDn.
+    /// Rows the player has asked for with Esc then PgUp/PgDn.
     rows: usize,
-    /// Most rows the screen has room for, from [`StatBox::fit`].
+    /// Most rows the screen has room for, from [`StatBox::fit`]. The box shows
+    /// the smaller of the two, so a screen that is small for a moment (a change
+    /// of pixel scale, a window dragged smaller) does not lose the size asked for.
     max_rows: usize,
     /// The Frequency view's tick, which is on a team.
     team: TeamTick,
@@ -234,8 +236,8 @@ impl StatBox {
     pub fn page(&mut self, down: bool) {
         match self.view {
             View::Hidden | View::Frequency => self.move_selection(down),
-            _ if down => self.selected += self.rows,
-            _ => self.selected = self.selected.saturating_sub(self.rows),
+            _ if down => self.selected += self.shown(),
+            _ => self.selected = self.selected.saturating_sub(self.shown()),
         }
     }
 
@@ -243,19 +245,24 @@ impl StatBox {
     /// [`MIN_ROWS`] and what the screen has room for. The box can be hidden while
     /// it is sized; the size is kept for when it comes back.
     pub fn resize(&mut self, grow: bool) {
+        let shown = self.shown();
         self.rows = if grow {
-            (self.rows + 1).min(self.max_rows)
+            (shown + 1).min(self.max_rows)
         } else {
-            self.rows.saturating_sub(1).max(MIN_ROWS)
+            shown.saturating_sub(1).max(MIN_ROWS)
         };
+    }
+
+    /// Rows shown at once: what was asked for, as far as the screen allows.
+    fn shown(&self) -> usize {
+        self.rows.min(self.max_rows)
     }
 
     /// The screen is `view_h` game pixels high. The box may take a third of it,
     /// counted in 12-pixel rows, which is SubSpace 1.35's limit: 13 rows at
-    /// 640×480, 21 at 1024×768. A box bigger than that is cut down to it.
+    /// 640×480, 21 at 1024×768. A box bigger than that is shown cut down to it.
     pub fn fit(&mut self, view_h: f32) {
         self.max_rows = ((view_h.max(0.0) / (3.0 * ROW)) as usize).max(MIN_ROWS);
-        self.rows = self.rows.min(self.max_rows);
     }
 
     /// A new arena: a fresh list, in the size the player gave the box.
@@ -294,10 +301,10 @@ impl StatBox {
         self.selected_pid = order.get(self.selected).map(|e| e.pid);
         if self.selected < self.top {
             self.top = self.selected;
-        } else if self.selected >= self.top + self.rows {
-            self.top = self.selected + 1 - self.rows;
+        } else if self.selected >= self.top + self.shown() {
+            self.top = self.selected + 1 - self.shown();
         }
-        self.top = self.top.min(order.len().saturating_sub(self.rows));
+        self.top = self.top.min(order.len().saturating_sub(self.shown()));
         let mut l = Layout::default();
         let count = players.len().to_string();
         let width = match self.view {
@@ -332,7 +339,7 @@ impl StatBox {
                 self.full(&mut l, &order, my_freq, &count);
                 452.0
             }
-            View::Frequency => frequency(&mut l, &order, my_freq, self.rows, &mut self.team),
+            View::Frequency => frequency(&mut l, &order, my_freq, self.shown(), &mut self.team),
             View::Hidden => unreachable!(),
         };
         let bottom = l
@@ -357,7 +364,7 @@ impl StatBox {
             .iter()
             .enumerate()
             .skip(self.top)
-            .take(self.rows)
+            .take(self.shown())
             .enumerate()
         {
             let y = BORDER + HEADER_HEIGHT + 1.0 + row as f32 * ROW;
@@ -372,7 +379,7 @@ impl StatBox {
         let mut lines = 0;
         let mut previous: Option<i16> = order.get(self.top.wrapping_sub(1)).map(|e| e.freq);
         for (i, e) in order.iter().enumerate().skip(self.top) {
-            if lines >= self.rows {
+            if lines >= self.shown() {
                 break;
             }
             if previous != Some(e.freq) {
@@ -394,7 +401,7 @@ impl StatBox {
                 previous = Some(e.freq);
                 y += ROW;
                 lines += 1;
-                if lines >= self.rows {
+                if lines >= self.shown() {
                     break;
                 }
             }
@@ -693,6 +700,26 @@ mod tests {
         sb.cycle();
         sb.new_arena();
         assert_eq!(sb.view, View::default());
+        assert_eq!(names(&sb.layout(0, &ps).unwrap()).len(), 12);
+    }
+
+    /// A screen that is small for a moment -- Ctrl+= to a bigger pixel scale,
+    /// a window dragged smaller -- shows fewer rows, and the box comes back to
+    /// the size asked for when there is room again.
+    #[test]
+    fn a_small_screen_for_a_moment_keeps_the_size() {
+        let ps: Vec<Entry> = (0..40)
+            .map(|i| p(i, &format!("p{i:02}"), 0, 0, 0, 0))
+            .collect();
+        let mut sb = StatBox::default();
+        sb.fit(135.0);
+        assert_eq!(names(&sb.layout(0, &ps).unwrap()).len(), 3);
+        sb.fit(1080.0);
+        assert_eq!(names(&sb.layout(0, &ps).unwrap()).len(), DEFAULT_ROWS);
+        // Sizing while the cap holds it down steps from what is on screen, so
+        // the first PgUp is one row fewer, not one of several silent presses.
+        sb.fit(480.0);
+        sb.resize(false);
         assert_eq!(names(&sb.layout(0, &ps).unwrap()).len(), 12);
     }
 
