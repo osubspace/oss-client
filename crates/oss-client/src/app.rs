@@ -147,8 +147,8 @@ pub struct Options {
     pub assets_dir: Option<PathBuf>,
     /// A Continuum install to take assets from (`--continuum-dir`).
     pub continuum_dir: Option<PathBuf>,
-    /// Integer pixel scale; `None` picks one from the display's DPI.
-    pub scale: Option<u32>,
+    /// Pixel scale, a quarter from 1 to 8; `None` takes it from the display.
+    pub scale: Option<f32>,
     pub vsync: bool,
     pub fullscreen: bool,
     /// Save a frame to this file after a short warm-up, then exit.
@@ -220,7 +220,7 @@ pub struct Options {
     pub open_zones: bool,
     /// Accessibility settings.
     pub palette: crate::game::palette::PaletteKind,
-    pub ui_scale: u32,
+    pub ui_scale: f32,
     /// Gamepad buttons per action.
     pub pad: crate::game::input::PadBindings,
     /// `--lvz`: LVZ files to show in the sandbox.
@@ -296,7 +296,7 @@ struct Running {
     window: Arc<Window>,
     renderer: Renderer,
     screen: Screen,
-    scale: u32,
+    scale: f32,
     started: std::time::Instant,
     captured: bool,
     /// The window can't be seen (minimised/covered); Windows then stops sending
@@ -589,7 +589,7 @@ impl ApplicationHandler for App {
                 apply_settings(&self.options, &mut z);
                 let z = &z;
                 let size = window.inner_size();
-                let res = ((size.width / scale) as u16, (size.height / scale) as u16);
+                let res = view_size(size.width, size.height, scale);
                 let net = match Online::connect(z, res, &self.options.supplied) {
                     Ok(n) => n,
                     Err(e) => return self.fail(event_loop, e),
@@ -753,7 +753,7 @@ impl ApplicationHandler for App {
                 let Some(run) = self.running.as_mut() else {
                     return;
                 };
-                let scale = run.scale.max(1) as f64;
+                let scale = f64::from(run.scale.max(1.0));
                 let at = ((position.x / scale) as f32, (position.y / scale) as f32);
                 self.cursor = Some(at);
                 if matches!(run.screen, Screen::Login(_)) || self.settings.is_some() {
@@ -1016,10 +1016,7 @@ impl App {
                         ls.login.save(path);
                     }
                     let size = run.window.inner_size();
-                    let res = (
-                        (size.width / run.scale) as u16,
-                        (size.height / run.scale) as u16,
-                    );
+                    let res = view_size(size.width, size.height, run.scale);
                     match Online::connect(&opts, res, &self.options.supplied) {
                         Ok(net) => {
                             self.zone_names = ls
@@ -1366,7 +1363,7 @@ fn draw_settings(
     ui: &mut SettingsUi,
     screen: &Screen,
     r: &mut Renderer,
-    scale: u32,
+    scale: f32,
     cursor: Option<(f32, f32)>,
 ) {
     let (art, atlas) = match screen {
@@ -1467,10 +1464,27 @@ impl App {
 /// stayed.
 /// Used both for the first frame and when the settings are saved, so the two
 /// cannot disagree.
-fn wanted_scale(chosen: Option<u32>, display_factor: f64) -> u32 {
-    chosen
-        .unwrap_or_else(|| display_factor.round().max(1.0) as u32)
-        .clamp(1, 8)
+///
+/// The display's own factor is taken to the nearest quarter, not to a whole
+/// number: a display at 150% runs at 1.5, where it used to be rounded up to 2.
+/// That is also what Windows does to a program that knows nothing of display
+/// scaling, which is every client of the original game's day: it draws one
+/// pixel per pixel and Windows stretches the window by the display's factor.
+/// A display at 100% runs at 1, one screen pixel to a game pixel, which is how
+/// both original clients draw.
+fn wanted_scale(chosen: Option<f32>, display_factor: f64) -> f32 {
+    let scale = chosen.unwrap_or_else(|| crate::config::to_quarter(display_factor as f32));
+    crate::config::to_quarter(scale).clamp(1.0, crate::config::SCALE_MAX)
+}
+
+/// The size of the view in game pixels, as the zone is told it at entry: the
+/// window's size over the pixel scale.
+fn view_size(width: u32, height: u32, scale: f32) -> (u16, u16) {
+    let s = scale.max(1.0);
+    (
+        (width as f32 / s).min(f32::from(u16::MAX)) as u16,
+        (height as f32 / s).min(f32::from(u16::MAX)) as u16,
+    )
 }
 
 /// A new screenshot file: `screenshots/oss-YYYY-MM-DD-HHMMSS.png` beside the
@@ -1553,7 +1567,7 @@ fn ping_color(ping_ms: Option<u32>) -> u32 {
 fn draw_start_screen(
     ls: &mut LoginScreen,
     r: &mut Renderer,
-    scale: u32,
+    scale: f32,
     cursor: Option<(f32, f32)>,
 ) {
     let c = Canvas::new(&ls.art, ls.atlas, r.size(), scale, (0.0, 0.0));
@@ -2400,7 +2414,7 @@ scale = 3
 
         // This run does what the command line asked.
         assert!(o.directories.iter().any(|d| d == "127.0.0.1:4991"));
-        assert_eq!(o.scale, Some(1));
+        assert_eq!(o.scale, Some(1.0));
         assert!(o.mute);
         // What a Save would write is the file's own, untouched.
         let saved = current_config(&o).to_text(&o.supplied.mechanisms);
@@ -2508,14 +2522,38 @@ scale = 3
     fn zero_means_the_display_rather_than_no_change() {
         // "From display" reaches here as `None`, and must come back as a real
         // scale. Returning the old one is what made the setting look dead.
-        assert_eq!(wanted_scale(None, 1.0), 1, "an ordinary display");
-        assert_eq!(wanted_scale(None, 2.0), 2, "a high-DPI one");
-        assert_eq!(wanted_scale(None, 1.5), 2, "rounded, not truncated");
-        assert_eq!(wanted_scale(None, 0.0), 1, "never zero, whatever is asked");
+        assert_eq!(wanted_scale(None, 1.0), 1.0, "an ordinary display");
+        assert_eq!(wanted_scale(None, 2.0), 2.0, "a high-DPI one");
+        assert_eq!(
+            wanted_scale(None, 1.5),
+            1.5,
+            "150% is 1.5, not rounded to 2"
+        );
+        assert_eq!(wanted_scale(None, 1.25), 1.25);
+        assert_eq!(wanted_scale(None, 1.1), 1.0, "to the nearest quarter");
+        assert_eq!(
+            wanted_scale(None, 0.0),
+            1.0,
+            "never zero, whatever is asked"
+        );
         // A chosen scale is kept, and kept inside what the renderer accepts.
-        assert_eq!(wanted_scale(Some(3), 1.0), 3);
-        assert_eq!(wanted_scale(Some(99), 1.0), 8);
-        assert_eq!(wanted_scale(Some(0), 2.0), 1, "0 as a value, not as None");
+        assert_eq!(wanted_scale(Some(3.0), 1.0), 3.0);
+        assert_eq!(wanted_scale(Some(1.75), 2.0), 1.75);
+        assert_eq!(wanted_scale(Some(99.0), 1.0), 8.0);
+        assert_eq!(
+            wanted_scale(Some(0.0), 2.0),
+            1.0,
+            "0 as a value, not as None"
+        );
+    }
+
+    /// The zone is told the view in game pixels, which at a middle scale is
+    /// the window over a fraction.
+    #[test]
+    fn the_view_the_zone_is_told_follows_a_middle_scale() {
+        assert_eq!(view_size(1920, 1080, 1.0), (1920, 1080));
+        assert_eq!(view_size(1920, 1080, 1.5), (1280, 720));
+        assert_eq!(view_size(5120, 1440, 1.25), (4096, 1152));
     }
 
     /// The zone's name between "Open SubSpace" and the address when the zone

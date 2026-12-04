@@ -57,11 +57,19 @@ the start-up screen.
 
 ## Accessibility and scaling
 
+Neither SubSpace nor Continuum scales anything: one game pixel is one screen pixel, so a
+bigger screen shows more of the map, and a player who wanted it larger picked a lower
+resolution and let the monitor stretch it. Pixel scale 1 is that. `[video] scale` (or
+`--scale <n>`) draws the world and the interface larger, from 1 to 8 in quarters: 1.25, 1.5
+and 1.75 sit between 1 and 2, and 1.5 on a 1920x1080 screen shows what Continuum shows at
+1280x720. The default, 0, takes the scale from the display's own scaling setting to the
+nearest quarter: 1 at 100%, 1.5 at 150%. `Ctrl +/-` steps through the same scales in game.
+
 `[accessibility] palette` picks a colour-blind or high-contrast palette; `ui_scale` draws the
-interface larger than the world, so the chat, stat box and menus can be read at a size that
-suits you without zooming the game. `--scale <n>` sets the integer pixel scale for the world
-(the default comes from the display's DPI), `Ctrl +/-` changes it in game, and `--fullscreen`
-is borderless. `--vsync` caps the frame rate to the display refresh; `--mute` turns the sound
+interface larger than the world, in quarters from 0 to 4, so the chat, stat box and menus can
+be read at a size that suits you without zooming the game: 0.5 gives a 12x18 font in place of
+8x12. The radar stays a sixth of the screen's width, as in both originals. `--fullscreen` is
+borderless. `--vsync` caps the frame rate to the display refresh; `--mute` turns the sound
 off.
 
 ## Where graphics and sounds come from

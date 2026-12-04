@@ -285,10 +285,6 @@ fn fit(s: &str, room: usize) -> String {
     cut
 }
 
-/// The highest pixel scale the window offers; the renderer takes no more.
-const SCALE_MAX: i32 = 8;
-/// The most the interface can be drawn larger than the world.
-const INTERFACE_MAX: i32 = 4;
 /// How far one press moves the volume.
 const VOLUME_STEP: i32 = 5;
 
@@ -566,8 +562,9 @@ impl SettingsUi {
         };
         match row {
             Row::Scale => {
-                let v = around(self.cfg.scale.unwrap_or(0) as i32 + dir, SCALE_MAX);
-                self.cfg.scale = (v > 0).then_some(v as u32);
+                let now = self.cfg.scale.unwrap_or(0.0);
+                let v = crate::config::step_choice(&crate::config::SCALE_CHOICES, now, dir, wrap);
+                self.cfg.scale = (v > 0.0).then_some(v);
             }
             Row::Volume => {
                 // To the next multiple of the step, so a volume of 63 from the
@@ -581,7 +578,9 @@ impl SettingsUi {
                 self.cfg.volume = around(next, 100) as u32;
             }
             Row::InterfaceSize => {
-                self.cfg.ui_scale = around(self.cfg.ui_scale as i32 + dir, INTERFACE_MAX) as u32;
+                let choices = &crate::config::INTERFACE_CHOICES;
+                self.cfg.ui_scale =
+                    crate::config::step_choice(choices, self.cfg.ui_scale, dir, wrap);
             }
             Row::Palette => {
                 let all = PaletteKind::ALL;
@@ -723,7 +722,7 @@ impl SettingsUi {
         let on = |b: bool| if b { "On" } else { "Off" }.to_string();
         match row {
             Row::Scale => match self.cfg.scale {
-                Some(n) if n > 0 => n.to_string(),
+                Some(n) if n > 0.0 => n.to_string(),
                 _ => "from display".into(),
             },
             Row::Fullscreen => on(self.cfg.fullscreen),
@@ -732,7 +731,7 @@ impl SettingsUi {
             Row::Volume => self.cfg.volume.to_string(),
             Row::Palette => self.cfg.palette.name().replace('_', " "),
             Row::InterfaceSize => match self.cfg.ui_scale {
-                0 => "normal".into(),
+                n if n <= 0.0 => "normal".into(),
                 n => format!("+{n}"),
             },
             Row::Key(a) => {
@@ -1174,14 +1173,19 @@ mod tests {
         assert_eq!(ui.current(), Some(Row::Scale));
 
         press(&mut ui, &[KeyCode::ArrowRight, KeyCode::ArrowRight]);
-        assert_eq!(ui.cfg.scale, Some(2));
-        press(
-            &mut ui,
-            &[KeyCode::ArrowLeft, KeyCode::ArrowLeft, KeyCode::ArrowLeft],
-        );
+        assert_eq!(ui.cfg.scale, Some(1.25), "a middle step between 1 and 2");
+        press(&mut ui, &[KeyCode::ArrowRight, KeyCode::ArrowRight]);
+        assert_eq!(ui.cfg.scale, Some(1.75));
+        press(&mut ui, &[KeyCode::ArrowRight]);
+        assert_eq!(ui.cfg.scale, Some(2.0));
+        press(&mut ui, &[KeyCode::ArrowLeft; 6]);
         assert_eq!(ui.cfg.scale, None, "the bottom is from the display");
-        press(&mut ui, &[KeyCode::ArrowRight; 12]);
-        assert_eq!(ui.cfg.scale, Some(8), "and the top is the renderer's limit");
+        press(&mut ui, &[KeyCode::ArrowRight; 20]);
+        assert_eq!(
+            ui.cfg.scale,
+            Some(8.0),
+            "and the top is the renderer's limit"
+        );
         // Enter steps up and goes round, so one key reaches every value.
         press(&mut ui, &[KeyCode::Enter]);
         assert_eq!(ui.cfg.scale, None);
@@ -1227,7 +1231,10 @@ mod tests {
         press(&mut ui, &[KeyCode::Enter]);
         assert_eq!(ui.cfg.palette, PaletteKind::Standard, "and comes round");
         press(&mut ui, &[KeyCode::ArrowDown, KeyCode::ArrowRight]);
-        assert_eq!(ui.cfg.ui_scale, 1);
+        assert_eq!(
+            ui.cfg.ui_scale, 0.25,
+            "the interface grows a quarter at a time"
+        );
     }
 
     /// A key is rebound from the keyboard alone: Enter on its line waits for a

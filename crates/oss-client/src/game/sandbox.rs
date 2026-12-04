@@ -130,7 +130,7 @@ pub struct Sandbox {
     pub macros: Vec<(super::input::Binding, String)>,
     /// Accessibility: colour palette and extra interface scale.
     pub palette: super::palette::PaletteKind,
-    pub ui_scale_extra: u32,
+    pub ui_scale_extra: f32,
     /// The ship you're attached to as a turret.
     attached_to: Option<u16>,
     /// Every turret in the arena: rider → host.
@@ -182,8 +182,8 @@ pub struct Sandbox {
     pub open_settings: bool,
     /// The player asked for a screenshot; the app saves the next frame.
     pub screenshot_request: bool,
-    /// Integer pixel scale (game pixel → physical pixels).
-    pub scale: u32,
+    /// Pixel scale (game pixel → physical pixels), a quarter from 1 to 8.
+    pub scale: f32,
     audio: Option<Audio>,
     net: Option<Online>,
     /// Where the Esc menu's rows were drawn last frame, and the keystroke each
@@ -231,7 +231,7 @@ impl Sandbox {
         dir: &AssetDirs,
         level_bytes: &[u8],
         ship: u8,
-        scale: u32,
+        scale: f32,
         audio: Option<Audio>,
     ) -> Result<Self, String> {
         let level = oss_formats::Level::parse(level_bytes).map_err(|e| format!("map: {e}"))?;
@@ -261,7 +261,7 @@ impl Sandbox {
         renderer: &mut Renderer,
         dir: &AssetDirs,
         mut net: Online,
-        scale: u32,
+        scale: f32,
         audio: Option<Audio>,
     ) -> Result<Self, String> {
         let (_, map_bytes) = net.map.clone().ok_or("no map")?;
@@ -374,7 +374,7 @@ impl Sandbox {
         world: World,
         objects: Vec<MapObject>,
         me_id: u16,
-        scale: u32,
+        scale: f32,
         mut audio: Option<Audio>,
         net: Option<Online>,
     ) -> Result<Self, String> {
@@ -423,7 +423,7 @@ impl Sandbox {
             bindings: Default::default(),
             macros: Vec::new(),
             palette: Default::default(),
-            ui_scale_extra: 0,
+            ui_scale_extra: 0.0,
             crowned: Default::default(),
             crown_deadline: None,
             ball_rules: net
@@ -451,7 +451,7 @@ impl Sandbox {
             leave: false,
             open_settings: false,
             screenshot_request: false,
-            scale: scale.max(1),
+            scale: crate::config::to_quarter(scale).clamp(1.0, crate::config::SCALE_MAX),
             audio,
             net,
             spectating: false,
@@ -1133,8 +1133,13 @@ impl Sandbox {
                 }
                 Action::StatBoxPageUp => self.statbox.page(false),
                 Action::StatBoxPageDown => self.statbox.page(true),
-                Action::ZoomIn => self.scale = (self.scale + 1).min(8),
-                Action::ZoomOut => self.scale = self.scale.saturating_sub(1).max(1),
+                Action::ZoomIn | Action::ZoomOut => {
+                    let dir = if *e == Action::ZoomIn { 1 } else { -1 };
+                    // Through the same steps as the settings window, less its
+                    // "from the display", which is not a size.
+                    let steps = &crate::config::SCALE_CHOICES[1..];
+                    self.scale = crate::config::step_choice(steps, self.scale, dir, false);
+                }
                 _ => {}
             }
         }
@@ -1950,16 +1955,17 @@ impl Sandbox {
     /// Applies saved settings that can change mid-game.
     pub fn apply_settings(
         &mut self,
-        scale: Option<u32>,
+        scale: Option<f32>,
         volume: u32,
         macros: Vec<(super::input::Binding, String)>,
         palette: super::palette::PaletteKind,
-        ui_scale_extra: u32,
+        ui_scale_extra: f32,
     ) {
         self.palette = palette;
-        self.ui_scale_extra = ui_scale_extra.min(4);
+        self.ui_scale_extra =
+            crate::config::to_quarter(ui_scale_extra).clamp(0.0, crate::config::INTERFACE_MAX);
         if let Some(s) = scale {
-            self.scale = s.clamp(1, 8);
+            self.scale = crate::config::to_quarter(s).clamp(1.0, crate::config::SCALE_MAX);
         }
         if let Some(a) = self.audio.as_mut() {
             a.set_volume(volume);

@@ -64,7 +64,8 @@ Options:
   --continuum-dir <dir>     Take graphics/sounds from a Continuum install
                             (also OSS_CONTINUUM_DIR)
   --lvz <file.lvz>          Show an LVZ file, offline or in a zone (repeatable)
-  --scale <n>               Integer pixel scale (default: from display DPI)
+  --scale <n>               Pixel scale, 1 to 8 in quarters: 1, 1.25, 1.5 ...
+                            (default: from the display's scaling)
   --vsync                   Cap frame rate to the display refresh
   --fullscreen              Borderless fullscreen
   --mute                    No sound
@@ -252,10 +253,11 @@ fn parse_args(
             "--scale" => {
                 scale = Some(
                     value("--scale")?
-                        .parse::<u32>()
+                        .parse::<f32>()
                         .ok()
-                        .filter(|s| (1..=8).contains(s))
-                        .ok_or("--scale must be 1-8")?,
+                        .map(config::to_quarter)
+                        .filter(|s| (1.0..=config::SCALE_MAX).contains(s))
+                        .ok_or("--scale must be 1-8, in quarters (1, 1.25, 1.5 ...)")?,
                 )
             }
             "--vsync" => vsync = true,
@@ -451,7 +453,7 @@ fn parse_args(
             open_screen,
             macros: Vec::new(),
             palette: Default::default(),
-            ui_scale: 0,
+            ui_scale: 0.0,
             directories: directories.clone(),
             security: security.clone().unwrap_or_default(),
             security_from_cli: security.is_some(),
@@ -539,7 +541,7 @@ fn parse_args(
         open_screen,
         macros: Vec::new(),
         palette: Default::default(),
-        ui_scale: 0,
+        ui_scale: 0.0,
         directories,
         security_from_cli: security.is_some(),
         security: security.unwrap_or_default(),
@@ -938,7 +940,10 @@ mod tests {
             &o.mode,
             app::Mode::Sandbox { map: Some(map), ship: 2 } if map == &PathBuf::from("m.lvl")
         ));
-        assert_eq!((o.scale, o.vsync), (Some(2), true));
+        assert_eq!((o.scale, o.vsync), (Some(2.0), true));
+        let o = parse("--sandbox --scale 1.5").unwrap().unwrap();
+        assert_eq!(o.scale, Some(1.5), "a middle scale");
+        assert!(parse("--sandbox --scale 0.5").is_err());
         let o = parse("--sandbox --ship 2").unwrap().unwrap();
         assert!(matches!(&o.mode, app::Mode::Sandbox { map: None, ship: 1 }));
         let o = parse("--server 127.0.0.1:5000 --name Bob --ship 4 --password pw")
@@ -954,7 +959,7 @@ mod tests {
         );
         let cfg = config::Config {
             name: Some("Ace".into()),
-            scale: Some(3),
+            scale: Some(3.0),
             vsync: true,
             ..Default::default()
         };
@@ -963,7 +968,7 @@ mod tests {
             .unwrap();
         finish_options(&mut o, cfg).unwrap();
         assert!(matches!(&o.mode, app::Mode::Zone(z) if z.name == "Ace"));
-        assert_eq!((o.scale, o.vsync), (Some(2), true), "flags win");
+        assert_eq!((o.scale, o.vsync), (Some(2.0), true), "flags win");
         assert!(parse("--ship 9 --sandbox m.lvl").is_err());
         assert!(parse("--sandbox m.lvl --ship spec").is_err());
         assert!(matches!(

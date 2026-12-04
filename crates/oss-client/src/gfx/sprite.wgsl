@@ -82,20 +82,38 @@ fn hash(x: i32, y: i32, layer: u32) -> u32 {
     return h;
 }
 
-fn star(game_px: vec2<f32>, speed: f32, layer: u32) -> bool {
-    let p = floor(game_px + floor(globals.camera * speed));
+// `screen_px` is this pixel counted from the centre pixel, the same centre the
+// map is drawn around. The layer moves under it in whole screen pixels, as the
+// map does, rather than a whole game pixel (two screen pixels at scale 2) at a
+// time; at scale 1 that is the same thing.
+//
+// A star is one of the layer's game pixels, drawn as a square of `floor(scale)`
+// screen pixels at the first whole screen pixel of that game pixel. At a whole
+// scale that is the game pixel exactly. At a middle one such as 1.5, game
+// pixels alternate one and two screen pixels wide, and a star drawn as its game
+// pixel would change size as it scrolled -- a twinkle; the fixed square
+// cannot, and it always fits inside its own game pixel.
+fn star(screen_px: vec2<f32>, speed: f32, layer: u32) -> bool {
+    let s = globals.scale;
+    let l = screen_px + floor(globals.camera * speed * s);
+    let p = floor(l / s);
     // About 100 stars per 1024x1024 pixels per layer.
-    return hash(i32(p.x), i32(p.y), layer) % 10486u == 0u;
+    if (hash(i32(p.x), i32(p.y), layer) % 10486u != 0u) {
+        return false;
+    }
+    let d = l - ceil(p * s);
+    let size = max(floor(s), 1.0);
+    return d.x < size && d.y < size;
 }
 
 @fragment
 fn fs_stars(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let game_px = floor((frag.xy - globals.screen * 0.5) / globals.scale);
-    if (star(game_px, 0.5, 0u)) {
+    let screen_px = floor(frag.xy) - floor(globals.screen * 0.5);
+    if (star(screen_px, 0.5, 0u)) {
         let v = 184.0 / 255.0;
         return vec4<f32>(v, v, v, 1.0);
     }
-    if (star(game_px, 0.25, 1u)) {
+    if (star(screen_px, 0.25, 1u)) {
         let v = 96.0 / 255.0;
         return vec4<f32>(v, v, v, 1.0);
     }
