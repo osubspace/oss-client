@@ -9,7 +9,7 @@
 //!
 //! ```ini
 //! [video]
-//! scale = 0          ; 0 = from the display's DPI
+//! scale = 0          ; 0 = from the display's scaling; or 1, 1.25, 1.5, 2 ...
 //! [accessibility]
 //! palette = standard ; or deuteranopia, protanopia, tritanopia, high_contrast
 //! [keys]
@@ -27,6 +27,70 @@ use winit::keyboard::KeyCode;
 use crate::game::input::{Action, Binding, Bindings, Mods, PadBindings, PadButton};
 
 pub const FILE_NAME: &str = "oss-client.ini";
+
+/// The pixel scales the settings window and the zoom keys step through, `0`
+/// standing for "from the display".
+///
+/// Neither original client scales anything: one game pixel is one screen
+/// pixel, and a bigger screen shows more of the map. Scale 1 is that. The
+/// others stand in for what a Continuum player did instead, which was to pick
+/// a lower resolution and let the monitor stretch it: 1.5 on a 1920x1080
+/// screen shows what Continuum shows at 1280x720.
+///
+/// Quarter steps only, because a quarter of 8, 12 and 16 is a whole number:
+/// at every step a tile, a glyph and a ship land on whole screen pixels, so
+/// the map has no seams and nothing changes shape as it moves. The file
+/// accepts any quarter from 1 to 8; these are the ones a key steps to.
+pub const SCALE_CHOICES: [f32; 14] = [
+    0.0, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0,
+];
+
+/// The largest pixel scale; the renderer takes no more.
+pub const SCALE_MAX: f32 = 8.0;
+
+/// How much larger than the world the interface can be drawn, `0` being the
+/// same size. Quarter steps, for the same reason as [`SCALE_CHOICES`].
+pub const INTERFACE_CHOICES: [f32; 10] = [0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0];
+
+/// The largest interface addition.
+pub const INTERFACE_MAX: f32 = 4.0;
+
+/// `v` to the nearest quarter. Every scale this client draws at is one, so
+/// that tiles, glyphs and ships always come out a whole number of screen
+/// pixels across.
+pub fn to_quarter(v: f32) -> f32 {
+    if v.is_finite() {
+        (v * 4.0).round() / 4.0
+    } else {
+        0.0
+    }
+}
+
+/// The value one step from `current` in `choices` (ascending): the next one
+/// above it, or below it for a negative `dir`. A value between two choices --
+/// one typed into the file -- goes to the nearer of the two in that direction.
+/// Stops at the ends, or with `wrap` goes from the top back to the bottom.
+pub fn step_choice(choices: &[f32], current: f32, dir: i32, wrap: bool) -> f32 {
+    let (Some(&first), Some(&last)) = (choices.first(), choices.last()) else {
+        return current;
+    };
+    if dir > 0 {
+        match choices.iter().find(|&&c| c > current) {
+            Some(&c) => c,
+            None if wrap => first,
+            None => last,
+        }
+    } else if dir < 0 {
+        choices
+            .iter()
+            .rev()
+            .find(|&&c| c < current)
+            .copied()
+            .unwrap_or(first)
+    } else {
+        current
+    }
+}
 
 /// The directory servers a fresh install asks for zones.
 ///
@@ -64,8 +128,9 @@ pub const DEFAULT_DIRECTORIES: [&str; 4] = [
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// Integer pixel scale; `None` picks one from the display.
-    pub scale: Option<u32>,
+    /// Pixel scale, a quarter from 1 to 8 (see [`SCALE_CHOICES`]); `None`
+    /// takes it from the display.
+    pub scale: Option<f32>,
     pub vsync: bool,
     pub fullscreen: bool,
     pub mute: bool,
@@ -76,9 +141,10 @@ pub struct Config {
     pub bindings: Bindings,
     /// Macro keys: binding and the chat line they send.
     pub macros: Vec<(Binding, String)>,
-    /// Accessibility: colour palette, and extra integer scale for the interface.
+    /// Accessibility: colour palette, and how much larger than the world the
+    /// interface is drawn (a quarter from 0 to 4, see [`INTERFACE_CHOICES`]).
     pub palette: crate::game::palette::PaletteKind,
-    pub ui_scale: u32,
+    pub ui_scale: f32,
     /// Gamepad buttons per action (the left stick always steers).
     pub pad: PadBindings,
     /// Directory servers for the zone browser ("host:port").
@@ -105,7 +171,7 @@ impl Default for Config {
             bindings: Bindings::default(),
             macros: Vec::new(),
             palette: Default::default(),
-            ui_scale: 0,
+            ui_scale: 0.0,
             pad: PadBindings::default(),
             directories: DEFAULT_DIRECTORIES.iter().map(|&s| s.to_owned()).collect(),
             security: oss_session::security::AUTO.to_owned(),
@@ -198,7 +264,17 @@ impl Config {
             };
             let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
             let result = match (section.as_str(), key.as_str()) {
-                ("video", "scale") => number(value, 0, 8).map(|n| c.scale = (n > 0).then_some(n)),
+                ("video", "scale") => quarter(value, 0.0, SCALE_MAX)
+                    .and_then(|n| {
+                        if n == 0.0 {
+                            Ok(None)
+                        } else if n >= 1.0 {
+                            Ok(Some(n))
+                        } else {
+                            Err(format!("expected 0, or 1 to {SCALE_MAX}, got `{value}`"))
+                        }
+                    })
+                    .map(|n| c.scale = n),
                 ("video", "vsync") => flag(value).map(|b| c.vsync = b),
                 ("video", "fullscreen") => flag(value).map(|b| c.fullscreen = b),
                 ("audio", "mute") => flag(value).map(|b| c.mute = b),
@@ -206,7 +282,9 @@ impl Config {
                 ("accessibility", "palette") => crate::game::palette::PaletteKind::from_name(value)
                     .map(|p| c.palette = p)
                     .ok_or_else(|| format!("unknown palette `{value}`")),
-                ("accessibility", "ui_scale") => number(value, 0, 4).map(|n| c.ui_scale = n),
+                ("accessibility", "ui_scale") => {
+                    quarter(value, 0.0, INTERFACE_MAX).map(|n| c.ui_scale = n)
+                }
                 ("network", "identity") => flag(value).map(|b| c.identity = b),
                 // Kept as written: which words are good depends on the mechanisms
                 // the build has, and a word this build does not know is not this
@@ -302,8 +380,9 @@ impl Config {
              ; Command-line flags override these for one run, and are never saved here.\n\n[video]\n",
         );
         s += &format!(
-            "scale = {}          ; integer pixel scale 1-8, 0 = from the display\n",
-            self.scale.unwrap_or(0)
+            "scale = {}          ; 1 = a screen pixel per game pixel, as the originals draw;\n\
+             \x20                  ; 1.25, 1.5, 1.75, 2, 2.5 ... 8 draw larger; 0 = from the display\n",
+            self.scale.unwrap_or(0.0)
         );
         s += &format!(
             "vsync = {}\nfullscreen = {}\n\n",
@@ -316,7 +395,7 @@ impl Config {
         s += &format!(
             "[accessibility]\n\
              palette = {}  ; standard, deuteranopia, protanopia, tritanopia, high_contrast\n\
-             ui_scale = {}        ; 0-4: draw the interface (text, HUD) this much larger\n\n",
+             ui_scale = {}        ; 0-4 in quarters: draw the interface (text, HUD) this much larger\n\n",
             self.palette.name(),
             self.ui_scale
         );
@@ -397,6 +476,16 @@ fn flag(v: &str) -> Result<bool, String> {
         "false" | "no" | "off" | "0" => Ok(false),
         _ => Err(format!("expected true or false, got `{v}`")),
     }
+}
+
+/// A number from `min` to `max`, to the nearest quarter (see [`to_quarter`]).
+fn quarter(v: &str, min: f32, max: f32) -> Result<f32, String> {
+    v.parse::<f32>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .map(to_quarter)
+        .filter(|n| (min..=max).contains(n))
+        .ok_or_else(|| format!("expected a number {min}-{max}, got `{v}`"))
 }
 
 fn number(v: &str, min: u32, max: u32) -> Result<u32, String> {
@@ -602,12 +691,12 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(back, c);
         let custom = Config {
-            scale: Some(3),
+            scale: Some(1.25),
             vsync: true,
             mute: true,
             volume: 25,
             palette: crate::game::palette::PaletteKind::Tritanopia,
-            ui_scale: 2,
+            ui_scale: 0.75,
             pad: {
                 let mut p = PadBindings::default();
                 p.set(Action::Gun, vec![PadButton::R2, PadButton::South]);
@@ -720,7 +809,7 @@ warpdrive = F9
 loud = yes
 ";
         let (c, warnings) = Config::parse(text);
-        assert_eq!(c.scale, Some(2));
+        assert_eq!(c.scale, Some(2.0));
         assert!(!c.fullscreen);
         assert_eq!(
             c.bindings.get(Action::Gun),

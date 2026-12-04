@@ -90,10 +90,14 @@ impl Canvas {
         art: &Art,
         atlas: TextureId,
         screen: (u32, u32),
-        scale: u32,
+        scale: f32,
         cam: (f32, f32),
     ) -> Self {
-        let scale = scale.max(1) as f32;
+        let scale = if scale.is_finite() {
+            scale.max(1.0)
+        } else {
+            1.0
+        };
         Self {
             atlas,
             white: art.white,
@@ -132,6 +136,20 @@ impl Canvas {
     pub fn world_to_ui(&self, x: f32, y: f32) -> (f32, f32) {
         let (px, py) = self.to_screen(x, y);
         (px / self.scale, py / self.scale)
+    }
+
+    /// UI position of the point `dx`, `dy` game pixels from world position
+    /// (x, y). The offset is rounded to whole screen pixels on its own and
+    /// added after the position is rounded, so the point keeps one distance
+    /// from a sprite centred at (x, y): at 1.25, 14 game pixels is 17.5 screen
+    /// pixels, and rounding it with the position would move it a pixel back
+    /// and forth against the sprite.
+    pub fn world_to_ui_offset(&self, x: f32, y: f32, dx: f32, dy: f32) -> (f32, f32) {
+        let (px, py) = self.to_screen(x, y);
+        (
+            (px + (dx * self.scale).round()) / self.scale,
+            (py + (dy * self.scale).round()) / self.scale,
+        )
     }
 
     /// Draws `region` with its top-left at world pixel (x, y).
@@ -600,7 +618,7 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
         if !is_me && let Some(label) = s.player_label(ship.id) {
             // Continuum puts the name and bounty at the ship's lower right, in team
             // colour (yellow for your team, blue for enemies).
-            let (ux, uy) = c.world_to_ui(x + 14.0, y + 10.0);
+            let (ux, uy) = c.world_to_ui_offset(x, y, 14.0, 10.0);
             let col = if ship.freq == me.freq {
                 color::YELLOW
             } else {
@@ -611,7 +629,7 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
         c.world_centered_tint(r, region, x, y, [1.0, 1.0, 1.0, alpha_tint]);
     }
 
-    // Not rounded here: `world_to_ui` is already a whole screen pixel, and
+    // Not rounded here: the place is already a whole screen pixel, and
     // rounding it again in game pixels would move the name a whole game pixel
     // at a time while its ship moves a screen pixel at a time.
     for (ux, uy, col, label) in labels {
@@ -729,6 +747,37 @@ mod tests {
             let c = cam_phys(cam, 1.0);
             let before = (x - 18.0).round() - c + 960.0;
             assert_eq!(screen_edge(x, 36.0, 1.0, c, 960.0), before, "x {x}");
+        }
+    }
+
+    /// A name keeps one distance from its ship as the ship flies, at every
+    /// scale: the offset to the ship's lower right is rounded apart from the
+    /// ship's position, as the ship's half size is.
+    #[test]
+    fn a_name_keeps_its_place_beside_its_ship() {
+        let art = crate::game::art::Art::default();
+        for scale in SCALES {
+            let w = (36.0 * scale).round();
+            let mut gaps = Vec::new();
+            for i in 0..3000 {
+                let cam = 6000.0 + i as f32 * 0.071;
+                let x = 6100.0 + i as f32 * 0.113;
+                let c = Canvas::new(
+                    &art,
+                    crate::gfx::TextureId::for_test(0),
+                    (1920, 1080),
+                    scale,
+                    (cam, cam),
+                );
+                let ship = screen_edge(x, w, scale, c.cam_phys.0, c.half.0);
+                let (ux, _) = c.world_to_ui_offset(x, x, 14.0, 10.0);
+                // Where the glyphs land: the interface rounds to the pixel.
+                let (label, _) = ui_span(ux, 8.0, scale);
+                if !gaps.contains(&(label - ship)) {
+                    gaps.push(label - ship);
+                }
+            }
+            assert_eq!(gaps.len(), 1, "scale {scale}: {gaps:?}");
         }
     }
 

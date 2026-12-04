@@ -1049,7 +1049,7 @@ mod tests {
     #[test]
     fn the_lvz_anchors_match_continuum_at_1888x1016() {
         let art = crate::game::art::Art::default();
-        let c = Canvas::new(&art, TextureId::for_test(0), (1888, 1016), 1, (0.0, 0.0));
+        let c = Canvas::new(&art, TextureId::for_test(0), (1888, 1016), 1.0, (0.0, 0.0));
         assert_eq!((c.view_w, c.view_h), (1888.0, 1016.0));
         // The radar's own geometry, which reference 8 landing exactly confirms.
         assert_eq!(radar_dim(&c), 312.0);
