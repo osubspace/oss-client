@@ -510,7 +510,7 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
                     (x, y, sh.direction(), radius)
                 })
         };
-        for (_, (x, y), phased) in s.balls.visible(world.tick, &s.ball_rules, ship_at) {
+        for (_, (x, y), phased) in s.balls.visible(world.tick, &s.ball_rules, alpha, ship_at) {
             let first = if phased { ball_frames } else { 0 };
             let region = anim_frame(a.powerb, 16, 16, first, ball_frames, 1.0, t);
             c.world_centered(r, region, x, y);
