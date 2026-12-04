@@ -190,20 +190,37 @@ impl DrawnShip {
 }
 
 /// A [`ClockStep::Nudge`] or [`ClockStep::Hold`] is worked off by running the game
-/// clock this many times slower or faster than the frames' own time: one part in
-/// 50, so a tick takes half a second.
+/// clock this many times slower or faster than the frames' own time for each tick
+/// still owed: one part in 50, so a single tick takes half a second.
 pub const CLOCK_SLEW: u32 = 50;
+
+/// Most ticks owed that speed the working off up: at five, the clock runs one part
+/// in ten fast or slow, dev13's average rate of a tick every ten.
+pub const CLOCK_SLEW_MOST: u32 = 5;
 
 /// The game time a frame `dt` long runs while `owed` is still to be worked off, and
 /// what is owed after it. `owed` is in nanoseconds: positive is game time still to
-/// run ahead, negative still to hold back. At most `dt / CLOCK_SLEW` goes each
-/// frame, so nothing on screen moves more than a fiftieth further or less far than
-/// the frame's time would take it. A whole tick added or taken in one frame moved
-/// everything by 10 ms of motion in one picture, a hitch the original client never
-/// shows: it never moves its own simulation to follow the server's clock, and keeps
-/// the difference only to stamp and read packets (nullspace `PlayerManager`, MIT).
+/// run ahead, negative still to hold back.
+///
+/// Each frame takes `dt / CLOCK_SLEW` for every tick still owed, rounded up, up to
+/// [`CLOCK_SLEW_MOST`] ticks: one tick owed goes at one part in 50, unseen, and
+/// several go as fast as dev13 worked them off, at most a tenth of the frame's time
+/// (a sixth of a tick at 60 frames a second), and never more than a fifth of a
+/// tick in one frame, however long the frame (a tenth of a 30 fps frame would be a
+/// third). At one part in 50 whatever was owed,
+/// a clock several ticks out took five times as long to settle as before, with
+/// every other ship carried forward by the wrong amount meanwhile. A whole tick
+/// added or taken in one frame moved everything by 10 ms of motion in one picture,
+/// a hitch the original client never shows: it never moves its own simulation to
+/// follow the server's clock, and keeps the difference only to stamp and read
+/// packets (nullspace `PlayerManager`, MIT).
 pub fn clock_slew(dt: std::time::Duration, owed: i64) -> (std::time::Duration, i64) {
-    let most = (dt.as_nanos() / CLOCK_SLEW as u128).min(i64::MAX as u128) as i64;
+    let tick = TICK_NANOS as i64;
+    let parts = owed
+        .unsigned_abs()
+        .div_ceil(tick as u64)
+        .clamp(1, CLOCK_SLEW_MOST as u64) as u128;
+    let most = (dt.as_nanos() * parts / CLOCK_SLEW as u128).min(TICK_NANOS as u128 / 5) as i64;
     let take = owed.clamp(-most, most);
     let run = dt.as_nanos() as i64 + take;
     (
@@ -211,6 +228,9 @@ pub fn clock_slew(dt: std::time::Duration, owed: i64) -> (std::time::Duration, i
         owed - take,
     )
 }
+
+/// A game tick, in nanoseconds.
+const TICK_NANOS: u64 = 10_000_000;
 
 /// A remote player's reported position, for [`World::set_remote_state`].
 pub fn remote_state(p: &RemotePosition) -> RemoteState {
@@ -488,6 +508,28 @@ mod tests {
         }
         // Nothing owed: the frame's own time.
         assert_eq!(clock_slew(frame, 0), (frame, 0));
+        // Several ticks owed go faster, a part in 50 for each, up to one in ten.
+        for (ticks, parts) in [(2, 2), (3, 3), (5, 5), (9, 5), (30, 5)] {
+            for sign in [1, -1] {
+                let (run, _) = clock_slew(frame, sign * ticks * tick);
+                let extra = run.as_nanos() as i64 - frame.as_nanos() as i64;
+                assert_eq!(
+                    extra,
+                    sign * frame.as_nanos() as i64 * parts / 50,
+                    "{ticks}"
+                );
+            }
+        }
+        // Never more than a fifth of a tick in one frame, however long it is.
+        let slow = Duration::from_micros(33_333);
+        let (run, _) = clock_slew(slow, -9 * tick);
+        assert_eq!(slow.as_nanos() as i64 - run.as_nanos() as i64, tick / 5);
+        // 1.5 ticks owed counts as two.
+        let (run, _) = clock_slew(frame, tick * 3 / 2);
+        assert_eq!(
+            run.as_nanos() as i64 - frame.as_nanos() as i64,
+            frame.as_nanos() as i64 * 2 / 50
+        );
     }
 
     /// A report that turns the ship three rotation frames is drawn turning one
