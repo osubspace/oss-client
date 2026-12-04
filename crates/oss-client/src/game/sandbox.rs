@@ -12,7 +12,8 @@ use oss_assets::AssetDirs;
 use oss_proto::objects::layer;
 use oss_session::sim::{
     ClockStep, DrawnShip, apply_clock_step, arena_world, catch_up_continues, clock_slew,
-    clock_step, own_position, remote_age, remote_state, remote_weapon, report_tick, ticks_pending,
+    clock_step, drawn_apart, drawn_step, own_position, placed_anew, remote_age, remote_state,
+    remote_weapon, report_tick, ticks_pending,
 };
 use oss_session::{SPECTATOR, SessionEvent, chat_type};
 use oss_sim::{
@@ -1517,7 +1518,7 @@ impl Sandbox {
                     let ship = &self.world.ships[i];
                     // Just shown, or jumped there: drawn as the report has it, not
                     // eased round or sprung from before.
-                    if ship.is_alive() && (!shown || ship.pos != before) {
+                    if placed_anew(ship, shown, before) {
                         self.drawn.insert(ship.id, DrawnShip::new(ship.rotation));
                     }
                     if let Some(w) = pos.weapon.and_then(remote_weapon) {
@@ -2404,30 +2405,18 @@ impl Sandbox {
             attached_to,
             ..
         } = self;
-        let other = |s: &Ship| s.remote && s.id != *me_id && s.is_alive();
         drawn.retain(|id, _| {
             world
                 .ship_index(*id)
-                .is_some_and(|i| other(&world.ships[i]))
+                .is_some_and(|i| drawn_apart(&world.ships[i], *me_id))
         });
-        for ship in world.ships.iter().filter(|s| other(s)) {
+        for ship in world.ships.iter().filter(|s| drawn_apart(s, *me_id)) {
             let turn = world.settings.ships[ship.kind as usize % 8].initial_rotation;
-            // A bounce is taken as the world takes it, and so is a move too far
-            // to be flying.
-            let bounced = events
-                .iter()
-                .any(|e| matches!(e, Event::WallBounce { ship: id, .. } if *id == ship.id));
-            let px = |d: i64| (d as f64 / oss_sim::fixed::POS_SCALE as f64) as f32;
-            let step = (
-                px(ship.pos.x - ship.prev_pos.x),
-                px(ship.pos.y - ship.prev_pos.y),
-            );
-            let ridden = *attached_to == Some(ship.id);
-            let flying = !bounced && !ridden && step.0.abs() < 200.0 && step.1.abs() < 200.0;
+            let step = drawn_step(ship, events, *attached_to == Some(ship.id));
             drawn
                 .entry(ship.id)
                 .or_insert_with(|| DrawnShip::new(ship.rotation))
-                .tick(ship.rotation, turn, flying.then_some(step));
+                .tick(ship.rotation, turn, step);
         }
     }
 

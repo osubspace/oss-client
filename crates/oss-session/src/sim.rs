@@ -5,8 +5,8 @@ use oss_proto::position::weapon_type;
 use oss_proto::{ClientSettings, WeaponInfo};
 use oss_sim::fixed::ROTATION_UNITS;
 use oss_sim::{
-    ArenaSettings, Event, MapObject, RemoteState, RemoteWeapon, RemoteWeaponKind, Ship, TileMap,
-    World, cap, toggle,
+    ArenaSettings, Event, MapObject, Pos, RemoteState, RemoteWeapon, RemoteWeaponKind, Ship,
+    TileMap, World, cap, toggle,
 };
 
 use crate::{OwnPosition, RemotePosition, Session, State};
@@ -187,6 +187,41 @@ impl DrawnShip {
         let (a, b) = (self.prev_offset, self.offset);
         (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
     }
+}
+
+/// Whether `ship` is drawn through a [`DrawnShip`]: another player's ship, shown.
+/// Your own (`me`) is drawn as the world has it, and a hidden ship's drawn state
+/// is dropped, to start again from its report when it is next shown.
+pub fn drawn_apart(ship: &Ship, me: u16) -> bool {
+    ship.remote && ship.id != me && ship.is_alive()
+}
+
+/// Whether the report just placed (with [`World::place_remote`]) put `ship` down
+/// anew, so that its [`DrawnShip`] starts again from it rather than easing round
+/// or springing from before: the ship was not shown (`shown`, before the report),
+/// or the report moved it from `before` at once, which only a jump does (64 px or
+/// more, or the flash bit); a correction glides and leaves the ship where it was.
+pub fn placed_anew(ship: &Ship, shown: bool, before: Pos) -> bool {
+    ship.is_alive() && (!shown || ship.pos != before)
+}
+
+/// How far the world moved `ship` in the tick that raised `events`, in pixels, for
+/// [`DrawnShip::tick`]; `None` when the drawn ship should not keep its own speed
+/// through it: a bounce off a wall, which it takes as the world does; a move too
+/// far to be flying (over 200 px); or `ridden`, the ship you ride as a turret,
+/// whose drawn place springs out onto the world's and stays there, as you are
+/// drawn.
+pub fn drawn_step(ship: &Ship, events: &[Event], ridden: bool) -> Option<(f32, f32)> {
+    let bounced = events
+        .iter()
+        .any(|e| matches!(e, Event::WallBounce { ship: id, .. } if *id == ship.id));
+    let px = |d: i64| (d as f64 / oss_sim::fixed::POS_SCALE as f64) as f32;
+    let step = (
+        px(ship.pos.x - ship.prev_pos.x),
+        px(ship.pos.y - ship.prev_pos.y),
+    );
+    let flying = !bounced && !ridden && step.0.abs() < 200.0 && step.1.abs() < 200.0;
+    flying.then_some(step)
 }
 
 /// A [`ClockStep::Nudge`] or [`ClockStep::Hold`] is worked off by running the game
@@ -522,6 +557,77 @@ mod tests {
         d.tick(0, 0, None);
         d.tick(0, 0, Some((-2.0, 0.0)));
         assert_eq!(d.offset, (0.0, 0.0));
+    }
+
+    /// The client's rules for which ships are drawn apart from the world, when a
+    /// drawn ship starts again from a report, and what it springs from: on the real
+    /// world's placement of other ships.
+    #[test]
+    fn which_ships_are_drawn_apart_and_when_they_start_again() {
+        let mut map = TileMap::empty();
+        for y in 0..1024 {
+            map.set(600, y, 1);
+        }
+        let mut w = World::new(map, ArenaSettings::default(), 1);
+        let me = 3;
+        w.add_ship(me, 0, 0);
+        let i = w.add_remote_ship(7, 0, 1);
+        let at = |x, x_speed, toggles| RemoteState {
+            x,
+            y: 8000,
+            x_speed,
+            toggles,
+            ..Default::default()
+        };
+        let place = |w: &mut World, st: &RemoteState| {
+            let (shown, before) = (w.ships[i].is_alive(), w.ships[i].pos);
+            w.set_remote_state(i, st, 0);
+            placed_anew(&w.ships[i], shown, before)
+        };
+        // Not drawn apart until shown; never your own ship.
+        assert!(!drawn_apart(&w.ships[i], me));
+        let mine = w.ship_index(me).unwrap();
+        assert!(!drawn_apart(&w.ships[mine], me));
+        // Shown by its first report: starts again.
+        assert!(place(&mut w, &at(8000, 0, 0)));
+        assert!(drawn_apart(&w.ships[i], me));
+        // A small correction glides: carried on.
+        assert!(!place(&mut w, &at(8030, 0, 0)));
+        // 64 px or more, or the flash bit, jumps: starts again.
+        assert!(place(&mut w, &at(8100, 0, 0)));
+        assert!(place(&mut w, &at(8104, 0, toggle::FLASH)));
+        // Killed and hidden: not drawn apart, and a report kept hidden is not a
+        // new start; the first one shown after is.
+        let mut ev = Vec::new();
+        w.kill_ship(7, me, &mut ev);
+        assert!(!drawn_apart(&w.ships[i], me));
+        assert!(!place(&mut w, &at(8104, 0, 0)));
+        w.settings.enter_delay = 0;
+        w.ships[i].state = oss_sim::ShipState::Dead {
+            respawn_tick: w.tick,
+        };
+        assert!(place(&mut w, &at(8200, 0, 0)));
+
+        // Flying: the world's step, in pixels, unless ridden.
+        w.set_remote_state(i, &at(9500, 1000, toggle::FLASH), 0);
+        let ev = w.step(&[]);
+        assert_eq!(drawn_step(&w.ships[i], &ev, false), Some((1.0, 0.0)));
+        assert_eq!(drawn_step(&w.ships[i], &ev, true), None, "ridden");
+        // Into the wall at x = 9600: the bounce is taken as the world takes it.
+        let mut bounced = false;
+        for _ in 0..1000 {
+            let ev = w.step(&[]);
+            if ev.iter().any(|e| matches!(e, Event::WallBounce { .. })) {
+                assert_eq!(drawn_step(&w.ships[i], &ev, false), None);
+                bounced = true;
+                break;
+            }
+            assert!(drawn_step(&w.ships[i], &ev, false).is_some());
+        }
+        assert!(bounced);
+        // A move too far to be flying.
+        w.ships[i].prev_pos = Pos::from_pixels(8000, 8000);
+        assert_eq!(drawn_step(&w.ships[i], &[], false), None);
     }
 
     /// Each step's sums, and the one that went wrong: a catch-up while a hold is
