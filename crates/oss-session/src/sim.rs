@@ -232,6 +232,45 @@ pub fn clock_slew(dt: std::time::Duration, owed: i64) -> (std::time::Duration, i
 /// A game tick, in nanoseconds.
 const TICK_NANOS: u64 = 10_000_000;
 
+/// Ticks already due to run, for [`clock_step`]'s `pending`: those in `due`, the
+/// game time waiting to run, and those a correction still owes (`owed`, as for
+/// [`clock_slew`]). Counted, a correction is not made again every ten ticks while
+/// the last is still being worked off.
+pub fn ticks_pending(due: std::time::Duration, owed: i64) -> i32 {
+    (due.as_nanos() as i64 + owed).div_euclid(TICK_NANOS as i64) as i32
+}
+
+/// What a [`ClockStep`] does to `due`, the game time waiting to run, and `owed`,
+/// what a correction still owes ([`clock_slew`]); returns the two after it. A nudge
+/// or hold is owed and worked off over the frames that follow; a catch-up runs at
+/// once, with what was owed; moving the clock drops both.
+///
+/// The sum is kept signed through a catch-up: a hold still owed (the game ahead)
+/// stays owed past what is waiting to run. Taken off what was waiting and stopped
+/// at nothing, the rest of the hold was forgiven and the catch-up's ticks added on
+/// top, which left the game further ahead than before, to be held back from
+/// nothing again.
+pub fn apply_clock_step(
+    step: ClockStep,
+    due: std::time::Duration,
+    owed: i64,
+) -> (std::time::Duration, i64) {
+    let tick = TICK_NANOS as i64;
+    match step {
+        ClockStep::Keep => (due, owed),
+        ClockStep::Run(n) => {
+            let total = due.as_nanos() as i64 + owed + n as i64 * tick;
+            (
+                std::time::Duration::from_nanos(total.max(0) as u64),
+                total.min(0),
+            )
+        }
+        ClockStep::Nudge => (due, owed + tick),
+        ClockStep::Hold => (due, owed - tick),
+        ClockStep::Jump => (std::time::Duration::ZERO, 0),
+    }
+}
+
 /// A remote player's reported position, for [`World::set_remote_state`].
 pub fn remote_state(p: &RemotePosition) -> RemoteState {
     RemoteState {
@@ -483,6 +522,93 @@ mod tests {
         d.tick(0, 0, None);
         d.tick(0, 0, Some((-2.0, 0.0)));
         assert_eq!(d.offset, (0.0, 0.0));
+    }
+
+    /// Each step's sums, and the one that went wrong: a catch-up while a hold is
+    /// still owed keeps the hold, rather than forgiving it.
+    #[test]
+    fn a_clock_step_keeps_what_is_owed() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let tick = 10_000_000i64;
+        let due = ms(7);
+        assert_eq!(apply_clock_step(ClockStep::Keep, due, 3), (due, 3));
+        assert_eq!(apply_clock_step(ClockStep::Nudge, due, 0), (due, tick));
+        assert_eq!(apply_clock_step(ClockStep::Hold, due, 0), (due, -tick));
+        assert_eq!(apply_clock_step(ClockStep::Jump, due, -tick), (ms(0), 0));
+        // Behind with a nudge owed: run at once, with the nudge.
+        assert_eq!(
+            apply_clock_step(ClockStep::Run(12), due, tick),
+            (ms(7 + 10 + 120), 0)
+        );
+        // Ahead by 30 held back, then 15 behind: the hold is not forgiven.
+        let (due, owed) = apply_clock_step(ClockStep::Run(15), due, -30 * tick);
+        assert_eq!((due, owed), (ms(0), 7_000_000 - 15 * tick));
+        assert_eq!(ticks_pending(due, owed), -15);
+        // What is owed counts as already due, either way.
+        assert_eq!(ticks_pending(ms(25), tick), 3);
+        assert_eq!(ticks_pending(ms(5), -tick), -1);
+    }
+
+    /// A model of the frame loop around [`clock_step`], [`clock_slew`] and
+    /// [`apply_clock_step`], in the order `Sandbox::update` runs them: the clock
+    /// settles within two ticks of the server's and stays there, near as fast as
+    /// dev13 did (which took 0.6-0.7 s for 9 ticks out, 3.2 s for 30, 1.3 s for 60
+    /// ahead then 20 back), and no frame runs more than a tenth of its time fast or
+    /// slow.
+    #[test]
+    fn the_game_clock_settles_after_the_servers_moves() {
+        use std::time::Duration;
+        let tick = Duration::from_millis(10);
+        let frame = Duration::from_micros(16_667);
+        // Seconds to settle after the last move, and the furthest a frame's game
+        // time was from its own.
+        let settle = |moves: &[(u64, i64)]| {
+            let (mut due, mut owed, mut world, mut slewed) = (Duration::ZERO, 0i64, 0u32, 0u32);
+            let (mut settled, mut longest) = (None, Duration::ZERO);
+            let last = moves.iter().map(|m| m.0).max().unwrap_or(0);
+            for f in 1..3000u32 {
+                let wall = frame * f;
+                let ms = wall.as_millis() as u64;
+                let (run, left) = clock_slew(frame, owed);
+                owed = left;
+                due += run;
+                let moved: i64 = moves.iter().filter(|m| ms >= m.0).map(|m| m.1).sum();
+                let server = (ms as i64 / 10 + moved) as u32;
+                let behind = server.wrapping_sub(world) as i32;
+                let step = clock_step(behind, ticks_pending(due, owed), world.wrapping_sub(slewed));
+                match step {
+                    ClockStep::Nudge | ClockStep::Hold => slewed = world,
+                    ClockStep::Jump => world = server,
+                    _ => longest = longest.max(run.abs_diff(frame)),
+                }
+                (due, owed) = apply_clock_step(step, due, owed);
+                while due >= tick {
+                    due -= tick;
+                    world += 1;
+                }
+                let out = server.wrapping_sub(world) as i32;
+                if out.abs() > 2 {
+                    settled = None;
+                } else if ms >= last && settled.is_none() {
+                    settled = Some((ms - last) as f64 / 1000.0);
+                }
+            }
+            (settled.unwrap_or(f64::INFINITY), longest)
+        };
+        // Worked off at one part in 50 whatever was owed, these took 3.1, 3.2,
+        // 13.5 and 15.5 s.
+        for (moves, within) in [
+            (vec![(10_000, -9)], 2.0),
+            (vec![(10_000, 9)], 2.0),
+            (vec![(10_000, -30)], 5.0),
+            // A catch-up while the hold of the first move is still owed.
+            (vec![(10_000, -60), (13_000, 20)], 3.0),
+        ] {
+            let (settled, longest) = settle(&moves);
+            assert!(settled <= within, "{moves:?}: {settled} s");
+            assert!(longest <= frame / 10, "{moves:?}: {longest:?}");
+        }
     }
 
     /// A tick's correction is spread a fiftieth of each frame, either way, and

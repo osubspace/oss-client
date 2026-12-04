@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use oss_assets::AssetDirs;
 use oss_proto::objects::layer;
 use oss_session::sim::{
-    ClockStep, DrawnShip, arena_world, catch_up_continues, clock_slew, clock_step, own_position,
-    remote_age, remote_state, remote_weapon, report_tick,
+    ClockStep, DrawnShip, apply_clock_step, arena_world, catch_up_continues, clock_slew,
+    clock_step, own_position, remote_age, remote_state, remote_weapon, report_tick, ticks_pending,
 };
 use oss_session::{SPECTATOR, SessionEvent, chat_type};
 use oss_sim::{
@@ -2367,43 +2367,22 @@ impl Sandbox {
         };
         let target = net.session.server_ticks(net.now_ms());
         let behind = target.wrapping_sub(self.world.tick) as i32;
-        // What a correction still owes is as good as run: counted, a correction
-        // isn't made again every ten ticks while the last is still being spread.
-        let pending =
-            (self.acc.as_nanos() as i64 + self.slew).div_euclid(TICK.as_nanos() as i64) as i32;
+        // What a correction still owes counts as due ([`ticks_pending`]); a nudge
+        // or hold is owed and spread over the frames that follow ([`clock_slew`]):
+        // taken in one frame, it moved everything on screen by a tick's motion at
+        // once, or back on a fast screen.
+        let pending = ticks_pending(self.acc, self.slew);
         let since_slew = self.world.tick.wrapping_sub(self.slew_tick);
         let step = clock_step(behind, pending, since_slew);
         match step {
-            ClockStep::Keep => {}
-            ClockStep::Run(n) => {
-                // A catch-up runs at once, with what a correction still owed.
-                let owed = Duration::from_nanos(self.slew.unsigned_abs());
-                self.acc = if self.slew >= 0 {
-                    self.acc + owed
-                } else {
-                    self.acc.saturating_sub(owed)
-                };
-                self.slew = 0;
-                self.acc += TICK * n;
-            }
-            // A tick more or less, spread over the frames that follow
-            // ([`clock_slew`]): taken in one frame, it moved everything on screen
-            // by a tick's motion at once, or back on a fast screen.
-            ClockStep::Nudge => {
-                self.slew_tick = self.world.tick;
-                self.slew += TICK.as_nanos() as i64;
-            }
-            ClockStep::Hold => {
-                self.slew_tick = self.world.tick;
-                self.slew -= TICK.as_nanos() as i64;
-            }
+            ClockStep::Nudge | ClockStep::Hold => self.slew_tick = self.world.tick,
             ClockStep::Jump => {
                 log::debug!("clock: moved {behind} ticks to the server's");
                 self.world.move_clock(target);
-                self.acc = Duration::ZERO;
-                self.slew = 0;
             }
+            ClockStep::Keep | ClockStep::Run(_) => {}
         }
+        (self.acc, self.slew) = apply_clock_step(step, self.acc, self.slew);
         step
     }
 
