@@ -315,6 +315,13 @@ fn a_new_screen_size_goes_with_the_next_arena_entry() {
         step(&mut client, &mut server, &mut zone, &mut now);
     }
     assert_eq!(zone.go_sizes, [(1280, 800), (1920, 1080)]);
+    // Held to what the field carries: never negative, never 0.
+    client.set_resolution((40_000, 0));
+    client.change_arena("duel");
+    for _ in 0..300 {
+        step(&mut client, &mut server, &mut zone, &mut now);
+    }
+    assert_eq!(zone.go_sizes[2], (32_767, 1));
 }
 
 fn vie_server() -> Server<u32> {
