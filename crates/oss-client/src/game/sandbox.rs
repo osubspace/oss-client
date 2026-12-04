@@ -2638,6 +2638,18 @@ impl Sandbox {
         }
         let mut c = Canvas::new(&self.art, self.atlas, r.size(), self.scale, cam);
         c.tints = tints;
+        // The size shown now, in game pixels as at login, for the next arena entry:
+        // made larger after connecting, the window's edge was on the zone's slow
+        // feed for the rest of the session.
+        let (w, h) = r.size();
+        let scale = self.scale.max(1);
+        if let Some(net) = self.net.as_mut()
+            && w > 0
+            && h > 0
+        {
+            let size = |v: u32| (v / scale).min(u16::MAX as u32) as u16;
+            net.set_resolution((size(w), size(h)));
+        }
         // The interface (HUD, text, stat box, LVZ screen objects) can be drawn larger
         // than the world for readability.
         let mut ui = Canvas::new(
