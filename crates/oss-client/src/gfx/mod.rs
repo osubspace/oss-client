@@ -287,7 +287,10 @@ fn forced_size() -> Option<(u32, u32)> {
 }
 
 pub struct Renderer {
-    surface: wgpu::Surface<'static>,
+    /// The window's surface; `None` for [`Renderer::offscreen`].
+    surface: Option<wgpu::Surface<'static>>,
+    /// What an offscreen renderer draws into instead of a surface.
+    target: Option<wgpu::Texture>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -317,6 +320,11 @@ pub struct Renderer {
     /// Pixels the frame's quads cover, counting overdraw: what the sprite pass
     /// actually asks the rasteriser to fill, which frame rate alone never says.
     quad_px: u64,
+    /// Texture bytes handed to the GPU since the last frame: what a frame
+    /// re-uploads, which should be nothing on most frames.
+    uploaded: u64,
+    /// The last frame handed to the GPU, for [`Renderer::finish`].
+    last_submission: Option<wgpu::SubmissionIndex>,
 }
 
 /// Whether an environment variable is set to something other than `0`. Used by
@@ -324,6 +332,14 @@ pub struct Renderer {
 fn flag(name: &str) -> bool {
     let v = std::env::var(name).unwrap_or_default();
     !v.is_empty() && v != "0"
+}
+
+/// FNV-1a over a frame's pixels: logged with each screenshot so two runs can be
+/// compared for an identical picture without comparing the files.
+fn pixel_hash(rgba: &[u8]) -> u64 {
+    rgba.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 #[derive(Debug)]
@@ -363,13 +379,7 @@ impl Renderer {
             }
         }
         log::info!("GPU: {:?}", adapter.get_info());
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("oss-client"),
-            required_limits:
-                wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
-            ..Default::default()
-        }))
-        .map_err(|e| e.to_string())?;
+        let (device, queue) = Self::device(&adapter)?;
 
         let size = window.inner_size();
         let forced_px = forced_size();
@@ -444,7 +454,80 @@ impl Renderer {
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&device, &config);
+        Ok(Self::build(device, queue, config, Some(surface), None))
+    }
 
+    /// A renderer with no window: it draws into a texture of its own, `width` by
+    /// `height`, with exactly the pipelines, shaders and format a window's
+    /// renderer would use, and presents nothing.
+    ///
+    /// This is what `--bench` times the game's drawing with, and what it reads
+    /// frames back from to compare them pixel for pixel. `render` works as it does
+    /// for a window, minus the swapchain; [`Renderer::finish`] then waits for the
+    /// GPU, which a presenting surface would otherwise have paced.
+    pub fn offscreen(width: u32, height: u32) -> Result<Self, String> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| format!("no suitable GPU adapter: {e}"))?;
+        log::info!("GPU: {:?}", adapter.get_info());
+        let (device, queue) = Self::device(&adapter)?;
+        // The first non-sRGB format a Windows surface offers, which is the one
+        // `new` picks there: the pipelines blend in it, so it must be the same.
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            format,
+            width: width.max(1),
+            height: height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 1,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen"),
+            size: wgpu::Extent3d {
+                width: config.width,
+                height: config.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: config.usage,
+            view_formats: &[],
+        });
+        Ok(Self::build(device, queue, config, None, Some(target)))
+    }
+
+    fn device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), String> {
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("oss-client"),
+            required_limits:
+                wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .map_err(|e| e.to_string())
+    }
+
+    /// The pipelines and buffers, the same for a window and for [`Renderer::offscreen`].
+    fn build(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        config: wgpu::SurfaceConfiguration,
+        surface: Option<wgpu::Surface<'static>>,
+        offscreen: Option<wgpu::Texture>,
+    ) -> Self {
+        let format = config.format;
+        let present_mode = config.present_mode;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sprite.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("sprite.wgsl").into()),
@@ -575,8 +658,9 @@ impl Renderer {
         let vbuf_capacity = 16 * 1024;
         let vbuf = Self::make_vbuf(&device, vbuf_capacity);
 
-        Ok(Self {
+        Self {
             surface,
+            target: offscreen,
             device,
             queue,
             config,
@@ -597,7 +681,9 @@ impl Renderer {
             perf: Perf::from_env(),
             skip_stars: flag("OSS_GFX_NO_STARS"),
             quad_px: 0,
-        })
+            uploaded: 0,
+            last_submission: None,
+        }
     }
 
     fn make_vbuf(device: &wgpu::Device, vertices: usize) -> wgpu::Buffer {
@@ -618,9 +704,12 @@ impl Renderer {
         if width == 0 || height == 0 || forced_size().is_some() {
             return;
         }
+        let Some(surface) = &self.surface else {
+            return;
+        };
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        surface.configure(&self.device, &self.config);
     }
 
     /// Uploads an RGBA8 texture and returns its handle.
@@ -720,6 +809,7 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
+        self.uploaded += rgba.len() as u64;
     }
 
     /// Queues a quad at physical-pixel rectangle (x, y, w, h) showing `region` of
@@ -783,30 +873,41 @@ impl Renderer {
             return Err(FrameError::Skip);
         }
         self.perf.end(Stage::Wait);
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) => f,
-            wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
-                self.surface.configure(&self.device, &self.config);
-                f
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                log::debug!("frame skipped (timeout/occluded)");
-                self.perf.end(Stage::Acquire);
-                self.perf.skipped();
+        let (frame, texture) = match (&self.surface, &self.target) {
+            (Some(surface), _) => match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(f) => {
+                    let t = f.texture.clone();
+                    (Some(f), t)
+                }
+                wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
+                    surface.configure(&self.device, &self.config);
+                    let t = f.texture.clone();
+                    (Some(f), t)
+                }
+                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                    log::debug!("frame skipped (timeout/occluded)");
+                    self.perf.end(Stage::Acquire);
+                    self.perf.skipped();
+                    self.clear_queue();
+                    return Err(FrameError::Skip);
+                }
+                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                    log::debug!("frame skipped (surface outdated/lost)");
+                    surface.configure(&self.device, &self.config);
+                    self.perf.end(Stage::Acquire);
+                    self.perf.skipped();
+                    self.clear_queue();
+                    return Err(FrameError::Skip);
+                }
+                other => {
+                    self.clear_queue();
+                    return Err(FrameError::Fatal(format!("surface error: {other:?}")));
+                }
+            },
+            (None, Some(target)) => (None, target.clone()),
+            (None, None) => {
                 self.clear_queue();
-                return Err(FrameError::Skip);
-            }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                log::debug!("frame skipped (surface outdated/lost)");
-                self.surface.configure(&self.device, &self.config);
-                self.perf.end(Stage::Acquire);
-                self.perf.skipped();
-                self.clear_queue();
-                return Err(FrameError::Skip);
-            }
-            other => {
-                self.clear_queue();
-                return Err(FrameError::Fatal(format!("surface error: {other:?}")));
+                return Err(FrameError::Fatal("nothing to draw into".into()));
             }
         };
         self.perf.end(Stage::Acquire);
@@ -831,9 +932,7 @@ impl Renderer {
         }
 
         self.perf.end(Stage::Write);
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -890,7 +989,7 @@ impl Renderer {
                 mapped_at_creation: false,
             });
             encoder.copy_texture_to_buffer(
-                frame.texture.as_image_copy(),
+                texture.as_image_copy(),
                 wgpu::TexelCopyBufferInfo {
                     buffer: &buffer,
                     layout: wgpu::TexelCopyBufferLayout {
@@ -909,13 +1008,16 @@ impl Renderer {
         });
         self.perf.end(Stage::Encode);
         let submission = self.queue.submit([encoder.finish()]);
-        self.in_flight.push(submission);
+        self.in_flight.push(submission.clone());
+        self.last_submission = Some(submission);
         self.perf.end(Stage::Submit);
         if let Some((path, buffer, row)) = readback {
             self.save_capture(&path, &buffer, row);
             self.perf.begin();
         }
-        self.queue.present(frame);
+        if let Some(frame) = frame {
+            self.queue.present(frame);
+        }
         self.perf.end(Stage::Present);
         if self.perf.on() {
             self.perf.work(FrameWork {
@@ -924,8 +1026,10 @@ impl Renderer {
                 pixels: FrameWork::size(self.config.width, self.config.height),
                 quad_px: self.quad_px,
                 stars: stars_drawn,
+                uploaded: self.uploaded,
             });
         }
+        self.uploaded = 0;
         self.clear_queue();
         Ok(())
     }
@@ -951,6 +1055,27 @@ impl Renderer {
                 })
                 .is_ok()
         })
+    }
+
+    /// Waits until the GPU has finished the last frame handed to it, and
+    /// records how long that took as [`Stage::Gpu`].
+    ///
+    /// For [`Renderer::offscreen`], which has no swapchain to pace it: called
+    /// after each `render`, the wait is the part of the GPU's work on that frame
+    /// that the CPU did not overlap with, which is all of it once the CPU has
+    /// nothing else to do.
+    pub fn finish(&mut self) {
+        self.perf.begin();
+        if let Some(last) = self.last_submission.take() {
+            let wait = wgpu::PollType::Wait {
+                submission_index: Some(last),
+                timeout: Some(std::time::Duration::from_secs(10)),
+            };
+            if let Err(e) = self.device.poll(wait) {
+                log::warn!("waiting for the GPU: {e}");
+            }
+        }
+        self.perf.end(Stage::Gpu);
     }
 
     fn save_capture(&self, path: &std::path::Path, buffer: &wgpu::Buffer, row: u32) {
@@ -995,7 +1120,11 @@ impl Renderer {
                 writer.write_image_data(&rgba).map_err(|e| e.to_string())
             });
         match result {
-            Ok(()) => log::info!("saved screenshot {}", path.display()),
+            Ok(()) => log::info!(
+                "saved screenshot {} (pixels {:016x})",
+                path.display(),
+                pixel_hash(&rgba)
+            ),
             Err(e) => log::warn!("screenshot {}: {e}", path.display()),
         }
     }

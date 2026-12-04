@@ -103,12 +103,8 @@ pub(super) fn map_coordinate(x: f32, y: f32) -> String {
 /// local time, so the time zone comes from `jiff`, which `env_logger` already brings
 /// in; if the system zone can't be read it falls back to UTC rather than failing.
 pub(super) fn radar_text(x: f32, y: f32) -> String {
-    let now = jiff::Zoned::now();
-    format!(
-        "{}  {}",
-        clock_text(now.hour(), now.minute()),
-        map_coordinate(x, y)
-    )
+    let (hour, minute) = crate::clock::local_hour_minute();
+    format!("{}  {}", clock_text(hour, minute), map_coordinate(x, y))
 }
 
 /// A 12-hour clock with no leading zero on the hour, as nullspace's `sprintf` writes

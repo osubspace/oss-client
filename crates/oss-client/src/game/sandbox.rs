@@ -432,7 +432,7 @@ impl Sandbox {
             slew_tick: 0,
             said_slow: false,
             brick_count: 0,
-            last: Instant::now(),
+            last: crate::clock::now(),
             acc: Duration::ZERO,
             clock: 0.0,
             effects: Vec::new(),
@@ -683,7 +683,7 @@ impl Sandbox {
 
     /// Handles UI keys, the network and advances the simulation to the current time.
     pub fn update(&mut self, input: &mut InputState) {
-        let now = Instant::now();
+        let now = crate::clock::now();
         let dt = now
             .saturating_duration_since(self.last)
             .min(Duration::from_millis(250));
