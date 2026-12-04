@@ -30,10 +30,12 @@ impl Sandbox {
         for stroke in strokes {
             match stroke.key {
                 // Keys that type nothing never reach Continuum's menu, so they
-                // leave it up: F1 opens the help, and PgUp/PgDn scroll the log
-                // the menu has put on screen (ours; Continuum cannot scroll).
-                Some(KeyCode::PageUp) => self.chat.scroll_by(1),
-                Some(KeyCode::PageDown) => self.chat.scroll_by(-1),
+                // leave it up: F1 opens the help, and PgUp/PgDn make the player
+                // list a row shorter or longer -- SubSpace 1.35's "PgUp/PgDn =
+                // Adjust stat box", and nullspace's `StatBox::OnAction` with the
+                // menu open. Held, they repeat.
+                Some(KeyCode::PageUp) => self.statbox.resize(false),
+                Some(KeyCode::PageDown) => self.statbox.resize(true),
                 _ => {}
             }
             if stroke.first_press() == Some(KeyCode::F1) {
@@ -51,9 +53,6 @@ impl Sandbox {
                     self.chat.type_char(c);
                 }
             }
-        }
-        if !self.menu {
-            self.chat.scroll_to_bottom();
         }
     }
 
@@ -232,7 +231,7 @@ impl Sandbox {
             x + 2.0,
             row_y(rows),
             color::WHITE,
-            "PgUp/PgDn = Scroll messages",
+            "PgUp/PgDn = Adjust stat box",
         );
         c.text_center(
             r,
@@ -336,7 +335,7 @@ mod tests {
             );
         }
         // And the widest line of the left-hand column.
-        assert!("PgUp/PgDn = Scroll messages".chars().count() <= cols(2.0));
+        assert!("PgUp/PgDn = Adjust stat box".chars().count() <= cols(2.0));
     }
 
     /// "There's no spectator mode anywhere in the game options menu." Offline,

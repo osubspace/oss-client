@@ -48,6 +48,9 @@ pub struct ChatContext<'a> {
     pub players: &'a [ChatPlayer],
     /// The stat box selection.
     pub selected: Option<i16>,
+    /// In the stat box's Frequency view, a player on the ticked team: a `"`
+    /// message goes to that team rather than to the selected player's.
+    pub team: Option<i16>,
     /// Name of the last player who messaged you privately.
     pub last_private: Option<&'a str>,
     /// Your own squad, empty when you are in none.
@@ -92,7 +95,7 @@ pub fn parse(line: &str, ctx: &ChatContext) -> Line {
         return chat(chat_type::FREQ, 0, t);
     }
     if let Some(t) = line.strip_prefix('"') {
-        return match ctx.selected {
+        return match ctx.team.or(ctx.selected) {
             Some(pid) => chat(chat_type::ENEMY_FREQ, pid, t),
             None => Line::Problem("Select a player in the stat box first (Page Up/Down).".into()),
         };
@@ -201,9 +204,9 @@ pub fn complete(line: &str, names: &[&str], cycle: usize) -> Option<String> {
 /// Longest line the chat box takes. nullspace: Continuum's own box holds 256 but
 /// sends only 250, so 250 is what a line can actually carry.
 pub const MAX_CHAT: usize = 250;
-/// Messages kept. Continuum keeps 64; we keep more so the scrollback is worth
-/// having (the extra lines are only ever reachable by scrolling).
-pub const MAX_MESSAGES: usize = 200;
+/// Messages kept: Continuum keeps 64, and the menu shows the newest
+/// [`FULL_LINES`] rows of them. Neither original scrolls the log further back.
+pub const MAX_MESSAGES: usize = 64;
 /// Default width of the sender column (`?namelen`).
 pub const DEFAULT_NAMELEN: usize = 10;
 /// Most lines one message wraps to (nullspace `WrapChat`).
@@ -387,8 +390,6 @@ pub struct ChatLog {
     /// as in SubSpace and Continuum, and the line is only drawn once it has
     /// something in it (nullspace `ChatController::Render`, `if (input[0] != 0)`).
     pub input: String,
-    /// Rows scrolled back from the newest (ours; Continuum cannot scroll).
-    scroll: usize,
     /// Names that messaged you privately, newest first.
     privates: Vec<String>,
     /// Width of the sender column (`?namelen`).
@@ -405,7 +406,6 @@ impl Default for ChatLog {
         Self {
             entries: Vec::new(),
             input: String::new(),
-            scroll: 0,
             privates: Vec::new(),
             namelen: DEFAULT_NAMELEN,
             lines: None,
@@ -419,10 +419,6 @@ impl ChatLog {
         self.entries.push(m);
         if self.entries.len() > MAX_MESSAGES {
             self.entries.remove(0);
-        }
-        // Keep the view where the reader put it while older lines age out.
-        if self.scroll > 0 {
-            self.scroll += 1;
         }
     }
 
@@ -481,9 +477,8 @@ impl ChatLog {
     pub fn lines(&self, width: usize, rows: usize) -> Vec<LogLine> {
         let name_col = self.namelen + 2;
         let mut out: Vec<LogLine> = Vec::new();
-        let wanted = rows + self.scroll;
         for m in self.entries.iter().rev() {
-            if out.len() >= wanted {
+            if out.len() >= rows {
                 break;
             }
             let (prefix, text_width) = match &m.sender {
@@ -505,22 +500,10 @@ impl ChatLog {
                 });
             }
         }
-        // `out` is newest-first; drop what is scrolled past and put it back in order.
-        let scroll = self.scroll.min(out.len().saturating_sub(1));
-        let end = (scroll + rows).min(out.len());
-        let mut window: Vec<LogLine> = out[scroll..end].to_vec();
-        window.reverse();
-        window
-    }
-
-    /// Page Up/Down with the menu open (ours, not Continuum's).
-    pub fn scroll_by(&mut self, rows: isize) {
-        let max = self.entries.len().saturating_sub(1);
-        self.scroll = (self.scroll as isize + rows).clamp(0, max as isize) as usize;
-    }
-
-    pub fn scroll_to_bottom(&mut self) {
-        self.scroll = 0;
+        // `out` is newest-first; keep the newest `rows` and put them back in order.
+        out.truncate(rows);
+        out.reverse();
+        out
     }
 
     /// A typed character. `:` on a line that already starts with `:` fills in a
@@ -619,6 +602,7 @@ mod tests {
         let ctx = ChatContext {
             players: &ps,
             selected: Some(3),
+            team: None,
             last_private: Some("alfred"),
             squad: "",
         };
@@ -662,6 +646,20 @@ mod tests {
                 ..
             }
         ));
+        // In the Frequency view `"` goes to the ticked team; `/` still goes to
+        // the ticked player.
+        let team_view = ChatContext {
+            team: Some(5),
+            ..ctx.clone()
+        };
+        assert_eq!(
+            sent("\"hi", &team_view),
+            (chat_type::ENEMY_FREQ, 5, "hi".into())
+        );
+        assert_eq!(
+            sent("/psst", &team_view),
+            (chat_type::PRIVATE, 3, "psst".into())
+        );
         let nobody = ChatContext {
             players: &ps,
             ..Default::default()
@@ -754,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn log_window_and_scrollback() {
+    fn log_window() {
         let mut log = ChatLog::default();
         for i in 0..20 {
             log.push(Message::local(format!("line {i}"), 0));
@@ -791,14 +789,8 @@ mod tests {
         let shown = log.lines(40, 3);
         assert_eq!(shown.len(), 3);
         assert_eq!(shown[2].text, "line 19");
-        // Scrolling back moves the window, and a new line keeps it put.
-        log.scroll_by(2);
-        let shown = log.lines(40, 3);
-        assert_eq!(shown[2].text, "line 17");
+        assert_eq!(shown[0].text, "line 17");
         log.push(Message::local("line 20", 0));
-        let shown = log.lines(40, 3);
-        assert_eq!(shown[2].text, "line 17");
-        log.scroll_to_bottom();
         assert_eq!(log.lines(40, 3)[2].text, "line 20");
     }
 
