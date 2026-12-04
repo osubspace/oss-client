@@ -2390,11 +2390,18 @@ impl Sandbox {
     /// and springs its drawn place after the world's ([`DrawnShip`]); `events` are
     /// the tick's. A ship not shown is forgotten, and starts again from its report
     /// when it is next shown.
+    ///
+    /// The ship you ride as a turret takes no new change of speed into its drawn
+    /// place: what it had springs out, and it is then drawn where the world has
+    /// it, as you are. Dropped at once when you attached, the host moved by its
+    /// offset in one frame, and the offset built up meanwhile came back in one
+    /// frame when you let go.
     fn ease_remote_ships(&mut self, events: &[Event]) {
         let Self {
             world,
             drawn,
             me_id,
+            attached_to,
             ..
         } = self;
         let other = |s: &Ship| s.remote && s.id != *me_id && s.is_alive();
@@ -2415,7 +2422,8 @@ impl Sandbox {
                 px(ship.pos.x - ship.prev_pos.x),
                 px(ship.pos.y - ship.prev_pos.y),
             );
-            let flying = !bounced && step.0.abs() < 200.0 && step.1.abs() < 200.0;
+            let ridden = *attached_to == Some(ship.id);
+            let flying = !bounced && !ridden && step.0.abs() < 200.0 && step.1.abs() < 200.0;
             drawn
                 .entry(ship.id)
                 .or_insert_with(|| DrawnShip::new(ship.rotation))
@@ -2424,15 +2432,10 @@ impl Sandbox {
     }
 
     /// Where a ship is drawn, `alpha` of the way through the tick: another
-    /// player's sprung place ([`DrawnShip`]), or the world's. A ship you ride as
-    /// a turret is drawn where the world has it, as you are.
+    /// player's sprung place ([`DrawnShip`]), or the world's.
     pub(super) fn drawn_pos(&self, ship: &Ship, alpha: f32) -> (f32, f32) {
         let (x, y) = view::lerp_pos(ship.prev_pos, ship.pos, alpha);
-        match self
-            .drawn
-            .get(&ship.id)
-            .filter(|_| ship.id != self.me_id && self.attached_to != Some(ship.id))
-        {
+        match self.drawn.get(&ship.id).filter(|_| ship.id != self.me_id) {
             Some(d) => {
                 let (dx, dy) = d.offset_at(alpha);
                 (x + dx, y + dy)
