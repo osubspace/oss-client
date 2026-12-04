@@ -1478,8 +1478,9 @@ fn wanted_scale(chosen: Option<f32>, display_factor: f64) -> f32 {
 }
 
 /// The size of the view in game pixels, as the zone is told it at entry: the
-/// window's size over the pixel scale.
-fn view_size(width: u32, height: u32, scale: f32) -> (u16, u16) {
+/// window's size over the pixel scale. The game screen uses it too, for the
+/// size that goes with the next arena entry, so the two always agree.
+pub(crate) fn view_size(width: u32, height: u32, scale: f32) -> (u16, u16) {
     let s = scale.max(1.0);
     (
         (width as f32 / s).min(f32::from(u16::MAX)) as u16,
