@@ -79,21 +79,43 @@ pub fn clock_step(behind: i32, pending: i32, since_slew: u32) -> ClockStep {
 /// between two reports is eased over this long at least.
 const EASE_TICKS: i64 = 10;
 
-/// How another player's ship is drawn, apart from where the world has it: its
-/// heading eased from report to report, so it turns smoothly where the reports
-/// move it two or three of the 40 rotation frames at a time, about nine times a
-/// second. Drawing only: the world keeps the reported heading, which shots leave
-/// along.
+/// The spring that carries a drawn ship back onto the world's, per tick:
+/// critically damped, so it settles in about 0.2 s without overshooting.
+const SPRING_RATE: f32 = 0.15;
+/// Furthest a ship is drawn from where the world has it, in pixels.
+const SPRING_REACH: f32 = 12.0;
+
+/// How another player's ship is drawn, apart from where the world has it, so it
+/// moves as smoothly as your own:
 ///
-/// The original client sets the heading from each report and draws it as it
-/// is (nullspace `PlayerManager`, MIT), so its other ships turn in those
-/// notches too; this goes beyond it, for ships that turn as smoothly as your
-/// own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// - its heading eased from report to report, so it turns smoothly where the
+///   reports move it two or three of the 40 rotation frames at a time, about nine
+///   times a second;
+/// - its place, sprung: each report sets the ship's speed outright and glides the
+///   rest of the correction in a straight line, so its drawn speed changed at
+///   once at every report, a bend in its path about nine times a second on a
+///   curve. The drawn ship keeps its speed through such a change and is pulled
+///   back onto the world's by a critically damped spring, never more than 12 px
+///   away.
+///
+/// Drawing only: the world keeps the reported heading, which shots leave along,
+/// and its own place, which hits are tested at. The original client sets the
+/// heading from each report and moves the ship as reported (nullspace
+/// `PlayerManager`, MIT), so its other ships turn in those notches and bend at
+/// each report too; this goes beyond it.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DrawnShip {
     /// The heading drawn, in rotation units (1/40000 turn), now and a tick ago.
     pub heading: u32,
     pub prev_heading: u32,
+    /// How far the ship is drawn from where the world has it, in pixels, now and
+    /// a tick ago.
+    pub offset: (f32, f32),
+    pub prev_offset: (f32, f32),
+    /// How fast the offset is changing, pixels a tick.
+    velocity: (f32, f32),
+    /// The world's move of the ship last tick, pixels.
+    last_step: Option<(f32, f32)>,
 }
 
 impl DrawnShip {
@@ -103,27 +125,67 @@ impl DrawnShip {
         Self {
             heading: r,
             prev_heading: r,
+            offset: (0.0, 0.0),
+            prev_offset: (0.0, 0.0),
+            velocity: (0.0, 0.0),
+            last_step: None,
         }
     }
 
-    /// One tick. The drawn heading turns toward `rotation`, the reported one,
-    /// the short way round: at `turn`, the ship's own turn rate in rotation units
-    /// a tick, or faster when it is more than ten ticks of that behind, so it
-    /// arrives in about the time between two reports. More than a quarter
-    /// turn out (a warp, or reports lost) it is drawn there at once.
-    pub fn tick(&mut self, rotation: u32, turn: u32) {
+    /// One tick.
+    ///
+    /// The drawn heading turns toward `rotation`, the reported one, the short way
+    /// round: at `turn`, the ship's own turn rate in rotation units a tick, or
+    /// faster when it is more than ten ticks of that behind, so it arrives in
+    /// about the time between two reports. More than a quarter turn out (a warp,
+    /// or reports lost) it is drawn there at once.
+    ///
+    /// `step` is how far the world moved the ship this tick, in pixels, or `None`
+    /// when that was not flying (a bounce off a wall, which the drawn ship takes
+    /// with it). A change from last tick's step is a report's correction, or a
+    /// glide ending: the drawn ship does not take it at once but keeps its speed,
+    /// and the spring takes it there.
+    pub fn tick(&mut self, rotation: u32, turn: u32, step: Option<(f32, f32)>) {
         let n = ROTATION_UNITS as i64;
         let mut d = (rotation as i64 - self.heading as i64).rem_euclid(n);
         if d > n / 2 {
             d -= n;
         }
         if d.abs() > n / 4 {
-            *self = Self::new(rotation);
-            return;
+            self.heading = rotation % ROTATION_UNITS;
+            self.prev_heading = self.heading;
+        } else {
+            let rate = (turn as i64).max((d.abs() + EASE_TICKS - 1) / EASE_TICKS);
+            self.prev_heading = self.heading;
+            self.heading = (self.heading as i64 + d.clamp(-rate, rate)).rem_euclid(n) as u32;
         }
-        let rate = (turn as i64).max((d.abs() + EASE_TICKS - 1) / EASE_TICKS);
-        self.prev_heading = self.heading;
-        self.heading = (self.heading as i64 + d.clamp(-rate, rate)).rem_euclid(n) as u32;
+
+        self.prev_offset = self.offset;
+        if let (Some(now), Some(last)) = (step, self.last_step) {
+            self.velocity.0 -= now.0 - last.0;
+            self.velocity.1 -= now.1 - last.1;
+        }
+        self.last_step = step;
+        let spring = |o: &mut f32, v: &mut f32| {
+            *v -= SPRING_RATE * SPRING_RATE * *o + 2.0 * SPRING_RATE * *v;
+            *o += *v;
+        };
+        spring(&mut self.offset.0, &mut self.velocity.0);
+        spring(&mut self.offset.1, &mut self.velocity.1);
+        let far = self.offset.0.hypot(self.offset.1);
+        if far > SPRING_REACH {
+            let k = SPRING_REACH / far;
+            self.offset = (self.offset.0 * k, self.offset.1 * k);
+            self.velocity = (self.velocity.0 * k, self.velocity.1 * k);
+        }
+    }
+
+    /// How far the ship is drawn from where the world has it, `alpha` of the way
+    /// through the tick, in pixels.
+    pub fn offset_at(&self, alpha: f32) -> (f32, f32) {
+        let t = alpha.clamp(0.0, 1.0);
+        let (a, b) = (self.prev_offset, self.offset);
+        (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
     }
 }
 
@@ -370,6 +432,39 @@ fn level_entries(level: &oss_formats::Level) -> Vec<(u16, u16, u8)> {
 mod tests {
     use super::*;
 
+    /// A ship the world stops dead is drawn slowing to a stop and settling back
+    /// onto the world's place, not stopping in one tick; never more than 12 px off,
+    /// and with no swing back past it. A bounce is drawn as the world has it.
+    #[test]
+    fn another_ships_place_is_sprung_after_the_worlds() {
+        let mut d = DrawnShip::new(0);
+        for _ in 0..5 {
+            d.tick(0, 0, Some((3.0, 0.0)));
+        }
+        assert_eq!(d.offset, (0.0, 0.0), "flying steadily: drawn where it is");
+        let mut drawn = Vec::new();
+        for _ in 0..60 {
+            d.tick(0, 0, Some((0.0, 0.0)));
+            drawn.push(d.offset.0);
+        }
+        // The drawn ship's speed over the first ticks: no sudden stop.
+        let speeds: Vec<f32> = std::iter::once(drawn[0])
+            .chain(drawn.windows(2).map(|w| w[1] - w[0]))
+            .collect();
+        assert!(speeds[0] > 2.0, "{speeds:?}");
+        assert!(speeds.windows(2).take(5).all(|w| (w[0] - w[1]).abs() < 1.0));
+        let peak = drawn.iter().cloned().fold(0.0, f32::max);
+        assert!(peak > 3.0 && peak <= 12.0, "{peak}");
+        assert!(drawn.iter().all(|o| *o >= 0.0), "never swings back past");
+        assert!(drawn[59].abs() < 0.05, "settled: {}", drawn[59]);
+        // A bounce is taken with the world, not sprung.
+        let mut d = DrawnShip::new(0);
+        d.tick(0, 0, Some((3.0, 0.0)));
+        d.tick(0, 0, None);
+        d.tick(0, 0, Some((-2.0, 0.0)));
+        assert_eq!(d.offset, (0.0, 0.0));
+    }
+
     /// A tick's correction is spread a fiftieth of each frame, either way, and
     /// adds up to exactly the tick.
     #[test]
@@ -405,7 +500,7 @@ mod tests {
         // Turning at 300 a tick, reported 11 ticks apart: 3300 in one report.
         let mut frames = vec![d.heading / 1000];
         for _ in 0..11 {
-            d.tick(13_300, 300);
+            d.tick(13_300, 300, None);
             frames.push(d.heading / 1000);
         }
         assert_eq!(d.heading, 13_300, "there by the next report");
@@ -413,20 +508,20 @@ mod tests {
         assert!(frames.windows(2).all(|w| w[1] - w[0] <= 1), "{frames:?}");
         // Further behind than ten ticks of turning: faster, to arrive in ten.
         let mut d = DrawnShip::new(0);
-        d.tick(8_000, 100);
+        d.tick(8_000, 100, None);
         assert_eq!(d.heading, 800);
         // Across north, the short way round.
         let mut d = DrawnShip::new(39_500);
-        d.tick(500, 300);
+        d.tick(500, 300, None);
         assert_eq!(d.heading, 39_800);
-        d.tick(500, 300);
+        d.tick(500, 300, None);
         assert_eq!(d.heading, 100);
-        d.tick(500, 300);
-        d.tick(500, 300);
+        d.tick(500, 300, None);
+        d.tick(500, 300, None);
         assert_eq!(d.heading, 500);
         // More than a quarter turn out: there at once, with nothing to blend.
         let mut d = DrawnShip::new(0);
-        d.tick(20_000, 300);
+        d.tick(20_000, 300, None);
         assert_eq!((d.heading, d.prev_heading), (20_000, 20_000));
     }
 

@@ -157,7 +157,8 @@ pub struct Sandbox {
     /// ahead, negative to hold back ([`clock_slew`]).
     slew: i64,
     /// How other players' ships are drawn, by id: their headings eased between
-    /// reports. Drawing only; the world keeps what the reports said.
+    /// reports, their places sprung. Drawing only; the world keeps what the
+    /// reports said.
     drawn: std::collections::HashMap<u16, DrawnShip>,
     /// The log has said this machine can't run the simulation at full speed.
     said_slow: bool,
@@ -516,7 +517,7 @@ impl Sandbox {
     fn camera(&self, alpha: f32) -> (f32, f32) {
         if self.spectating {
             if let Some(ship) = self.followed() {
-                return view::lerp_pos(ship.prev_pos, ship.pos, alpha);
+                return self.drawn_pos(ship, alpha);
             }
             return self.spec_cam;
         }
@@ -933,7 +934,7 @@ impl Sandbox {
                 ship.turrets = riders.min(u8::MAX as usize) as u8;
             }
             let events = self.world.step(&inputs);
-            self.ease_remote_ships();
+            self.ease_remote_ships(&events);
             self.turret_and_crown();
             self.step_balls();
             self.handle_events(&events);
@@ -1515,7 +1516,7 @@ impl Sandbox {
                         .place_remote(i, &remote_state(&pos), age, pos.c2s_latency as u32);
                     let ship = &self.world.ships[i];
                     // Just shown, or jumped there: drawn as the report has it, not
-                    // eased round from before.
+                    // eased round or sprung from before.
                     if ship.is_alive() && (!shown || ship.pos != before) {
                         self.drawn.insert(ship.id, DrawnShip::new(ship.rotation));
                     }
@@ -2406,10 +2407,11 @@ impl Sandbox {
         step
     }
 
-    /// Eases each shown remote ship's drawn heading a tick toward its reported one
-    /// ([`DrawnShip`]). A ship not shown is forgotten, and starts again from its
-    /// report when it is next shown.
-    fn ease_remote_ships(&mut self) {
+    /// Eases each shown remote ship's drawn heading a tick toward its reported one,
+    /// and springs its drawn place after the world's ([`DrawnShip`]); `events` are
+    /// the tick's. A ship not shown is forgotten, and starts again from its report
+    /// when it is next shown.
+    fn ease_remote_ships(&mut self, events: &[Event]) {
         let Self {
             world,
             drawn,
@@ -2424,10 +2426,39 @@ impl Sandbox {
         });
         for ship in world.ships.iter().filter(|s| other(s)) {
             let turn = world.settings.ships[ship.kind as usize % 8].initial_rotation;
+            // A bounce is taken as the world takes it, and so is a move too far
+            // to be flying.
+            let bounced = events
+                .iter()
+                .any(|e| matches!(e, Event::WallBounce { ship: id, .. } if *id == ship.id));
+            let px = |d: i64| (d as f64 / oss_sim::fixed::POS_SCALE as f64) as f32;
+            let step = (
+                px(ship.pos.x - ship.prev_pos.x),
+                px(ship.pos.y - ship.prev_pos.y),
+            );
+            let flying = !bounced && step.0.abs() < 200.0 && step.1.abs() < 200.0;
             drawn
                 .entry(ship.id)
                 .or_insert_with(|| DrawnShip::new(ship.rotation))
-                .tick(ship.rotation, turn);
+                .tick(ship.rotation, turn, flying.then_some(step));
+        }
+    }
+
+    /// Where a ship is drawn, `alpha` of the way through the tick: another
+    /// player's sprung place ([`DrawnShip`]), or the world's. A ship you ride as
+    /// a turret is drawn where the world has it, as you are.
+    pub(super) fn drawn_pos(&self, ship: &Ship, alpha: f32) -> (f32, f32) {
+        let (x, y) = view::lerp_pos(ship.prev_pos, ship.pos, alpha);
+        match self
+            .drawn
+            .get(&ship.id)
+            .filter(|_| ship.id != self.me_id && self.attached_to != Some(ship.id))
+        {
+            Some(d) => {
+                let (dx, dy) = d.offset_at(alpha);
+                (x + dx, y + dy)
+            }
+            None => (x, y),
         }
     }
 
