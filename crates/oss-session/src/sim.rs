@@ -36,26 +36,27 @@ pub enum ClockStep {
     Keep,
     /// Behind: run this many more ticks, over the next frames.
     Run(u32),
-    /// A little behind: one tick more.
+    /// A little behind: one tick more, spread over the next frames
+    /// ([`clock_slew`]).
     Nudge,
-    /// A little ahead: one tick fewer.
+    /// A little ahead: one tick fewer, spread over the next frames.
     Hold,
     /// Too far out to run or hold: move the clock.
     Jump,
 }
 
 /// The game clock's step this frame. `behind` is how many ticks the world's clock
-/// is behind the server's, `pending` how many are already due to run, and
-/// `since_slew` how long ago the last [`ClockStep::Nudge`] or [`ClockStep::Hold`]
-/// was.
+/// is behind the server's, `pending` how many are already due to run (counting
+/// what a nudge or hold still owes, [`clock_slew`]), and `since_slew` how long ago
+/// the last [`ClockStep::Nudge`] or [`ClockStep::Hold`] was.
 ///
 /// A frame longer than the simulation runs in one (a stall, entering an arena)
 /// leaves the world behind. All of that is caught up at once: crept back at a tick
 /// in ten, it took the eight seconds after every arena entry, with every ship in
 /// this world drawn that far in the past. A small difference is still nudged
-/// a tick at a time, so the clock's own wobble never shows as a jump; and being
-/// ahead is always held back a tick at a time, since stopping would freeze the
-/// screen.
+/// a tick at a time, and each tick spread over the frames that follow, so the
+/// clock's own wobble never shows as a jump; and being ahead is always held back
+/// a tick at a time, since stopping would freeze the screen.
 pub fn clock_step(behind: i32, pending: i32, since_slew: u32) -> ClockStep {
     if behind.unsigned_abs() > CLOCK_JUMP {
         return ClockStep::Jump;
@@ -124,6 +125,29 @@ impl DrawnShip {
         self.prev_heading = self.heading;
         self.heading = (self.heading as i64 + d.clamp(-rate, rate)).rem_euclid(n) as u32;
     }
+}
+
+/// A [`ClockStep::Nudge`] or [`ClockStep::Hold`] is worked off by running the game
+/// clock this many times slower or faster than the frames' own time: one part in
+/// 50, so a tick takes half a second.
+pub const CLOCK_SLEW: u32 = 50;
+
+/// The game time a frame `dt` long runs while `owed` is still to be worked off, and
+/// what is owed after it. `owed` is in nanoseconds: positive is game time still to
+/// run ahead, negative still to hold back. At most `dt / CLOCK_SLEW` goes each
+/// frame, so nothing on screen moves more than a fiftieth further or less far than
+/// the frame's time would take it. A whole tick added or taken in one frame moved
+/// everything by 10 ms of motion in one picture, a hitch the original client never
+/// shows: it never moves its own simulation to follow the server's clock, and keeps
+/// the difference only to stamp and read packets (nullspace `PlayerManager`, MIT).
+pub fn clock_slew(dt: std::time::Duration, owed: i64) -> (std::time::Duration, i64) {
+    let most = (dt.as_nanos() / CLOCK_SLEW as u128).min(i64::MAX as u128) as i64;
+    let take = owed.clamp(-most, most);
+    let run = dt.as_nanos() as i64 + take;
+    (
+        std::time::Duration::from_nanos(run.max(0) as u64),
+        owed - take,
+    )
 }
 
 /// A remote player's reported position, for [`World::set_remote_state`].
@@ -345,6 +369,31 @@ fn level_entries(level: &oss_formats::Level) -> Vec<(u16, u16, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tick's correction is spread a fiftieth of each frame, either way, and
+    /// adds up to exactly the tick.
+    #[test]
+    fn a_clock_correction_is_spread_over_frames() {
+        use std::time::Duration;
+        let tick = Duration::from_millis(10).as_nanos() as i64;
+        let frame = Duration::from_micros(16_667);
+        for sign in [1, -1] {
+            let (mut owed, mut ran, mut frames) = (sign * tick, 0i64, 0);
+            while owed != 0 {
+                let (run, left) = clock_slew(frame, owed);
+                let extra = run.as_nanos() as i64 - frame.as_nanos() as i64;
+                assert!(extra.abs() <= frame.as_nanos() as i64 / 50, "{extra}");
+                assert_eq!(extra.signum(), sign);
+                ran += extra;
+                owed = left;
+                frames += 1;
+            }
+            assert_eq!(ran, sign * tick);
+            assert_eq!(frames, 30, "half a second at 60 frames a second");
+        }
+        // Nothing owed: the frame's own time.
+        assert_eq!(clock_slew(frame, 0), (frame, 0));
+    }
 
     /// A report that turns the ship three rotation frames is drawn turning one
     /// frame at a time, at the ship's turn rate, and arrives before the next

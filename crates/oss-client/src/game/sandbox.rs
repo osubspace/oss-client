@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use oss_assets::AssetDirs;
 use oss_proto::objects::layer;
 use oss_session::sim::{
-    ClockStep, DrawnShip, arena_world, catch_up_continues, clock_step, own_position, remote_age,
-    remote_state, remote_weapon, report_tick,
+    ClockStep, DrawnShip, arena_world, catch_up_continues, clock_slew, clock_step, own_position,
+    remote_age, remote_state, remote_weapon, report_tick,
 };
 use oss_session::{SPECTATOR, SessionEvent, chat_type};
 use oss_sim::{
@@ -153,6 +153,9 @@ pub struct Sandbox {
     pub(super) radar_line: String,
     /// World tick of the last clock correction (online).
     slew_tick: u32,
+    /// Game time a clock correction still owes, in nanoseconds: positive to run
+    /// ahead, negative to hold back ([`clock_slew`]).
+    slew: i64,
     /// How other players' ships are drawn, by id: their headings eased between
     /// reports. Drawing only; the world keeps what the reports said.
     drawn: std::collections::HashMap<u16, DrawnShip>,
@@ -433,6 +436,7 @@ impl Sandbox {
             screen_refs: [(0.0, 0.0); 12],
             radar_line: String::new(),
             slew_tick: 0,
+            slew: 0,
             drawn: Default::default(),
             said_slow: false,
             brick_count: 0,
@@ -809,7 +813,9 @@ impl Sandbox {
             None => {}
         }
 
-        self.acc += dt;
+        let (run, owed) = clock_slew(dt, self.slew);
+        self.slew = owed;
+        self.acc += run;
         // Behind the server after a long frame: catch up before the reports that
         // piled up meanwhile are placed. Placed first, they were placed at a time
         // the world had already passed, and the catch-up then carried every ship
@@ -2360,24 +2366,41 @@ impl Sandbox {
         };
         let target = net.session.server_ticks(net.now_ms());
         let behind = target.wrapping_sub(self.world.tick) as i32;
-        let pending = (self.acc.as_nanos() / TICK.as_nanos()) as i32;
+        // What a correction still owes is as good as run: counted, a correction
+        // isn't made again every ten ticks while the last is still being spread.
+        let pending =
+            (self.acc.as_nanos() as i64 + self.slew).div_euclid(TICK.as_nanos() as i64) as i32;
         let since_slew = self.world.tick.wrapping_sub(self.slew_tick);
         let step = clock_step(behind, pending, since_slew);
         match step {
             ClockStep::Keep => {}
-            ClockStep::Run(n) => self.acc += TICK * n,
+            ClockStep::Run(n) => {
+                // A catch-up runs at once, with what a correction still owed.
+                let owed = Duration::from_nanos(self.slew.unsigned_abs());
+                self.acc = if self.slew >= 0 {
+                    self.acc + owed
+                } else {
+                    self.acc.saturating_sub(owed)
+                };
+                self.slew = 0;
+                self.acc += TICK * n;
+            }
+            // A tick more or less, spread over the frames that follow
+            // ([`clock_slew`]): taken in one frame, it moved everything on screen
+            // by a tick's motion at once, or back on a fast screen.
             ClockStep::Nudge => {
                 self.slew_tick = self.world.tick;
-                self.acc += TICK;
+                self.slew += TICK.as_nanos() as i64;
             }
             ClockStep::Hold => {
                 self.slew_tick = self.world.tick;
-                self.acc = self.acc.saturating_sub(TICK);
+                self.slew -= TICK.as_nanos() as i64;
             }
             ClockStep::Jump => {
                 log::debug!("clock: moved {behind} ticks to the server's");
                 self.world.move_clock(target);
                 self.acc = Duration::ZERO;
+                self.slew = 0;
             }
         }
         step
