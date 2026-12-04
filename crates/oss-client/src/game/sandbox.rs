@@ -223,6 +223,10 @@ const SOUNDS: &[&str] = &[
 const HEARING_RANGE: f32 = 1200.0;
 
 fn time_seed() -> u32 {
+    // Under `--bench` the same on every run, like everything else it draws.
+    if crate::clock::is_fixed() {
+        return 1;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos() ^ d.as_secs() as u32)

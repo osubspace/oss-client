@@ -75,6 +75,9 @@ pub(crate) fn run(
     level: &[u8],
 ) -> Result<(), String> {
     let (w, h) = bench.size;
+    if let Some(dir) = &bench.shots {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
     let mut r = Renderer::offscreen(w, h)?;
     let step = Duration::from_secs_f64(1.0 / f64::from(bench.fps.max(1)));
     let base = Instant::now();

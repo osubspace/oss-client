@@ -2,9 +2,10 @@
 //!
 //! The game reads "now" in three places that decide what a frame shows: the frame
 //! step in `Sandbox::update`, a replay's playback position, and the clock above the
-//! radar. `--bench` (see [`crate::bench`]) drives frames at a fixed pace through
-//! the very same code, and fixes this clock to that pace, so that the frame at a
-//! given point in a recording is the same picture on every run and on every build.
+//! radar; and the sandbox seeds its world from the time of day. `--bench` (see
+//! [`crate::bench`]) drives frames at a fixed pace through the very same code, and
+//! fixes this clock to that pace, so that the frame at a given point in a
+//! recording is the same picture on every run and on every build.
 //! That is what lets a change to the drawing code be checked pixel for pixel.
 //!
 //! Outside the benchmark nothing fixes it, and [`now`] is `Instant::now()`.
@@ -26,12 +27,18 @@ pub(crate) fn fix(at: Option<Instant>) {
     FIXED.with(|f| f.set(at));
 }
 
+/// Whether the benchmark has fixed the clock, which is when anything else the
+/// game would take from the time of day -- a random seed, say -- is fixed too.
+pub(crate) fn is_fixed() -> bool {
+    FIXED.with(Cell::get).is_some()
+}
+
 /// The local hour and minute for the clock above the radar.
 ///
 /// Fixed at noon while the clock is fixed, so a benchmark frame does not change
 /// with the time of day it was drawn at.
 pub(crate) fn local_hour_minute() -> (i8, i8) {
-    if FIXED.with(Cell::get).is_some() {
+    if is_fixed() {
         return (12, 0);
     }
     let now = jiff::Zoned::now();
@@ -50,7 +57,9 @@ mod tests {
         assert_eq!(now(), at);
         assert_eq!(now(), at, "and does not move by itself");
         assert_eq!(local_hour_minute(), (12, 0));
+        assert!(is_fixed());
         fix(None);
+        assert!(!is_fixed());
         assert!(now() < at, "back on the wall clock");
     }
 }
