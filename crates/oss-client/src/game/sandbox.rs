@@ -2274,7 +2274,7 @@ impl Sandbox {
                 .iter()
                 .filter(|s| s.id != self.me_id)
                 .count(),
-            self.lvz.objects.len(),
+            self.lvz.objects().len(),
             self.lvz.images.len(),
             self.crowned.len(),
             self.attachments.len(),
@@ -2450,7 +2450,7 @@ impl Sandbox {
                 log::info!(
                     "{name}: {n} LVZ objects ({} of {} shown){waiting}",
                     self.lvz.shown().count(),
-                    self.lvz.objects.len()
+                    self.lvz.objects().len()
                 )
             }
             Err(e) => log::warn!("LVZ {e}"),
