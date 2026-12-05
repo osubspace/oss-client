@@ -1996,6 +1996,11 @@ fn form_frame(
         now,
     } = input;
     let strokes = &guard.filter(strokes, enter_held, now)[..];
+    // The name and zone as the frame begins: what the mouse wheel, or
+    // anything else between frames, left on the form. A waiting Play is
+    // checked against this as well as against the form after this frame's
+    // keys, so a change that a later key walks back is still seen.
+    let named_at_start = login.account();
     login.set_vault(vault.store().is_some());
     // A password filled in or brought back for one name and zone leaves when
     // they change, whether or not this machine has a password store.
@@ -2099,8 +2104,15 @@ fn form_frame(
     // A Play waiting for one name and zone's saved password does not go to
     // another: a key the OS repeats can walk the zone list without taking the
     // Play back, and the Play would otherwise go to the zone walked to, with
-    // that zone's password or with none.
-    if hold.as_ref().is_some_and(|h| h.account != login.account()) {
+    // that zone's password or with none. Nor does it survive the form naming
+    // anything else at any moment it waited: the wheel can move the zone
+    // between frames, the store fill that zone's password as the next frame
+    // begins, and a repeating key walk back before this check, so that the
+    // form names the right zone again with the wrong zone's password.
+    if hold
+        .as_ref()
+        .is_some_and(|h| h.account != login.account() || h.account != named_at_start)
+    {
         log::info!("the name or zone changed while Play waited: Play is dropped");
         *hold = None;
         *held_for_command_line = false;
@@ -2136,6 +2148,9 @@ fn form_frame(
                 waited = true;
                 *hold = None;
                 from_command_line = std::mem::take(held_for_command_line);
+                // As for a Play pressed this frame: a password filled in for
+                // another name or zone leaves the box before anything goes.
+                recall.follow(login);
                 choice = login.play();
             }
             remember::Verdict::Stay => {
@@ -4476,6 +4491,47 @@ mod saved_password_on_the_form {
             (B.into(), SAVED_B.into()),
             "pressed again"
         );
+    }
+
+    /// A waiting Play, the zone moved under it by the mouse wheel between
+    /// frames -- which is neither a key nor a click -- and walked back by a
+    /// key the OS repeats in the next frame, after the store has filled the
+    /// other zone's saved password. The Play is dropped: zone B's password
+    /// never goes to zone A, nor anything else until Play is pressed again.
+    #[test]
+    fn a_waiting_play_never_takes_another_zones_password_to_its_own() {
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&account("Pilot", B), SAVED_B).expect("saved");
+        let mut f = Form::new(mem);
+        f.walk_to_zone_b();
+        f.until(|l| l.recalled.is_some());
+        assert_eq!(f.login.password, SAVED_B);
+
+        // Up to zone A and Enter in one frame: zone B's password leaves the
+        // box, and the Play waits for zone A's lookup.
+        let up = Stroke::press(KeyCode::ArrowUp);
+        assert!(f.frame(&[up, enter()]).is_none());
+        assert_eq!(f.login.server, A);
+        assert!(f.hold.is_some(), "Play waits for zone A's saved password");
+
+        // The wheel, as the window's handler does it, between frames.
+        f.browser.select(1);
+        f.login.focus_zones();
+        f.login.server = B.into();
+
+        // The next frame: the store fills zone B's password; the repeating
+        // Up walks back to zone A.
+        f.now += Duration::from_millis(400);
+        let sent = f.frame(&[up.repeated(true)]);
+        if let Some(Choice::Connect(o)) = &sent {
+            panic!("sent {:?} to {}", o.password, o.server);
+        }
+        assert!(f.hold.is_none(), "the Play is dropped");
+        for _ in 0..30 {
+            if let Some(Choice::Connect(o)) = f.frame_and_wait(&[]) {
+                panic!("sent {:?} to {}", o.password, o.server);
+            }
+        }
     }
 
     /// Unticking Remember while the store is still answering: the answer, when
