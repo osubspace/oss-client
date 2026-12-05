@@ -2045,6 +2045,8 @@ fn form_frame(
     // they change, whether or not this machine has a password store.
     recall.follow(login);
     if let Some(store) = vault.store() {
+        // Deletes the store refused before go first, ahead of any lookup.
+        remember::retry_owed(login, recall, &store);
         remember::read_news(&store, login);
         recall.tick(login, &store, now);
     }
@@ -2273,13 +2275,13 @@ fn hand_deletes_to_the_store(
             recall.forgot(&who);
         }
         if let Some(store) = vault.store() {
-            remember::forget(&store, who);
+            remember::forget(&store, who, login.file.clone());
         }
     }
     if let Some((who, refused)) = login.take_forget_if()
         && let Some(store) = vault.store()
     {
-        remember::forget_if_refused(&store, who, refused);
+        remember::forget_if_refused(&store, who, refused, login.file.clone());
     }
 }
 
@@ -4227,7 +4229,7 @@ mod saved_password_on_the_form {
         let (mut f, mem) = Form::with_saved();
         let store = f.vault.store().expect("a store");
         mem.lock(true);
-        let _ = remember::forget(&store, account("Pilot").expect("a name"));
+        let _ = remember::forget(&store, account("Pilot").expect("a name"), None);
         remember::finish_pending(Duration::from_secs(2));
         mem.lock(false);
         let said = remember::refusals_for_the_game(&store);
@@ -6067,6 +6069,113 @@ mod saved_password_on_the_form {
             mem.accounts().expect("listed"),
             vec![format!("pilot@{A}"), format!("pilot@{B}")]
         );
+    }
+
+    /// A store that refuses every delete while told to.
+    #[derive(Default)]
+    struct RefusesDeletes {
+        inner: MemoryStore,
+        refuse: std::sync::atomic::AtomicBool,
+    }
+
+    impl PasswordStore for RefusesDeletes {
+        fn accounts(&self) -> Result<Vec<String>, StoreError> {
+            self.inner.accounts()
+        }
+        fn save(&self, who: &str, password: &str) -> Result<(), StoreError> {
+            self.inner.save(who, password)
+        }
+        fn load(&self, who: &str) -> Result<Option<String>, StoreError> {
+            self.inner.load(who)
+        }
+        fn forget(&self, who: &str) -> Result<(), StoreError> {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                let locked = MemoryStore::default();
+                locked.lock(true);
+                return locked.forget(who);
+            }
+            self.inner.forget(who)
+        }
+    }
+
+    /// The zone picked refuses the saved password as wrong, and the store
+    /// will not delete it. The delete is owed: kept in `login.ini`, and at
+    /// the next start the refused password is not offered, one Enter from a
+    /// second wrong try, and the store is asked again. Once it deletes, the
+    /// note in `login.ini` goes.
+    #[test]
+    fn a_delete_the_store_refused_is_owed_until_it_goes() {
+        use std::sync::atomic::Ordering;
+        let dir = std::env::temp_dir().join(format!("oss-client-owed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let ini = dir.join("login.ini");
+        let _ = std::fs::remove_file(&ini);
+        let store = Arc::new(RefusesDeletes::default());
+        store
+            .inner
+            .save(&account("Pilot").expect("a name"), SAVED)
+            .expect("saved");
+        store.refuse.store(true, Ordering::SeqCst);
+        let start_again = |store: &Arc<RefusesDeletes>| {
+            let mut f = Form::new(store.clone());
+            let loaded = Login::load(Some(&ini), None, Box::new(Login::default().into_base()));
+            f.login.delete_owed = loaded.delete_owed;
+            f.login.file = Some(ini.clone());
+            f
+        };
+        let mut f = start_again(&store);
+        f.filled();
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.back(WRONG);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(5);
+        let said = f.login.error.clone().unwrap_or_default();
+        assert!(said.contains("Couldn't delete"), "{said:?}");
+        assert_eq!(f.login.delete_owed, vec![account("Pilot").expect("a name")]);
+        let file = std::fs::read_to_string(&ini).expect("login.ini");
+        assert!(file.contains("delete owed = pilot"), "{file:?}");
+
+        // Started again, the store still refusing: asked again, and the
+        // refused password is not offered.
+        let mut f = start_again(&store);
+        assert_eq!(f.login.delete_owed, vec![account("Pilot").expect("a name")]);
+        f.wait_frames(60);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(10);
+        assert!(f.login.password.is_empty(), "not offered while owed");
+        // Another name and back, so the store is looked at again.
+        f.login.name = "Other".into();
+        f.wait_frames(40);
+        f.login.name = "Pilot".into();
+        f.wait_frames(60);
+        assert!(f.login.password.is_empty(), "still not offered");
+        assert!(f.frame(&[enter()]).is_none(), "nothing to send");
+        f.wait_frames(40);
+        assert!(
+            std::fs::read_to_string(&ini)
+                .expect("login.ini")
+                .contains("delete owed")
+        );
+
+        // Started again, the store deleting now: the delete goes through
+        // before any lookup, and the note goes.
+        store.refuse.store(false, Ordering::SeqCst);
+        let mut f = start_again(&store);
+        f.wait_frames(5);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(60);
+        assert_eq!(
+            store
+                .inner
+                .load(&account("Pilot").expect("a name"))
+                .expect("read"),
+            None
+        );
+        assert!(f.login.delete_owed.is_empty());
+        assert!(f.login.password.is_empty());
+        let file = std::fs::read_to_string(&ini).unwrap_or_default();
+        assert!(!file.contains("delete owed"), "{file:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Unticking Remember deletes the name's saved password and any entry an

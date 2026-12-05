@@ -42,6 +42,7 @@
 //!
 //! Log lines name the entry (`pilot@zone:5000`) and never the password.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -243,6 +244,9 @@ enum News {
     Saved { who: String, password: String },
     /// The store refused what was asked of it: the words for the form.
     Refused(String),
+    /// The store would not delete the account's saved password (`true`), or
+    /// now has (`false`) ([`Login::delete_owed`]).
+    Owed { who: String, owed: bool },
 }
 
 /// News from a store job not yet read by a form.
@@ -325,6 +329,12 @@ pub fn read_news(store: &Arc<dyn PasswordStore>, login: &mut Login) {
                     }
                 }
             }
+            News::Owed { who, owed } => {
+                login.delete_owed.retain(|w| *w != who);
+                if owed {
+                    login.delete_owed.push(who);
+                }
+            }
             News::Refused(said) => {
                 login.error = Some(match login.error.take() {
                     Some(e) if e.ends_with('.') => format!("{e} {said}"),
@@ -359,18 +369,54 @@ pub fn adopt(store: &Arc<dyn PasswordStore>) -> Receiver<()> {
 /// Deletes the saved password for `who`, as unticking Remember asks, and any
 /// an older build kept for that name in each zone
 /// ([`oss_credstore::forget_name`]).
-pub fn forget(store: &Arc<dyn PasswordStore>, who: String) -> Receiver<()> {
+///
+/// A delete the store refuses is owed: kept in `file` (`login.ini`) and on the
+/// form ([`Login::delete_owed`]) until one goes through.
+pub fn forget(store: &Arc<dyn PasswordStore>, who: String, file: Option<PathBuf>) -> Receiver<()> {
     let news = Arc::downgrade(store);
     in_background(store, move |s| match oss_credstore::forget_name(s, &who) {
-        Ok(()) => log::info!("forgot the saved password for {who}"),
+        Ok(()) => {
+            log::info!("forgot the saved password for {who}");
+            owe(&news, file.as_deref(), &who, false);
+        }
         Err(e) => {
             log::warn!("couldn't forget the saved password for {who}: {e}");
+            owe(&news, file.as_deref(), &who, true);
             tell(
                 &news,
                 News::Refused(format!("Couldn't delete the saved password: {e}.")),
             );
         }
     })
+}
+
+/// Records whether a delete of `who`'s saved password is owed, in `file` and
+/// for the form.
+fn owe(news: &Weak<dyn PasswordStore>, file: Option<&Path>, who: &str, owed: bool) {
+    if let Some(path) = file {
+        super::login::mark_delete_owed(path, who, owed);
+    }
+    tell(
+        news,
+        News::Owed {
+            who: who.to_string(),
+            owed,
+        },
+    );
+}
+
+/// Asks the store again for the deletes it refused before
+/// ([`Login::delete_owed`]), once a run, before anything is looked up: the
+/// first form with a store does it. Until one goes through the name's box is
+/// never filled.
+pub fn retry_owed(login: &mut Login, recall: &mut Recall, store: &Arc<dyn PasswordStore>) {
+    if std::mem::replace(&mut login.owed_retried, true) {
+        return;
+    }
+    for who in login.delete_owed.clone() {
+        recall.forgot(&who);
+        forget(store, who, login.file.clone());
+    }
 }
 
 /// Deletes the saved password for `who` if it is `refused` -- whole, or cut to
@@ -380,8 +426,10 @@ pub fn forget_if_refused(
     store: &Arc<dyn PasswordStore>,
     who: String,
     refused: String,
+    file: Option<PathBuf>,
 ) -> Receiver<()> {
     let news = Arc::downgrade(store);
+    let news_owed = news.clone();
     let refused_delete = move |e: oss_credstore::StoreError| {
         tell(
             &news,
@@ -398,9 +446,13 @@ pub fn forget_if_refused(
                 .eq(refused.chars()) =>
         {
             match oss_credstore::forget_name(s, &who) {
-                Ok(()) => log::info!("forgot the saved password for {who}: the zone refused it"),
+                Ok(()) => {
+                    log::info!("forgot the saved password for {who}: the zone refused it");
+                    owe(&news_owed, file.as_deref(), &who, false);
+                }
                 Err(e) => {
                     log::warn!("couldn't forget the saved password for {who}: {e}");
+                    owe(&news_owed, file.as_deref(), &who, true);
                     refused_delete(e);
                 }
             }
@@ -511,6 +563,7 @@ impl Recall {
             || login.closed.contains(&who)
             || (login.typed_for.is_some() && login.typed_for == login.place())
             || login.typed_in.contains(&who)
+            || login.delete_owed.contains(&who)
         {
             return;
         }
@@ -637,6 +690,7 @@ impl Recall {
         if login.closed.contains(&who)
             || (here.is_some() && login.typed_for == here)
             || login.typed_in.contains(&who)
+            || login.delete_owed.contains(&who)
         {
             return Some(false);
         }
@@ -882,7 +936,7 @@ mod tests {
         l.toggle_remember();
         let asked = l.take_forget().expect("asked to forget");
         assert_eq!(asked, who);
-        join(Some(forget(&store, asked)));
+        join(Some(forget(&store, asked, None)));
         assert_eq!(kept(&mem, &who), None);
     }
 

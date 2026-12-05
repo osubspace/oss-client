@@ -19,7 +19,8 @@
 //! is not drawn at all on a machine with no such store.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use winit::keyboard::KeyCode;
 
@@ -28,6 +29,13 @@ use super::online::ServerOptions;
 use oss_session::{MAX_NAME, SPECTATOR, name_refusal};
 
 pub const FILE_NAME: &str = "login.ini";
+/// The `login.ini` key for a name whose saved password the store would not
+/// delete ([`Login::delete_owed`]).
+const DELETE_OWED: &str = "delete owed";
+/// Held while `login.ini` is read and written again: the form saves it on
+/// the screen's thread, and a delete the store refused records itself from
+/// the store's ([`mark_delete_owed`]).
+static FILE_LOCK: Mutex<()> = Mutex::new(());
 const MAX_FIELD: usize = 64;
 /// The password box stops where the original client's password ends: it sends
 /// at most 31 characters, one byte each, so a 32nd would never reach a zone.
@@ -200,6 +208,19 @@ pub struct Login {
     /// wrong, a new password given in the game -- cancels it, so a save that
     /// lands just before the delete never labels the box as saved.
     pub labels_when_saved: Option<String>,
+    /// Names whose saved password the store was asked to delete and would
+    /// not: an untick, a refusal as wrong, or a new password given in the
+    /// game. Kept in `login.ini` ([`mark_delete_owed`]) until a delete goes
+    /// through. While a name is here the store never fills its box, and the
+    /// first form with a store asks it to delete them again
+    /// ([`super::remember::retry_owed`]). A refused password the store would
+    /// not delete would otherwise be back in the box at the next start, one
+    /// Enter from a second wrong try.
+    pub delete_owed: Vec<String>,
+    /// The owed deletes have been asked for again on this run.
+    pub owed_retried: bool,
+    /// `login.ini`, where [`Login::delete_owed`] is kept.
+    pub file: Option<PathBuf>,
     /// The zone a password the command line put in the box was given with,
     /// while it is there untouched. With a name known it is also
     /// [`Login::recalled`]; with none -- a first run, say -- this is all that
@@ -255,6 +276,7 @@ impl fmt::Debug for Login {
             .field("typed_in", &self.typed_in)
             .field("reopens_when_saved", &self.reopens_when_saved)
             .field("labels_when_saved", &self.labels_when_saved)
+            .field("delete_owed", &self.delete_owed)
             .field("given_for_zone", &self.given_for_zone)
             .field("vault", &self.vault)
             .field("forget", &self.forget)
@@ -291,6 +313,9 @@ impl Default for Login {
             typed_in: Vec::new(),
             reopens_when_saved: None,
             labels_when_saved: None,
+            delete_owed: Vec::new(),
+            owed_retried: false,
+            file: None,
             given_for_zone: None,
             vault: false,
             forget: None,
@@ -321,9 +346,16 @@ impl Login {
     pub fn load(path: Option<&Path>, name: Option<&str>, base: Box<ServerOptions>) -> Login {
         let mut l = Login {
             base,
+            file: path.map(Path::to_path_buf),
             ..Default::default()
         };
-        if let Some(text) = path.and_then(|p| std::fs::read(p).ok()) {
+        let text = {
+            let _held = FILE_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            path.and_then(|p| std::fs::read(p).ok())
+        };
+        if let Some(text) = text {
             for line in String::from_utf8_lossy(&text).lines() {
                 let Some((k, v)) = line.split_once('=') else {
                     continue;
@@ -336,6 +368,13 @@ impl Login {
                     // Same fallback as the default above: an unreadable
                     // `ship` in the file must not quietly mean Warbird.
                     "ship" => l.ship = parse_ship(&v).unwrap_or(SPECTATOR),
+                    DELETE_OWED => {
+                        if let Some(who) = oss_credstore::account(&v)
+                            && !l.delete_owed.contains(&who)
+                        {
+                            l.delete_owed.push(who);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -396,22 +435,25 @@ impl Login {
         self.focus = usize::from(!self.name.is_empty());
     }
 
-    /// Remembers everything but the password.
+    /// Remembers everything but the password. The deletes the file says
+    /// are owed ([`Login::delete_owed`]) are kept as the file has them: the
+    /// store's thread keeps that list, not the form.
     pub fn save(&self, path: &Path) {
-        let text = format!(
+        let _held = FILE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut text = format!(
             "server = {}\nname = {}\narena = {}\nship = {}\n",
             self.server,
             self.name,
             self.arena,
             ship_name(self.ship)
         );
-        let result = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|_| std::fs::write(path, text));
-        if let Err(e) = result {
-            log::warn!("couldn't save {}: {e}", path.display());
+        for line in owed_lines(path) {
+            text.push_str(&line);
+            text.push('\n');
         }
+        write_file(path, &text);
     }
 
     /// The empty set of command-line options, for a run that had none.
@@ -943,6 +985,61 @@ impl Login {
             ship: self.ship,
             ..(*self.base).clone()
         })))
+    }
+}
+
+/// Records in `login.ini` at `path` that the store would not delete `who`'s
+/// saved password, `owed`, or that it now has ([`Login::delete_owed`]). The
+/// file is written only if that changes it.
+pub fn mark_delete_owed(path: &Path, who: &str, owed: bool) {
+    let _held = FILE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let old = std::fs::read(path)
+        .map(|t| String::from_utf8_lossy(&t).into_owned())
+        .unwrap_or_default();
+    let is_it = |line: &str| {
+        line.split_once('=').is_some_and(|(k, v)| {
+            k.trim() == DELETE_OWED && oss_credstore::account(v).as_deref() == Some(who)
+        })
+    };
+    if old.lines().any(is_it) == owed {
+        return;
+    }
+    let mut text: String = old
+        .lines()
+        .filter(|l| !is_it(l))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    if owed {
+        text.push_str(&format!("{DELETE_OWED} = {who}\n"));
+    }
+    write_file(path, &text);
+}
+
+/// The owed-delete lines `login.ini` at `path` has now.
+fn owed_lines(path: &Path) -> Vec<String> {
+    std::fs::read(path)
+        .map(|t| {
+            String::from_utf8_lossy(&t)
+                .lines()
+                .filter(|l| {
+                    l.split_once('=')
+                        .is_some_and(|(k, _)| k.trim() == DELETE_OWED)
+                })
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn write_file(path: &Path, text: &str) {
+    let result = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|_| std::fs::write(path, text));
+    if let Err(e) = result {
+        log::warn!("couldn't save {}: {e}", path.display());
     }
 }
 

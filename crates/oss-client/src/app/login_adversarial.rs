@@ -332,7 +332,7 @@ fn quiesce(store: &Ctl) {
         return;
     }
     let nothing: Arc<dyn PasswordStore> = Arc::new(MemoryStore::default());
-    let done = remember::forget(&nothing, String::new());
+    let done = remember::forget(&nothing, String::new(), None);
     let started = Instant::now();
     loop {
         match done.try_recv() {
@@ -617,6 +617,16 @@ struct Refusal {
     saved_untouched: bool,
 }
 
+/// A deletion of a name, as the store's record shows it ([`Model::forget_job`]).
+#[derive(Clone, Debug)]
+struct ForgetJob {
+    who: String,
+    /// The name's own entry went, so a listing follows.
+    own_gone: bool,
+    listed: bool,
+    failed: bool,
+}
+
 #[derive(Clone, Debug)]
 struct Model {
     name: String,
@@ -651,6 +661,18 @@ struct Model {
     /// The name whose own entry the store has just deleted: the listing that
     /// follows is that deletion's, which takes the name's older entries too.
     forgot_name: Option<String>,
+    /// Names whose saved password the store would not delete, as
+    /// `login.ini` keeps them across starts: never filled, and deleted again
+    /// at the first form with a store.
+    delete_owed: BTreeSet<String>,
+    /// The deletion of a name the store is doing now: its own entry, then
+    /// the listing, then its older entries. Whether any part failed decides
+    /// whether the delete is owed.
+    forget_job: Option<ForgetJob>,
+    /// Owed deletes this start has not asked for again yet.
+    retry_due: BTreeSet<String>,
+    /// A form frame has run with a store since this start.
+    framed_with_store: bool,
     /// Older entries (a name in a zone) whose deletion a listing has allowed:
     /// adopted, replaced by the name's own, or their name deleted.
     older_goes: BTreeSet<String>,
@@ -732,6 +754,30 @@ struct Seen<'a> {
 }
 
 impl Model {
+    /// The deletion under way is over, unless `op` is the next part of it:
+    /// owed if any part failed, no longer owed if none did.
+    fn end_forget_job(&mut self, op: Option<&Op>) {
+        let Some(job) = &self.forget_job else {
+            return;
+        };
+        let part = match op {
+            Some(Op::List { .. }) => job.own_gone && !job.listed,
+            Some(Op::Forget { who, .. }) => {
+                job.listed && older_name(who).as_deref() == Some(job.who.as_str())
+            }
+            _ => false,
+        };
+        if part {
+            return;
+        }
+        let job = self.forget_job.take().expect("a job");
+        if job.failed {
+            self.delete_owed.insert(job.who);
+        } else {
+            self.delete_owed.remove(&job.who);
+        }
+    }
+
     /// The store listed its entries, holding `kept`. Following the deletion
     /// of `deleting`'s own entry, the listing is that deletion's: the name's
     /// older entries go too. Otherwise it is a start's adopting: a name with
@@ -801,7 +847,12 @@ impl Model {
     /// The saved password the store may put in the box now, if any.
     fn may_fill(&self, vault: bool) -> Option<String> {
         let a = self.key()?;
-        if !vault || !self.pw.is_empty() || self.typed_in.contains(&a) || self.closed.contains(&a) {
+        if !vault
+            || !self.pw.is_empty()
+            || self.typed_in.contains(&a)
+            || self.closed.contains(&a)
+            || self.delete_owed.contains(&a)
+        {
             return None;
         }
         self.answers.get(&a).cloned().flatten()
@@ -1189,6 +1240,10 @@ impl World {
                 refused: BTreeSet::new(),
                 log_seen: 0,
                 forgot_name: None,
+                delete_owed: BTreeSet::new(),
+                forget_job: None,
+                retry_due: BTreeSet::new(),
+                framed_with_store: false,
                 older_goes: BTreeSet::new(),
                 adopt_saves: Vec::new(),
             },
@@ -1238,6 +1293,8 @@ impl World {
         self.m.screen_since = self.now;
         self.m.allowed_forgets.clear();
         self.m.unconfirmed_save = None;
+        self.m.retry_due = self.m.delete_owed.clone();
+        self.m.framed_with_store = false;
         match start {
             Start::Plain(_) => {
                 self.login = Login::load(Some(&self.file), None, Box::new(base_options()));
@@ -1300,6 +1357,7 @@ impl World {
         };
         self.m.log_seen += ops.len();
         for op in ops {
+            self.m.end_forget_job(Some(&op));
             match op {
                 Op::Load { who, got } => match got {
                     Ok(v) => {
@@ -1314,6 +1372,9 @@ impl World {
                     }
                 },
                 Op::List { got } => {
+                    if let Some(job) = &mut self.m.forget_job {
+                        job.listed = true;
+                    }
                     let deleting = self.m.forgot_name.take();
                     if let Ok(kept) = got {
                         self.m.listed(&kept, deleting.as_deref());
@@ -1371,6 +1432,9 @@ impl World {
                     self.stats.forgets += 1;
                     self.m.answers.remove(&who);
                     if older_name(&who).is_some() {
+                        if !ok && let Some(job) = &mut self.m.forget_job {
+                            job.failed = true;
+                        }
                         if !self.m.older_goes.remove(&who) {
                             return viol(
                                 "I9",
@@ -1387,15 +1451,25 @@ impl World {
                         self.m.owed_forgets.remove(i);
                     } else if let Some(i) = self.m.allowed_forgets.iter().position(|w| *w == who) {
                         self.m.allowed_forgets.remove(i);
+                    } else if self.m.delete_owed.contains(&who) {
+                        // A delete the store refused before, asked again.
                     } else {
                         return viol(
                             "I8",
                             format!(
-                                "the saved password for {who} was deleted, and neither an untick \
-                                 nor a refusal of it as wrong asked for that"
+                                "the saved password for {who} was deleted, and neither an untick, \
+                                 a refusal of it as wrong, nor a delete the store refused before \
+                                 asked for that"
                             ),
                         );
                     }
+                    self.m.retry_due.remove(&who);
+                    self.m.forget_job = Some(ForgetJob {
+                        who: who.clone(),
+                        own_gone: ok,
+                        listed: false,
+                        failed: !ok,
+                    });
                     if ok {
                         self.m.forgot_name = Some(who);
                     }
@@ -1403,6 +1477,19 @@ impl World {
             }
         }
         if !blocked {
+            self.m.end_forget_job(None);
+            if self.on_form()
+                && self.m.framed_with_store
+                && let Some(w) = self.m.retry_due.first()
+            {
+                return viol(
+                    "I4/owed",
+                    format!(
+                        "the store would not delete the saved password for {w} before, and \
+                         this start's form did not ask it again"
+                    ),
+                );
+            }
             if let Some(e) = self.m.older_goes.pop_first() {
                 return viol(
                     "I9",
@@ -1695,6 +1782,9 @@ impl World {
             }
         }
         self.m.framed_since_owed = true;
+        if self.vault.store().is_some() {
+            self.m.framed_with_store = true;
+        }
         // The screen is drawn: the rows a later click will be measured against.
         self.drawn = (self.browser.zones.iter().enumerate())
             .map(|(i, z)| (i, z.address.clone()))
