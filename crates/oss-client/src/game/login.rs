@@ -18,9 +18,10 @@
 //! in the operating system's own password store (see `oss-credstore`). The line
 //! is not drawn at all on a machine with no such store.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use winit::keyboard::KeyCode;
 
@@ -32,9 +33,9 @@ pub const FILE_NAME: &str = "login.ini";
 /// The `login.ini` key for a name whose saved password the store would not
 /// delete ([`Login::delete_owed`]).
 const DELETE_OWED: &str = "delete owed";
-/// Held while `login.ini` is read and written again: the form saves it on
-/// the screen's thread, and a delete the store refused records itself from
-/// the store's ([`mark_delete_owed`]).
+/// Held while `login.ini` is read and written again: the form saves it, and
+/// notes a delete before asking for it, on the screen's thread, and the
+/// store's answer settles the note from the store's ([`mark_delete_owed`]).
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 const MAX_FIELD: usize = 64;
 /// The password box stops where the original client's password ends: it sends
@@ -204,20 +205,32 @@ pub struct Login {
     /// wrong, a new password given in the game -- cancels it, so a save that
     /// lands just before the delete never labels the box as saved.
     pub labels_when_saved: Option<String>,
-    /// Names whose saved password the store was asked to delete and would
-    /// not: an untick, a refusal as wrong, or a new password given in the
-    /// game. So are those it could not be asked, or could not check against a
-    /// typed password refused as wrong. Kept in `login.ini`
-    /// ([`mark_delete_owed`]) until a delete goes through, or a password is
-    /// saved for the name after a login with it gets in. While a name is here
-    /// the store never fills its box, and the first form with a store, or the
-    /// first login to get in, asks it to delete them again
+    /// Names whose saved password is owed a delete: an untick, a refusal as
+    /// wrong, or a new password given in the game asked for one, or for a
+    /// check of a typed password refused as wrong against the saved one, and
+    /// the store has not done it. Each is noted here and in `login.ini`
+    /// ([`mark_delete_owed`]) before the store is asked ([`Asked`]), so a
+    /// store that never answers -- stuck on an unlock prompt, none found in
+    /// time, or the program closed or killed first -- leaves it owed. The note
+    /// goes when the delete goes through, when the check finds the saved
+    /// password is another one, or none with no older entry holding the
+    /// refused one, or when a password is saved for the name after a login
+    /// with it gets in. While a name is here the store never fills its box,
+    /// and the first form with a store, or the first login to get in, asks it
+    /// to delete those the file had at start
     /// ([`super::remember::retry_owed`]). A refused password the store would
     /// not delete would otherwise be back in the box at the next start, one
     /// Enter from a second wrong try.
     pub delete_owed: Vec<String>,
+    /// The names `login.ini` noted as owed when this form was read from it:
+    /// the deletes the start asks for again. A note this run writes is for
+    /// its own request, which settles it.
+    pub owed_at_start: Vec<String>,
     /// The owed deletes have been asked for again on this run.
     pub owed_retried: bool,
+    /// The deletes and checks this form has asked the store for and not had
+    /// an answer to yet.
+    pub asked: Asked,
     /// `login.ini`, where [`Login::delete_owed`] is kept.
     pub file: Option<PathBuf>,
     /// The zone a password the command line put in the box was given with,
@@ -241,6 +254,11 @@ pub struct Login {
     /// before the store had looked, the saved password is often exactly what
     /// was typed; kept, the next start would offer it again.
     forget_if: Option<(String, String)>,
+    /// The names [`Login::forget`] and [`Login::forget_if`] were noted as owed
+    /// for ([`Login::note_deletes`]), once each, while they wait to be
+    /// handed over.
+    forget_noted: Option<String>,
+    forget_if_noted: Option<String>,
     /// Everything the command line asked for that this form does not own.
     ///
     /// [`Self::submit`] lays its own five fields over this rather than building a
@@ -314,12 +332,16 @@ impl Default for Login {
             reopens_when_saved: None,
             labels_when_saved: None,
             delete_owed: Vec::new(),
+            owed_at_start: Vec::new(),
             owed_retried: false,
+            asked: Asked::default(),
             file: None,
             given_for_zone: None,
             vault: false,
             forget: None,
             forget_if: None,
+            forget_noted: None,
+            forget_if_noted: None,
             base: Box::new(ServerOptions {
                 server: String::new(),
                 name: String::new(),
@@ -372,7 +394,8 @@ impl Login {
                         if let Some(who) = oss_credstore::account(&v)
                             && !l.delete_owed.contains(&who)
                         {
-                            l.delete_owed.push(who);
+                            l.delete_owed.push(who.clone());
+                            l.owed_at_start.push(who);
                         }
                     }
                     _ => {}
@@ -437,11 +460,15 @@ impl Login {
 
     /// Remembers everything but the password. The deletes the file says
     /// are owed ([`Login::delete_owed`]) are kept as the file has them: the
-    /// store's thread keeps that list, not the form.
+    /// notes are written and settled one by one ([`mark_delete_owed`]), not
+    /// from the form's list.
     pub fn save(&self, path: &Path) {
         let _held = FILE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(old) = read_file(path) else {
+            return;
+        };
         let mut text = format!(
             "server = {}\nname = {}\narena = {}\nship = {}\n",
             self.server,
@@ -449,8 +476,8 @@ impl Login {
             self.arena,
             ship_name(self.ship)
         );
-        for line in owed_lines(path) {
-            text.push_str(&line);
+        for line in old.lines().filter(|l| is_owed_line(l)) {
+            text.push_str(line);
             text.push('\n');
         }
         write_file(path, &text);
@@ -785,25 +812,54 @@ impl Login {
 
     /// The account whose saved password should be deleted now, once.
     pub fn take_forget(&mut self) -> Option<String> {
+        self.forget_noted = None;
         self.forget.take()
     }
 
     /// The account whose saved password should be deleted now, once, if it is
     /// the password given with it: one the zone picked has just refused.
     pub fn take_forget_if(&mut self) -> Option<(String, String)> {
+        self.forget_if_noted = None;
         self.forget_if.take()
     }
 
-    /// A delete of `who`'s saved password with no password store this run to
-    /// ask: owed, here and in `login.ini`, for the first start with one
-    /// ([`Login::delete_owed`]).
+    /// Notes the delete, or the check, waiting to be handed to the store as
+    /// owed, here and in `login.ini`, before the store is asked: once each,
+    /// whether or not there is a store yet ([`Login::delete_owed`]). Its
+    /// answer settles the note ([`Asked::settle`]); a store that never
+    /// answers leaves it.
+    pub fn note_deletes(&mut self) {
+        if let Some(who) = self.forget.clone()
+            && self.forget_noted.as_ref() != Some(&who)
+        {
+            self.open_delete(&who);
+            self.forget_noted = Some(who);
+        }
+        if let Some((who, _)) = self.forget_if.clone()
+            && self.forget_if_noted.as_ref() != Some(&who)
+        {
+            self.open_delete(&who);
+            self.forget_if_noted = Some(who);
+        }
+    }
+
+    fn open_delete(&mut self, who: &str) {
+        let owed = self.delete_owed.iter().any(|w| w == who);
+        self.asked.open(self.file.as_deref(), who, owed);
+        if !owed {
+            self.delete_owed.push(who.to_string());
+        }
+    }
+
+    /// A delete of `who`'s saved password, noted ([`Login::note_deletes`]),
+    /// with no password store this run to ask: it stays owed, here and in
+    /// `login.ini`, for the first start with one ([`Login::delete_owed`]).
     pub fn owe_delete(&mut self, who: &str) {
         if !self.delete_owed.iter().any(|w| w == who) {
             self.delete_owed.push(who.to_string());
         }
-        if let Some(path) = &self.file {
-            mark_delete_owed(path, who, true);
-        }
+        self.asked
+            .settle(self.file.as_deref(), who, true, Settled::Failed);
     }
 
     fn text_mut(&mut self) -> Option<&mut String> {
@@ -1010,23 +1066,129 @@ impl Login {
     }
 }
 
-/// Records in `login.ini` at `path` that the store would not delete `who`'s
-/// saved password, `owed`, or that it now has ([`Login::delete_owed`]). The
-/// file is written only if that changes it.
-pub fn mark_delete_owed(path: &Path, who: &str, owed: bool) {
+/// The deletes of a name's saved password this form has asked the store for,
+/// or asked to check against a refused password, and not had an answer to:
+/// shared by the form, which notes each as owed before asking
+/// ([`Login::note_deletes`]), and the store's thread, which settles the note
+/// when the answer comes ([`Asked::settle`]).
+#[derive(Clone, Default)]
+pub struct Asked(Arc<Mutex<BTreeMap<String, Open>>>);
+
+/// Bookkeeping, not part of what the form holds: two forms are alike
+/// whatever their open deletes.
+impl PartialEq for Asked {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl fmt::Debug for Asked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Asked")
+    }
+}
+
+/// One name's deletes and checks still open.
+#[derive(Default)]
+struct Open {
+    count: usize,
+    /// The name was owed before the first of them, or a delete of it has
+    /// failed since: a check that finds nothing to delete leaves the note.
+    owed_before: bool,
+}
+
+/// What the store made of a delete, a check, or a save ([`Asked::settle`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// Nothing the delete was for is saved now: the name's entry and its
+    /// older ones went, or a password a login with the name got in with was
+    /// saved over them.
+    Gone,
+    /// The store could not delete, or could not check: owed.
+    Failed,
+    /// A check found nothing to delete: the name's saved password is another
+    /// one, or there is none and no older entry holds the refused one.
+    Clean,
+}
+
+impl Asked {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Open>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A delete or check of `who`'s saved password is about to be asked for:
+    /// the note goes into `file` first. `owed`: the form has it owed already.
+    fn open(&self, file: Option<&Path>, who: &str, owed: bool) {
+        let mut all = self.lock();
+        let had = file.is_some_and(|p| mark_delete_owed(p, who, true));
+        let open = all.entry(who.to_string()).or_default();
+        if open.count == 0 {
+            open.owed_before = owed || had;
+        }
+        open.count += 1;
+    }
+
+    /// The store has answered one delete, check or save for `who`: `asked`
+    /// when the form opened it ([`Asked::open`]); a start's retry and a save
+    /// did not. Writes the note in `file` as the answer leaves it, and returns
+    /// it when the answer decides it: owed (`true`) or not (`false`). A check
+    /// that finds nothing to delete takes the note out only when no other
+    /// delete or check of the name is still open and the name was not owed
+    /// before: a delete owed from before stays owed.
+    pub fn settle(
+        &self,
+        file: Option<&Path>,
+        who: &str,
+        asked: bool,
+        settled: Settled,
+    ) -> Option<bool> {
+        let mut all = self.lock();
+        let open = all.entry(who.to_string()).or_default();
+        if asked {
+            open.count = open.count.saturating_sub(1);
+        }
+        let owed = match settled {
+            Settled::Gone => {
+                open.owed_before = false;
+                Some(false)
+            }
+            Settled::Failed => {
+                open.owed_before = true;
+                Some(true)
+            }
+            Settled::Clean => (asked && open.count == 0 && !open.owed_before).then_some(false),
+        };
+        if open.count == 0 {
+            all.remove(who);
+        }
+        if let (Some(path), Some(owed)) = (file, owed) {
+            mark_delete_owed(path, who, owed);
+        }
+        owed
+    }
+}
+
+/// Records in `login.ini` at `path` that a delete of `who`'s saved password
+/// is owed, `owed`, or not ([`Login::delete_owed`]). The file is written only
+/// if that changes it. Returns whether the note was there before.
+pub fn mark_delete_owed(path: &Path, who: &str, owed: bool) -> bool {
     let _held = FILE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let old = std::fs::read(path)
-        .map(|t| String::from_utf8_lossy(&t).into_owned())
-        .unwrap_or_default();
-    let is_it = |line: &str| {
-        line.split_once('=').is_some_and(|(k, v)| {
-            k.trim() == DELETE_OWED && oss_credstore::account(v).as_deref() == Some(who)
-        })
+    let Some(old) = read_file(path) else {
+        return true;
     };
-    if old.lines().any(is_it) == owed {
-        return;
+    let is_it = |line: &str| {
+        is_owed_line(line)
+            && line
+                .split_once('=')
+                .is_some_and(|(_, v)| oss_credstore::account(v).as_deref() == Some(who))
+    };
+    let had = old.lines().any(is_it);
+    if had == owed {
+        return had;
     }
     let mut text: String = old
         .lines()
@@ -1037,22 +1199,22 @@ pub fn mark_delete_owed(path: &Path, who: &str, owed: bool) {
         text.push_str(&format!("{DELETE_OWED} = {who}\n"));
     }
     write_file(path, &text);
+    had
 }
 
-/// The owed-delete lines `login.ini` at `path` has now.
-fn owed_lines(path: &Path) -> Vec<String> {
-    std::fs::read(path)
-        .map(|t| {
-            String::from_utf8_lossy(&t)
-                .lines()
-                .filter(|l| {
-                    l.split_once('=')
-                        .is_some_and(|(k, _)| k.trim() == DELETE_OWED)
-                })
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+fn is_owed_line(line: &str) -> bool {
+    line.split_once('=')
+        .is_some_and(|(k, _)| k.trim() == DELETE_OWED)
+}
+
+/// What `login.ini` at `path` holds now: empty when there is none, or it
+/// cannot be read.
+fn read_file(path: &Path) -> Option<String> {
+    Some(
+        std::fs::read(path)
+            .map(|t| String::from_utf8_lossy(&t).into_owned())
+            .unwrap_or_default(),
+    )
 }
 
 fn write_file(path: &Path, text: &str) {

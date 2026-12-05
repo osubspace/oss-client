@@ -145,14 +145,30 @@ clients do. Nothing more is sent until you answer.
   to keep it.
 
 If the password store refuses to save or delete, the client says so: in the game if you are
-playing, and on the start-up screen's error line. A delete it refuses is owed: `login.ini`
-keeps the name (never the password), the name's saved password is not offered meanwhile,
-and each start asks the store again. So is a check it cannot make, for a typed password
-refused as wrong: the store is locked or did not answer in time, or an older version's entry
-holding that password will not go. The next start then deletes the name's saved password,
-which may have been the right one: you type it once more, rather than send a refused one a
-second time. The note ends when a delete goes through, or when a password is saved for the
-name after a login with it gets in.
+playing, and on the start-up screen's error line.
+
+A delete is owed from the moment it is asked for until the store has done it: `login.ini`
+keeps the name (never the password), and the name's saved password is not offered
+meanwhile. So a delete stays owed when:
+
+- the store refuses it, or cannot list or delete the entries an older version kept for the
+  name;
+- the store never answers before the client ends: it is waiting on an unlock prompt, or the
+  client is closed or stopped first, or it has not yet said whether this machine has a
+  password store at all;
+- there is no password store this run: none on this machine, or one that did not answer in
+  time.
+
+A typed password refused as wrong is owed in the same way while the store checks it against
+the saved one, and stays owed when the check cannot be made: the store cannot read the saved
+password, or an older version's entry holding the refused one will not go, or any of the
+three cases above.
+
+The next start that shows the start-up screen, or gets into a zone, asks the store again for
+each delete owed, before anything is looked up. For a check that could not be made, that
+deletes the name's saved password, which may have been the right one: you type it once more,
+rather than send a refused one a second time. The note ends when a delete goes through, or
+when a password is saved for the name after a login with it gets in.
 
 ## Bots
 

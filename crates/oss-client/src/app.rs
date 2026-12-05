@@ -2196,31 +2196,38 @@ fn form_frame(f: FormParts<'_>, vault: &remember::Vault, input: FormInput<'_>) -
     choice
 }
 
-/// Hands the store any delete the form has asked for -- an untick, or a
-/// saved password a zone has just refused -- at once, so that one asked for
-/// in the last frame before the window closes is waited for at exit
-/// ([`remember::finish_pending`]) rather than lost.
+/// Hands the store any delete the form has asked for -- an untick, a saved
+/// password a zone has just refused, or a check of a typed one against it --
+/// at once, so that one asked for in the last frame before the window closes
+/// is waited for at exit ([`remember::finish_pending`]).
+///
+/// Each is noted as owed first, in `login.ini` and on the form
+/// ([`Login::note_deletes`]), and the store's answer settles the note. One
+/// the store never answers -- stuck on an unlock prompt, or the program
+/// closed or killed before it did -- stays owed, and the next start deletes
+/// the name's saved password before anything is looked up.
 ///
 /// While the machine is still being asked whether it has a store, the
-/// request stays on the form, for the next frame or the exit to hand over
-/// once it is known; it is dropped only when there is none.
+/// request stays on the form, noted, for the next frame or the exit to hand
+/// over once it is known. With no store this run -- none on this machine, or
+/// one that did not answer in time -- it stays owed, for the first start with
+/// one.
 fn hand_deletes_to_the_store(
     login: &mut Login,
     recall: Option<&mut remember::Recall>,
     vault: &remember::Vault,
 ) {
+    login.note_deletes();
     if matches!(vault, remember::Vault::Asking(..)) {
         return;
     }
-    // With no store this run -- none on this machine, or one that did not
-    // answer in time -- a delete is owed, for the first start with one.
     if let Some(who) = login.take_forget() {
         if let Some(recall) = recall {
             recall.forgot(&who);
         }
         match vault.store() {
             Some(store) => {
-                remember::forget(&store, who, login.file.clone());
+                remember::forget(&store, who, remember::Note::opened(login));
             }
             None => login.owe_delete(&who),
         }
@@ -2228,7 +2235,7 @@ fn hand_deletes_to_the_store(
     if let Some((who, refused)) = login.take_forget_if() {
         match vault.store() {
             Some(store) => {
-                remember::forget_if_refused(&store, who, refused, login.file.clone());
+                remember::forget_if_refused(&store, who, refused, remember::Note::opened(login));
             }
             None => login.owe_delete(&who),
         }
@@ -4186,7 +4193,11 @@ mod saved_password_on_the_form {
         let (mut f, mem) = Form::with_saved();
         let store = f.vault.store().expect("a store");
         mem.lock(true);
-        let _ = remember::forget(&store, account("Pilot").expect("a name"), None);
+        let _ = remember::forget(
+            &store,
+            account("Pilot").expect("a name"),
+            remember::Note::none(),
+        );
         remember::finish_pending(Duration::from_secs(2));
         mem.lock(false);
         let said = remember::refusals_for_the_game(&store);
@@ -4311,12 +4322,19 @@ mod saved_password_on_the_form {
             "made once it is known"
         );
 
-        // No store on the machine: the request goes with nothing to do.
+        // No store on the machine: the delete is owed, on the form and in
+        // `login.ini`, for the first start with one.
+        let (dir, ini) = ini_for("no-store-untick");
         let (mut f, _mem) = Form::with_saved();
+        f.login.file = Some(ini.clone());
         f.login.remember = true;
         f.login.toggle_remember();
         hand_deletes_to_the_store(&mut f.login, None, &Vault::None);
-        assert_eq!(f.login.take_forget(), None, "dropped");
+        assert_eq!(f.login.take_forget(), None, "handed over");
+        assert_eq!(f.login.delete_owed, vec![account("Pilot").expect("a name")]);
+        let file = std::fs::read_to_string(&ini).unwrap_or_default();
+        assert!(file.contains("delete owed = pilot"), "{file:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn gone_from(mem: &MemoryStore, who: &str) -> bool {
@@ -6089,6 +6107,7 @@ mod saved_password_on_the_form {
             let mut f = Form::new(store.clone());
             let loaded = Login::load(Some(&ini), None, Box::new(Login::default().into_base()));
             f.login.delete_owed = loaded.delete_owed;
+            f.login.owed_at_start = loaded.owed_at_start;
             f.login.file = Some(ini.clone());
             f
         };
@@ -6176,6 +6195,7 @@ mod saved_password_on_the_form {
         let mut f = Form::new(store);
         let loaded = Login::load(Some(ini), None, Box::new(Login::default().into_base()));
         f.login.delete_owed = loaded.delete_owed;
+        f.login.owed_at_start = loaded.owed_at_start;
         f.login.file = Some(ini.to_path_buf());
         f
     }
@@ -6392,6 +6412,127 @@ mod saved_password_on_the_form {
             store.inner.accounts().expect("listed").is_empty(),
             "the older entries went"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refusal's check the store never answers before the program ends --
+    /// stuck on an unlock prompt, say, or the program killed -- is owed from
+    /// the moment it is asked for: with the store stuck, `login.ini` already
+    /// notes it. The program ends; the next start offers nothing and deletes
+    /// the saved password. The same while the machine is still being asked
+    /// whether it has a store at all.
+    #[test]
+    fn a_check_the_store_never_answers_is_owed() {
+        let pilot = account("Pilot").expect("a name");
+        let noted = |ini: &std::path::Path| {
+            std::fs::read_to_string(ini)
+                .unwrap_or_default()
+                .contains("delete owed = pilot")
+        };
+        let next_start_deletes_it = |ini: &std::path::Path| {
+            let mem = Arc::new(MemoryStore::default());
+            mem.save(&pilot, SAVED).expect("saved");
+            let mut f = form_from_file(mem.clone(), ini);
+            f.wait_frames(60);
+            remember::finish_pending(Duration::from_secs(2));
+            f.wait_frames(10);
+            assert!(
+                f.login.password.is_empty(),
+                "the refused password is not offered"
+            );
+            assert_eq!(mem.load(&pilot).expect("read"), None, "deleted");
+            let file = std::fs::read_to_string(ini).unwrap_or_default();
+            assert!(!file.contains("delete owed"), "{file:?}");
+        };
+        let type_and_refuse = |f: &mut Form| {
+            f.login.focus_on(Field::Password);
+            f.type_text(SAVED);
+            assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+            f.back(WRONG);
+        };
+
+        // The store stuck: it never answers the lookup it is on, so the
+        // check waits behind it.
+        let (dir, ini) = ini_for("never-answers-stuck");
+        let gated = Arc::new(Gated::default());
+        gated.inner.save(&pilot, SAVED).expect("saved");
+        let _opens = OpensOnDrop(gated.clone());
+        let mut f = form_from_file(gated.clone(), &ini);
+        f.idle(600);
+        assert!(f.recall.looking(), "the store is on the lookup");
+        type_and_refuse(&mut f);
+        assert!(noted(&ini), "noted before the store answers");
+        assert_eq!(f.login.delete_owed, vec![pilot.clone()]);
+        // The program ends: what the store had not begun never runs.
+        remember::abandon_pending();
+        gated.open();
+        remember::finish_pending(Duration::from_secs(2));
+        assert!(noted(&ini), "still owed");
+        next_start_deletes_it(&ini);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Still asking whether there is a store, and never told.
+        let (dir, ini) = ini_for("never-answers-asking");
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&pilot, SAVED).expect("saved");
+        let mut f = form_from_file(mem.clone(), &ini);
+        let (tx, rx) = std::sync::mpsc::channel::<Option<Arc<dyn PasswordStore>>>();
+        f.vault = Vault::Asking(rx, Instant::now());
+        type_and_refuse(&mut f);
+        assert!(noted(&ini), "noted while asking whether there is a store");
+        drop(tx);
+        f.vault.wait(Duration::from_secs(2));
+        hand_deletes_to_the_store(&mut f.login, None, &f.vault);
+        remember::finish_pending(Duration::from_secs(2));
+        assert!(noted(&ini), "still owed");
+        assert_eq!(
+            mem.load(&pilot).expect("read").as_deref(),
+            Some(SAVED),
+            "nothing was asked of the store"
+        );
+        next_start_deletes_it(&ini);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A delete owed before a check, and the check finding nothing to delete:
+    /// the saved password is refused untouched and the store will not delete
+    /// it, so it is owed; then a mistyped password is refused, and its check
+    /// finds the saved one is another. The note stays, and the next start
+    /// deletes the refused saved password rather than offer it.
+    #[test]
+    fn a_check_that_finds_nothing_leaves_an_owed_delete_owed() {
+        use std::sync::atomic::Ordering;
+        let pilot = account("Pilot").expect("a name");
+        let (dir, ini) = ini_for("owed-then-mistyped");
+        let store = Arc::new(RefusesDeletes::default());
+        store.inner.save(&pilot, SAVED).expect("saved");
+        store.refuse.store(true, Ordering::SeqCst);
+        let mut f = form_from_file(store.clone(), &ini);
+        f.filled();
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.back(WRONG);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(5);
+        assert_eq!(f.login.delete_owed, vec![pilot.clone()], "owed");
+        f.login.focus_on(Field::Password);
+        f.type_text("Typo99");
+        assert_eq!(f.play(&[enter()]), (A.into(), "Typo99".into()));
+        f.back(WRONG);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(5);
+        assert_eq!(f.login.delete_owed, vec![pilot.clone()], "still owed");
+        let file = std::fs::read_to_string(&ini).unwrap_or_default();
+        assert!(file.contains("delete owed = pilot"), "{file:?}");
+        store.refuse.store(false, Ordering::SeqCst);
+        let mut f = form_from_file(store.clone(), &ini);
+        f.wait_frames(60);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(10);
+        assert!(
+            f.login.password.is_empty(),
+            "the refused password is not offered"
+        );
+        assert_eq!(store.inner.load(&pilot).expect("read"), None, "deleted");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -43,7 +43,7 @@
 //! Log lines name the entry (the player name, `pilot`) and never the
 //! password.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 use oss_credstore::{OpensWhenUsed, OsStore, PasswordStore, StoreError};
 
 use super::input::Stroke;
-use super::login::Login;
+use super::login::{Asked, Login, Settled};
 
 /// How long the store has to say whether it is there before the client stops
 /// waiting and carries on without it.
@@ -216,7 +216,14 @@ fn in_background(
 ) -> Receiver<()> {
     let (done, finished) = mpsc::channel();
     let store = Arc::clone(store);
+    #[cfg(test)]
+    let (abandoned, asked_at) =
+        ABANDONED.with(|a| (Arc::clone(a), a.load(std::sync::atomic::Ordering::SeqCst)));
     let job: Job = Box::new(move || {
+        #[cfg(test)]
+        if abandoned.load(std::sync::atomic::Ordering::SeqCst) != asked_at {
+            return;
+        }
         job(store.as_ref());
         let _ = done.send(());
     });
@@ -224,6 +231,21 @@ fn in_background(
         log::warn!("couldn't reach the password store");
     }
     finished
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Raised by [`abandon_pending`]: a job asked for before it, and not yet
+    /// begun, is never run.
+    static ABANDONED: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+}
+
+/// Drops every store job this thread has asked for that has not begun, as a
+/// program that ends with its store not answering never runs them. A test of
+/// such an end calls it; the job already under way, if any, runs on.
+#[cfg(test)]
+pub fn abandon_pending() {
+    ABANDONED.with(|a| a.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
 }
 
 /// Waits, at most `within`, for every store job asked for so far to finish:
@@ -367,23 +389,65 @@ pub fn adopt(store: &Arc<dyn PasswordStore>) -> Receiver<()> {
     })
 }
 
+/// Where a store job settles the delete-owed note for a name
+/// ([`Login::delete_owed`]): the form's open deletes, `login.ini`, and
+/// whether the form noted this one before asking ([`Login::note_deletes`]).
+pub struct Note {
+    pub asked: Asked,
+    pub file: Option<PathBuf>,
+    /// The form noted this request as owed before asking: an untick, a
+    /// refusal, a new password from the game. A start's retry of an owed
+    /// delete was noted at an earlier start.
+    pub opened: bool,
+}
+
+impl Note {
+    /// For a delete or check `login` has noted ([`Login::note_deletes`]).
+    pub fn opened(login: &Login) -> Self {
+        Self {
+            asked: login.asked.clone(),
+            file: login.file.clone(),
+            opened: true,
+        }
+    }
+
+    /// For a request `login` did not note: a start's retry, a save.
+    fn unopened(login: &Login) -> Self {
+        Self {
+            opened: false,
+            ..Self::opened(login)
+        }
+    }
+
+    /// For a request no form made, with no `login.ini`.
+    #[cfg(test)]
+    pub fn none() -> Self {
+        Self {
+            asked: Asked::default(),
+            file: None,
+            opened: false,
+        }
+    }
+}
+
 /// Deletes the saved password for `who`, as unticking Remember asks, and any
 /// an older build kept for that name in each zone
 /// ([`oss_credstore::forget_name`]).
 ///
-/// A delete the store refuses is owed: kept in `file` (`login.ini`) and on the
-/// form ([`Login::delete_owed`]) until one goes through, or a password is
-/// saved for the name after a login with it gets in ([`settle`]).
-pub fn forget(store: &Arc<dyn PasswordStore>, who: String, file: Option<PathBuf>) -> Receiver<()> {
+/// The delete was noted as owed before it was asked for, in `login.ini` and
+/// on the form ([`Login::delete_owed`]). One that goes through ends the note;
+/// one the store refuses keeps it, until a later one goes through or a
+/// password is saved for the name after a login with it gets in ([`settle`]).
+pub fn forget(store: &Arc<dyn PasswordStore>, who: String, note: Note) -> Receiver<()> {
     let news = Arc::downgrade(store);
     in_background(store, move |s| match oss_credstore::forget_name(s, &who) {
         Ok(()) => {
             log::info!("forgot the saved password for {who}");
-            owe(&news, file.as_deref(), &who, false);
+            owe(&news, &note, &who, Settled::Gone);
         }
         Err(e) => {
             log::warn!("couldn't forget the saved password for {who}: {e}");
-            owe(&news, file.as_deref(), &who, true);
+            owe(&news, &note, &who, Settled::Failed);
             tell(
                 &news,
                 News::Refused(format!("Couldn't delete the saved password: {e}.")),
@@ -392,26 +456,29 @@ pub fn forget(store: &Arc<dyn PasswordStore>, who: String, file: Option<PathBuf>
     })
 }
 
-/// Records whether a delete of `who`'s saved password is owed, in `file` and
-/// for the form.
-fn owe(news: &Weak<dyn PasswordStore>, file: Option<&Path>, who: &str, owed: bool) {
-    if let Some(path) = file {
-        super::login::mark_delete_owed(path, who, owed);
+/// Settles the delete-owed note for `who` as the store's answer leaves it
+/// ([`Asked::settle`]), in `login.ini` and for the form.
+fn owe(news: &Weak<dyn PasswordStore>, note: &Note, who: &str, settled: Settled) {
+    if let Some(owed) = note
+        .asked
+        .settle(note.file.as_deref(), who, note.opened, settled)
+    {
+        tell(
+            news,
+            News::Owed {
+                who: who.to_string(),
+                owed,
+            },
+        );
     }
-    tell(
-        news,
-        News::Owed {
-            who: who.to_string(),
-            owed,
-        },
-    );
 }
 
-/// Asks the store again for the deletes it refused before
-/// ([`Login::delete_owed`]), once a run, before anything is looked up or
+/// Asks the store again for the deletes owed when this run started
+/// ([`Login::owed_at_start`]), once a run, before anything is looked up or
 /// saved: the first form with a store does it, or a login that gets in
 /// before one ([`settle`] comes after). Until one goes through the name's box
-/// is never filled.
+/// is never filled. A note this run has written is not one of them: it waits
+/// for its own request, a check perhaps, which would find nothing to delete.
 pub fn retry_owed(
     login: &mut Login,
     mut recall: Option<&mut Recall>,
@@ -420,11 +487,11 @@ pub fn retry_owed(
     if std::mem::replace(&mut login.owed_retried, true) {
         return;
     }
-    for who in login.delete_owed.clone() {
+    for who in login.owed_at_start.clone() {
         if let Some(recall) = recall.as_deref_mut() {
             recall.forgot(&who);
         }
-        forget(store, who, login.file.clone());
+        forget(store, who, Note::unopened(login));
     }
 }
 
@@ -432,16 +499,17 @@ pub fn retry_owed(
 /// what the box holds -- which the zone picked has just refused as wrong. A
 /// different saved password is left: the zone said nothing about it.
 ///
-/// A check the store cannot make -- it cannot read the saved password, or an
-/// older entry holding the refused one will not go -- is owed, as a refused
-/// delete is ([`forget`]): the next start deletes the name's saved password
-/// rather than offer one that may be the refused one, a second wrong try. If
-/// it was the right one, it is typed once more.
+/// The check was noted as owed before it was asked for, as a delete is
+/// ([`forget`]). One the store cannot make -- it cannot read the saved
+/// password, or an older entry holding the refused one will not go -- stays
+/// owed: the next start deletes the name's saved password rather than offer
+/// one that may be the refused one, a second wrong try. If it was the right
+/// one, it is typed once more.
 pub fn forget_if_refused(
     store: &Arc<dyn PasswordStore>,
     who: String,
     refused: String,
-    file: Option<PathBuf>,
+    note: Note,
 ) -> Receiver<()> {
     let news = Arc::downgrade(store);
     let news_owed = news.clone();
@@ -463,11 +531,11 @@ pub fn forget_if_refused(
         Ok(Some(saved)) if is_refused(&saved) => match oss_credstore::forget_name(s, &who) {
             Ok(()) => {
                 log::info!("forgot the saved password for {who}: the zone refused it");
-                owe(&news_owed, file.as_deref(), &who, false);
+                owe(&news_owed, &note, &who, Settled::Gone);
             }
             Err(e) => {
                 log::warn!("couldn't forget the saved password for {who}: {e}");
-                owe(&news_owed, file.as_deref(), &who, true);
+                owe(&news_owed, &note, &who, Settled::Failed);
                 refused_delete(e);
             }
         },
@@ -475,15 +543,19 @@ pub fn forget_if_refused(
         // entry an older version kept for the name in a zone may still hold
         // the refused one, and a later start would adopt it.
         Ok(_) => {
-            if let Err(e) = oss_credstore::forget_older_holding(s, &who, &is_refused) {
-                log::warn!("couldn't forget an older saved password for {who}: {e}");
-                owe(&news_owed, file.as_deref(), &who, true);
-                refused_delete(e);
-            }
+            let settled = match oss_credstore::forget_older_holding(s, &who, &is_refused) {
+                Ok(()) => Settled::Clean,
+                Err(e) => {
+                    log::warn!("couldn't forget an older saved password for {who}: {e}");
+                    refused_delete(e);
+                    Settled::Failed
+                }
+            };
+            owe(&news_owed, &note, &who, settled);
         }
         Err(e) => {
             log::warn!("couldn't read the saved password for {who}: {e}");
-            owe(&news_owed, file.as_deref(), &who, true);
+            owe(&news_owed, &note, &who, Settled::Failed);
             refused_delete(e);
         }
     })
@@ -505,13 +577,13 @@ pub fn settle(store: &Arc<dyn PasswordStore>, login: &Login) -> Option<Receiver<
     }
     let who = login.account()?;
     let password = login.password.clone();
-    let file = login.file.clone();
+    let note = Note::unopened(login);
     let news = Arc::downgrade(store);
     Some(in_background(store, move |s| {
         match s.save(&who, &password) {
             Ok(()) => {
                 log::info!("saved the password for {who}");
-                owe(&news, file.as_deref(), &who, false);
+                owe(&news, &note, &who, Settled::Gone);
                 tell(&news, News::Saved { who, password });
             }
             Err(e) => {
@@ -950,7 +1022,7 @@ mod tests {
         l.toggle_remember();
         let asked = l.take_forget().expect("asked to forget");
         assert_eq!(asked, who);
-        join(Some(forget(&store, asked, None)));
+        join(Some(forget(&store, asked, Note::none())));
         assert_eq!(kept(&mem, &who), None);
     }
 

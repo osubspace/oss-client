@@ -45,10 +45,11 @@
 //!   what a login carries -- by the zone picked is deleted, once the store has
 //!   it; a typed one the same as the one saved may be. A delete the store
 //!   refuses is owed, and so is a typed one's check the store cannot make
-//!   (it cannot read, list or delete, or there is no store): the name's box
-//!   is never filled while it is, and the next start's first form with a
-//!   store asks again (**I4/owed**), unless a password has been saved for the
-//!   name since;
+//!   (it cannot read, list or delete, or there is no store), and so is one the
+//!   store never answers before the program ends: the name's box is never
+//!   filled while it is, and the next start's first form with a store asks
+//!   again (**I4/owed**), unless a password has been saved for the name
+//!   since;
 //! * **I5** a password is saved only after the zone accepts and checks it,
 //!   under the name on the form, or as I9 adopts one at a start;
 //! * **I6** a box the player typed or deleted in stays the player's for that
@@ -162,6 +163,9 @@ struct CtlState {
     fail_load: bool,
     fail_save: bool,
     fail_forget: bool,
+    /// The program has ended with the store not answering: a call still
+    /// waiting does nothing and is not recorded.
+    dead: bool,
     log: Vec<Op>,
 }
 
@@ -224,6 +228,38 @@ impl Ctl {
         self.st().waiting
     }
 
+    /// The program ends with the store not answering: the call waiting at the
+    /// gate, if any, comes back with nothing done.
+    fn die(&self) {
+        let mut st = self.st();
+        st.dead = true;
+        st.gated = false;
+        self.cv.notify_all();
+        let _ = self
+            .cv
+            .wait_timeout_while(st, Duration::from_secs(30), |s| s.waiting > 0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+
+    /// The same store, as the next program finds it: what it keeps and how it
+    /// fails, answering.
+    fn reborn(&self) -> Arc<Self> {
+        let st = self.st();
+        let kept: Vec<(String, String)> = st
+            .kept
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let next = Ctl::new(&kept);
+        {
+            let mut n = next.st();
+            n.fail_load = st.fail_load;
+            n.fail_save = st.fail_save;
+            n.fail_forget = st.fail_forget;
+        }
+        next
+    }
+
     fn set_gate(&self, shut: bool) {
         let mut st = self.st();
         st.gated = shut;
@@ -256,6 +292,9 @@ impl Ctl {
 impl PasswordStore for Ctl {
     fn accounts(&self) -> Result<Vec<String>, StoreError> {
         let st = self.pass();
+        if st.dead {
+            return self.locked.accounts();
+        }
         // A store that cannot read cannot list either.
         let failed = st.fail_load;
         let kept = st.kept.clone();
@@ -273,6 +312,9 @@ impl PasswordStore for Ctl {
     }
     fn save(&self, who: &str, password: &str) -> Result<(), StoreError> {
         let mut st = self.pass();
+        if st.dead {
+            return self.locked.save(who, "");
+        }
         let failed = st.fail_save;
         if !failed {
             st.kept.insert(who.to_string(), password.to_string());
@@ -293,6 +335,9 @@ impl PasswordStore for Ctl {
     }
     fn load(&self, who: &str) -> Result<Option<String>, StoreError> {
         let st = self.pass();
+        if st.dead {
+            return self.locked.load(who);
+        }
         let failed = st.fail_load;
         let got = st.kept.get(who).cloned();
         self.finish(
@@ -310,6 +355,9 @@ impl PasswordStore for Ctl {
     }
     fn forget(&self, who: &str) -> Result<(), StoreError> {
         let mut st = self.pass();
+        if st.dead {
+            return self.locked.forget(who);
+        }
         let failed = st.fail_forget;
         if !failed {
             st.kept.remove(who);
@@ -337,7 +385,7 @@ fn quiesce(store: &Ctl) {
         return;
     }
     let nothing: Arc<dyn PasswordStore> = Arc::new(MemoryStore::default());
-    let done = remember::forget(&nothing, String::new(), None);
+    let done = remember::forget(&nothing, String::new(), remember::Note::none());
     let started = Instant::now();
     loop {
         match done.try_recv() {
@@ -464,6 +512,9 @@ enum Ev {
     LeaveGame(Option<u8>),
     /// The window is closed, whatever screen is up, and the program started again.
     Kill(Start),
+    /// As `Kill`, with the password store not answering until the program has
+    /// ended: stuck on an unlock prompt, say, or the program killed.
+    Hang(Start),
 }
 
 fn show_char(c: char) -> String {
@@ -574,6 +625,10 @@ impl fmt::Display for Ev {
                 "leave the game: a redirect in the game ended in a refusal {code:#04x}"
             ),
             Ev::Kill(s) => write!(f, "close the window; start again as {s:?}"),
+            Ev::Hang(s) => write!(
+                f,
+                "the store stops answering; close the window; start again as {s:?}"
+            ),
         }
     }
 }
@@ -681,6 +736,14 @@ struct Model {
     older_may_go: BTreeSet<String>,
     /// Owed deletes this start has not asked for again yet.
     retry_due: BTreeSet<String>,
+    /// Names this start may ask the store to delete again, and need not: the
+    /// program before ended with a delete of them on its way, or a check the
+    /// model cannot place, which the form noted as owed before asking.
+    may_retry: BTreeSet<String>,
+    may_retry_next: BTreeSet<String>,
+    /// The program is ending with the store not answering: what it would
+    /// still have done is not held to the invariants.
+    hanging: bool,
     /// A form frame has run with a store since this start.
     framed_with_store: bool,
     /// Older entries (a name in a zone) whose deletion a listing has allowed:
@@ -1173,6 +1236,8 @@ struct Stats {
     saves: u64,
     forgets: u64,
     restarts: u64,
+    /// Ends with the password store not answering.
+    hangs: u64,
     new_names_made: u64,
     wire_logins: u64,
 }
@@ -1193,6 +1258,7 @@ impl Stats {
         self.saves += o.saves;
         self.forgets += o.forgets;
         self.restarts += o.restarts;
+        self.hangs += o.hangs;
         self.new_names_made += o.new_names_made;
         self.wire_logins += o.wire_logins;
     }
@@ -1318,6 +1384,9 @@ impl World {
                 adopt_next: false,
                 older_may_go: BTreeSet::new(),
                 retry_due: BTreeSet::new(),
+                may_retry: BTreeSet::new(),
+                may_retry_next: BTreeSet::new(),
+                hanging: false,
                 framed_with_store: false,
                 older_goes: BTreeSet::new(),
                 adopt_saves: Vec::new(),
@@ -1387,6 +1456,7 @@ impl World {
         self.m.allowed_forgets.clear();
         self.m.unconfirmed_save = None;
         self.m.retry_due = self.m.delete_owed.clone();
+        self.m.may_retry = std::mem::take(&mut self.m.may_retry_next);
         self.m.adopt_next = matches!(vault_at, VaultAt::Ready);
         self.m.framed_with_store = false;
         self.m.check_pending = None;
@@ -1595,6 +1665,9 @@ impl World {
                         // The start's retry of an owed delete, matched before
                         // an untick's: both may come on the first frame, and
                         // the retry must not use the untick's allowance.
+                    } else if self.m.may_retry.remove(&who) {
+                        // A delete the program before noted and never had
+                        // answered, asked again.
                     } else if let Some(i) = self.m.allowed_forgets.iter().position(|w| *w == who) {
                         self.m.allowed_forgets.remove(i);
                     } else if self.m.delete_owed.contains(&who) {
@@ -1623,6 +1696,13 @@ impl World {
             }
         }
         if !blocked {
+            // A delete the program ended in the middle of was owed, if it
+            // failed there, and the model cannot tell where it was.
+            if self.m.hanging
+                && let Some(job) = &self.m.forget_job
+            {
+                self.m.may_retry_next.insert(job.who.clone());
+            }
             self.m.end_forget_job(None);
             self.m.older_may_go.clear();
             // Every check handed over has run. One whose name was both read
@@ -1630,6 +1710,21 @@ impl World {
             // failed or recovered -- is as `login.ini` says.
             for c in std::mem::take(&mut self.m.checks_out) {
                 let a = c.name.clone();
+                if self.m.hanging {
+                    match (c.failed, c.read) {
+                        (true, _) => {}
+                        // Never begun: noted, and never settled.
+                        (false, false) => {
+                            self.m.delete_owed.insert(a);
+                        }
+                        // Begun and perhaps ended part-way, or a lookup's
+                        // read taken for its: owed, or not.
+                        (false, true) => {
+                            self.m.may_retry_next.insert(a);
+                        }
+                    }
+                    continue;
+                }
                 match (c.failed, c.read) {
                     (true, false) | (false, true) => {}
                     (true, true) => {
@@ -1644,6 +1739,9 @@ impl World {
                 }
             }
             self.m.older_check = None;
+            if self.m.hanging {
+                return Ok(());
+            }
             if self.on_form()
                 && self.m.framed_with_store
                 && let Some(w) = self.m.retry_due.first()
@@ -2473,6 +2571,50 @@ impl World {
         Ok(())
     }
 
+    /// The window is closed with the password store not answering until the
+    /// program has ended: a store still being asked for never says, a call
+    /// already waiting comes back with nothing done, and every job not yet
+    /// begun is never run. Each refusal whose check, or delete, the store
+    /// never began was noted as owed when it was asked for, and the next start
+    /// must treat it as owed.
+    fn hang(&mut self, start: Start) -> Result<(), Viol> {
+        self.stats.restarts += 1;
+        self.stats.hangs += 1;
+        if let Scr::Connecting(conn) = &mut self.scr
+            && let Some(net) = conn.net.as_mut()
+        {
+            net.disconnect();
+        }
+        if matches!(self.vault, Vault::Asking(..)) {
+            self.m.adopt_next = false;
+        }
+        // No answer: the wait ends with no store.
+        self.vault_answer = None;
+        self.vault.wait(Duration::from_secs(2));
+        hand_deletes_to_the_store(&mut self.login, None, &self.vault);
+        self.handed_over();
+        remember::abandon_pending();
+        self.store.die();
+        self.m.hanging = true;
+        let absorbed = self.absorb();
+        self.m.hanging = false;
+        absorbed?;
+        for w in std::mem::take(&mut self.m.owed_forgets) {
+            self.m.delete_owed.insert(w);
+        }
+        for w in std::mem::take(&mut self.m.allowed_forgets) {
+            self.m.may_retry_next.insert(w);
+        }
+        self.m.expect_save.clear();
+        self.m.adopt_saves.clear();
+        self.m.older_goes.clear();
+        self.m.older_may_go.clear();
+        self.store = self.store.reborn();
+        self.m.log_seen = 0;
+        self.start(start);
+        Ok(())
+    }
+
     fn step(&mut self, ev: &Ev) -> Result<(), Viol> {
         self.stats.steps += 1;
         match ev {
@@ -2549,6 +2691,7 @@ impl World {
             Ev::Zone(z) => self.zone(*z),
             Ev::LeaveGame(refused) => self.leave_game(*refused),
             Ev::Kill(start) => self.kill(*start),
+            Ev::Hang(start) => self.hang(*start),
         }
     }
 }
@@ -2766,6 +2909,17 @@ fn gen_frame(rng: &mut Rng, w: &World, wire: bool) -> Ev {
     }
 }
 
+/// The window is closed and the program started again: with the store shut,
+/// sometimes with it never answering before the program has ended.
+fn gen_end(rng: &mut Rng, w: &World, wire: bool) -> Ev {
+    let start = gen_start(rng, wire);
+    if w.store.st().gated && rng.chance(40) {
+        Ev::Hang(start)
+    } else {
+        Ev::Kill(start)
+    }
+}
+
 fn gen_event(rng: &mut Rng, w: &World, wire: bool) -> Ev {
     match &w.scr {
         Scr::Form => {
@@ -2802,7 +2956,15 @@ fn gen_event(rng: &mut Rng, w: &World, wire: bool) -> Ev {
             // A refusal has just come back: sometimes the window is closed on
             // the spot, before the form has drawn once.
             if !w.m.owed_forgets.is_empty() && !w.m.framed_since_owed && rng.chance(8) {
-                return Ev::Kill(gen_start(rng, wire));
+                return gen_end(rng, w, wire);
+            }
+            // A refusal's check is waiting for a store that does not answer:
+            // sometimes it never does before the program ends.
+            if (!w.m.checks_out.is_empty() || w.m.check_pending.is_some())
+                && w.store.st().gated
+                && rng.chance(6)
+            {
+                return Ev::Hang(gen_start(rng, wire));
             }
             let fresh = w.now.duration_since(w.m.screen_since) < Duration::from_millis(1500);
             if fresh && rng.chance(45) {
@@ -2860,7 +3022,7 @@ fn gen_event(rng: &mut Rng, w: &World, wire: bool) -> Ev {
                 13..=15 => Ev::VaultAnswer(rng.chance(85)),
                 16 if rng.chance(50) => Ev::Wheel(if rng.chance(50) { 1 } else { -1 }),
                 16 => Ev::Resort,
-                17 => Ev::Kill(gen_start(rng, wire)),
+                17 => gen_end(rng, w, wire),
                 18..=30 => Ev::Frame {
                     dt: rng.pick(&GAPS),
                     keys: Vec::new(),
@@ -2875,7 +3037,7 @@ fn gen_event(rng: &mut Rng, w: &World, wire: bool) -> Ev {
         Scr::Connecting(conn) => {
             if conn.prompt.is_some() {
                 return match rng.below(100) {
-                    0..=3 => Ev::Kill(gen_start(rng, wire)),
+                    0..=3 => gen_end(rng, w, wire),
                     4..=9 => Ev::EnterUp,
                     _ => Ev::Frame {
                         dt: rng.pick(&GAPS),
@@ -2898,7 +3060,7 @@ fn gen_event(rng: &mut Rng, w: &World, wire: bool) -> Ev {
                 };
             }
             match rng.below(100) {
-                0..=1 => Ev::Kill(gen_start(rng, wire)),
+                0..=1 => gen_end(rng, w, wire),
                 2..=4 => Ev::EnterUp,
                 5..=14 => Ev::Frame {
                     dt: rng.pick(&GAPS),
@@ -2925,7 +3087,7 @@ fn gen_event(rng: &mut Rng, w: &World, wire: bool) -> Ev {
             }
         }
         Scr::Game { .. } => match rng.below(100) {
-            0..=2 => Ev::Kill(gen_start(rng, wire)),
+            0..=2 => gen_end(rng, w, wire),
             3..=9 => Ev::Frame {
                 dt: rng.pick(&GAPS),
                 keys: Vec::new(),
