@@ -295,7 +295,8 @@ pub fn refusals_for_the_game(store: &Arc<dyn PasswordStore>) -> Vec<String> {
 /// Brings the form up to date with what `store`'s jobs have done since it last
 /// looked: a refused save or delete goes on the form's error line, and a
 /// password saved is marked as the saved one if the box still holds it for
-/// the same name. Until then it is not: a wrong-password refusal of
+/// the same name, and nothing has asked to delete it since
+/// ([`Login::labels_when_saved`]). Until then it is not: a wrong-password refusal of
 /// it deletes the saved one only if it is the same ([`forget_if_refused`]).
 /// A save is also what opens a box the player cleared to the store again
 /// ([`Login::saved`]).
@@ -315,9 +316,13 @@ pub fn read_news(store: &Arc<dyn PasswordStore>, login: &mut Login) {
         match n {
             News::Saved { who, password } => {
                 login.saved(&who);
-                if login.account().as_ref() == Some(&who) && login.password == password {
-                    login.saved_in_box = true;
-                    login.cut_in_box = false;
+                // Only a save nothing has asked to delete since labels it.
+                if login.labels_when_saved.as_ref() == Some(&who) {
+                    login.labels_when_saved = None;
+                    if login.account().as_ref() == Some(&who) && login.password == password {
+                        login.saved_in_box = true;
+                        login.cut_in_box = false;
+                    }
                 }
             }
             News::Refused(said) => {

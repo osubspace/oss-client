@@ -192,6 +192,14 @@ pub struct Login {
     /// [`Login::typed_in`]. A key into the box for that account before then
     /// is the player's again, and cancels it.
     pub reopens_when_saved: Option<String>,
+    /// The account a login that got in is being saved for, with Remember
+    /// ticked: when the store says it has saved it, the box is marked as
+    /// holding the saved password, if it still holds what was saved
+    /// ([`super::remember::read_news`]). Anything that asks the store to
+    /// delete that account's saved password first -- an untick, a refusal as
+    /// wrong, a new password given in the game -- cancels it, so a save that
+    /// lands just before the delete never labels the box as saved.
+    pub labels_when_saved: Option<String>,
     /// The zone a password the command line put in the box was given with,
     /// while it is there untouched. With a name known it is also
     /// [`Login::recalled`]; with none -- a first run, say -- this is all that
@@ -246,6 +254,7 @@ impl fmt::Debug for Login {
             .field("typed_for", &self.typed_for)
             .field("typed_in", &self.typed_in)
             .field("reopens_when_saved", &self.reopens_when_saved)
+            .field("labels_when_saved", &self.labels_when_saved)
             .field("given_for_zone", &self.given_for_zone)
             .field("vault", &self.vault)
             .field("forget", &self.forget)
@@ -281,6 +290,7 @@ impl Default for Login {
             typed_for: None,
             typed_in: Vec::new(),
             reopens_when_saved: None,
+            labels_when_saved: None,
             given_for_zone: None,
             vault: false,
             forget: None,
@@ -544,6 +554,7 @@ impl Login {
             self.saved_in_box = false;
             self.cut_in_box = false;
             if let Some(who) = oss_credstore::account(&self.name) {
+                self.deleting(&who);
                 self.forget = Some(who);
             }
         }
@@ -632,6 +643,7 @@ impl Login {
                 if !self.closed.contains(who) {
                     self.closed.push(who.clone());
                 }
+                self.deleting(who);
                 if picked_zone && saved_in_box {
                     self.forget = Some(who.clone());
                 } else if picked_zone && !self.password.is_empty() {
@@ -707,7 +719,17 @@ impl Login {
         self.cut_in_box = false;
         self.given_for_zone = None;
         if let Some(who) = self.account() {
+            self.deleting(&who);
             self.forget = Some(who);
+        }
+    }
+
+    /// The store is about to be asked to delete `who`'s saved password, or
+    /// may be: a save for it still on its way must not label the box as
+    /// holding the saved password ([`Login::labels_when_saved`]).
+    fn deleting(&mut self, who: &str) {
+        if self.labels_when_saved.as_deref() == Some(who) {
+            self.labels_when_saved = None;
         }
     }
 

@@ -2472,6 +2472,7 @@ fn entered(
             let saving = remember::settle(store, login);
             if saving.is_some() {
                 login.reopens_when_saved = login.account();
+                login.labels_when_saved = login.account();
             }
             saving
         }
@@ -5548,52 +5549,52 @@ mod saved_password_on_the_form {
         assert_eq!(f.login.password_source(), "saved, untouched");
     }
 
+    /// Saves wait until the test lets them go; reads and deletes do not.
+    #[derive(Default)]
+    struct SlowSave {
+        inner: MemoryStore,
+        open: Mutex<bool>,
+        opened: Condvar,
+    }
+    impl SlowSave {
+        fn open(&self) {
+            *self.open.lock().expect("gate") = true;
+            self.opened.notify_all();
+        }
+    }
+    impl PasswordStore for SlowSave {
+        fn accounts(&self) -> Result<Vec<String>, StoreError> {
+            self.inner.accounts()
+        }
+        fn save(&self, who: &str, password: &str) -> Result<(), StoreError> {
+            let open = self.open.lock().expect("gate");
+            let _ = self
+                .opened
+                .wait_timeout_while(open, Duration::from_secs(20), |open| !*open)
+                .expect("gate");
+            self.inner.save(who, password)
+        }
+        fn load(&self, who: &str) -> Result<Option<String>, StoreError> {
+            self.inner.load(who)
+        }
+        fn forget(&self, who: &str) -> Result<(), StoreError> {
+            self.inner.forget(who)
+        }
+    }
+    /// Lets the saves go when the test ends, passing or failing.
+    struct Opens(Arc<SlowSave>);
+    impl Drop for Opens {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
     /// The password that got in is still being saved when the player clears
     /// the box: that key makes the box theirs again, so the save that lands
     /// after it does not put the password back.
     #[test]
     fn a_box_cleared_before_the_save_lands_stays_cleared() {
         use oss_proto::s2c::login_code;
-        /// Saves wait until the test lets them go; reads and deletes do not.
-        #[derive(Default)]
-        struct SlowSave {
-            inner: MemoryStore,
-            open: Mutex<bool>,
-            opened: Condvar,
-        }
-        impl SlowSave {
-            fn open(&self) {
-                *self.open.lock().expect("gate") = true;
-                self.opened.notify_all();
-            }
-        }
-        impl PasswordStore for SlowSave {
-            fn accounts(&self) -> Result<Vec<String>, StoreError> {
-                self.inner.accounts()
-            }
-            fn save(&self, who: &str, password: &str) -> Result<(), StoreError> {
-                let open = self.open.lock().expect("gate");
-                let _ = self
-                    .opened
-                    .wait_timeout_while(open, Duration::from_secs(20), |open| !*open)
-                    .expect("gate");
-                self.inner.save(who, password)
-            }
-            fn load(&self, who: &str) -> Result<Option<String>, StoreError> {
-                self.inner.load(who)
-            }
-            fn forget(&self, who: &str) -> Result<(), StoreError> {
-                self.inner.forget(who)
-            }
-        }
-        /// Lets the saves go when the test ends, passing or failing.
-        struct Opens(Arc<SlowSave>);
-        impl Drop for Opens {
-            fn drop(&mut self) {
-                self.0.open();
-            }
-        }
-
         let slow = Arc::new(SlowSave::default());
         let _opens = Opens(slow.clone());
         slow.inner
@@ -5623,6 +5624,57 @@ mod saved_password_on_the_form {
         f.walk_to_zone_b();
         f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
         stays_cleared(&mut f, "cleared before the save landed");
+    }
+
+    /// A login gets in with Remember ticked, and the save is slow. Back on
+    /// the form the player unticks Remember and ticks it again before the
+    /// store catches up, which then saves and deletes, in that order. The
+    /// box is not marked as holding the saved password, for there is none:
+    /// a refusal of it as wrong asks for no second delete.
+    #[test]
+    fn an_untick_while_the_save_is_on_its_way_leaves_the_box_unmarked() {
+        use oss_proto::s2c::login_code;
+        let slow = Arc::new(SlowSave::default());
+        let _opens = Opens(slow.clone());
+        let mut f = Form::new(slow.clone());
+        f.login.focus_on(Field::Password);
+        f.type_text("typed1");
+        f.login.focus_on(Field::Remember);
+        f.frame(&[Stroke::press(KeyCode::Space).typing(' ')]);
+        assert!(f.login.remember, "ticked by the player");
+        assert_eq!(f.play(&[enter()]), (A.into(), "typed1".into()));
+        let store = f.vault.store();
+        let saving = entered(
+            &mut f.login,
+            store.as_ref(),
+            Some(login_code::OK),
+            Some("Pilot"),
+        )
+        .expect("ticked and checked: being saved");
+        f.back_at_once(None);
+        assert_eq!(f.login.password, "typed1");
+        assert!(f.login.remember);
+        f.login.focus_on(Field::Remember);
+        f.frame(&[Stroke::press(KeyCode::Space).typing(' ')]);
+        assert!(!f.login.remember, "unticked");
+        f.frame(&[]);
+        f.frame(&[Stroke::press(KeyCode::Space).typing(' ')]);
+        assert!(f.login.remember, "ticked again");
+        slow.open();
+        saving
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the store saved it");
+        remember::finish_pending(Duration::from_secs(2));
+        f.idle(200);
+        assert_eq!(
+            slow.inner
+                .load(&account("Pilot").expect("a name"))
+                .expect("read"),
+            None,
+            "saved, then deleted"
+        );
+        assert!(!f.login.saved_in_box, "not marked as the saved password");
+        assert_eq!(f.login.password, "typed1");
     }
 
     /// The saved password is out of date. The player clears it, changes the
