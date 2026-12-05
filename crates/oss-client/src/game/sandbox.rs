@@ -1251,9 +1251,7 @@ impl Sandbox {
                 } else {
                     kind
                 };
-                net.session.send_chat(kind, target, &text);
-                net.flush();
-                self.password_changed |= chat::changes_own_password(kind, &text);
+                self.password_changed |= send_chat_line(net, kind, target, &text);
                 // Servers don't echo your own messages; commands get their reply.
                 // Your own line is shown as the type it was sent as, so it takes
                 // the same colours and the same name column as everyone else's.
@@ -3080,6 +3078,16 @@ fn detach_from(
     if pid == me || *attached_to == Some(pid) {
         *attached_to = None;
     }
+}
+
+/// Sends a chat line the player typed, and says whether it changed their own
+/// password at the zone ([`chat::changes_own_password`]). The game sets
+/// [`Sandbox::password_changed`] from the answer, and the app deletes the
+/// saved password for this name and zone when it sees that.
+pub(crate) fn send_chat_line(net: &mut Online, kind: u8, target: i16, text: &str) -> bool {
+    net.session.send_chat(kind, target, text);
+    net.flush();
+    chat::changes_own_password(kind, text)
 }
 
 #[cfg(test)]

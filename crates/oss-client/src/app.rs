@@ -1283,15 +1283,12 @@ impl App {
                     let mut idle = InputState::new(Default::default());
                     game.update(&mut idle);
                 }
-                // A run that went straight into the zone has no form yet:
-                // the one it will come back to is made now, so the change
-                // reaches it, and the store, all the same.
-                if std::mem::take(&mut game.password_changed) {
-                    let login = run
-                        .front_end
-                        .get_or_insert_with(|| form_for_run(&self.options));
-                    a_new_password_was_sent(login, &self.vault);
-                }
+                password_changed_in_the_game(
+                    &mut game.password_changed,
+                    &mut run.front_end,
+                    &self.options,
+                    &self.vault,
+                );
                 if game.leave {
                     let ended = game.login_end();
                     game.disconnect();
@@ -2285,6 +2282,24 @@ fn form_for_run(options: &Options) -> Login {
         l.ship = opts.ship;
     }
     l
+}
+
+/// Takes the game's word that a new password went to the zone
+/// ([`Sandbox::password_changed`]) and acts on it once.
+///
+/// A run that went straight into the zone has no form yet: the one it will
+/// come back to is made now, so the change reaches it, and the store, all
+/// the same.
+fn password_changed_in_the_game(
+    changed: &mut bool,
+    front_end: &mut Option<Login>,
+    options: &Options,
+    vault: &remember::Vault,
+) {
+    if std::mem::take(changed) {
+        let login = front_end.get_or_insert_with(|| form_for_run(options));
+        a_new_password_was_sent(login, vault);
+    }
 }
 
 /// The game has sent the zone a new password for the player: the form's box
@@ -3997,6 +4012,76 @@ mod saved_password_on_the_form {
             front_end.get_or_insert_with(|| form_for_run(&options)),
             &f.vault,
         );
+        assert!(gone_from(&mem, &account("Pilot", A)), "deleted");
+        let login = front_end.expect("a form");
+        assert_eq!((login.name.as_str(), login.server.as_str()), ("Pilot", A));
+        assert_eq!(login.password, "", "the box is empty");
+        assert_eq!(
+            mem.load(&account("Pilot", B)).expect("read").as_deref(),
+            Some(SAVED_B),
+            "another zone's is kept"
+        );
+    }
+
+    /// A `?password=` line typed in the game goes the whole way: the chat
+    /// line parses, is sent, says it changed the player's password, and the
+    /// app deletes the saved one for the name and zone. A line that changes
+    /// nothing deletes nothing. The run went straight in, so the form is made
+    /// as the change arrives.
+    #[test]
+    fn a_password_line_typed_in_the_game_reaches_the_delete() {
+        use crate::game::chat::{self, ChatContext, Line};
+        use crate::game::sandbox::send_chat_line;
+        let (f, mem) = Form::with_both();
+        let options = crate::cli::parse_args(
+            ["--server", A, "--name", "Pilot", "--password", "Old1"]
+                .into_iter()
+                .map(String::from),
+            &oss_session::security::MechanismRegistry::builtin(),
+        )
+        .expect("parsed")
+        .expect("options");
+        // Somewhere the line can go that is not a zone: nothing answers.
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("a local socket");
+        let opts = ServerOptions {
+            server: sink.local_addr().expect("addr").to_string(),
+            name: "Pilot".into(),
+            password: "Old1".into(),
+            ..Login::default().into_base()
+        };
+        let mut net =
+            Online::connect(&opts, (800, 600), &Supplied::default()).expect("a local socket");
+        let ctx = ChatContext {
+            players: &[],
+            selected: None,
+            team: None,
+            last_private: None,
+            squad: "",
+        };
+        let mut type_in_the_game = |line: &str| -> bool {
+            let Line::Chat {
+                kind, target, text, ..
+            } = chat::parse(line, &ctx)
+            else {
+                panic!("{line:?} is a chat line");
+            };
+            send_chat_line(&mut net, kind, target, &text)
+        };
+        let mut front_end = None;
+
+        let mut changed = type_in_the_game("hello");
+        password_changed_in_the_game(&mut changed, &mut front_end, &options, &f.vault);
+        assert!(front_end.is_none(), "nothing to act on");
+        assert_eq!(
+            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            Some(SAVED),
+            "kept"
+        );
+
+        let mut changed = type_in_the_game("?password=New9");
+        assert!(changed, "the line says it changed the password");
+        password_changed_in_the_game(&mut changed, &mut front_end, &options, &f.vault);
+        assert!(!changed, "taken once");
         assert!(gone_from(&mem, &account("Pilot", A)), "deleted");
         let login = front_end.expect("a form");
         assert_eq!((login.name.as_str(), login.server.as_str()), ("Pilot", A));
