@@ -395,7 +395,12 @@ impl PassTimer {
             submission_index: None,
             timeout: Some(std::time::Duration::from_secs(2)),
         };
-        device.poll(wait).ok()?;
+        if device.poll(wait).is_err() {
+            // Not mapped in time: unmapping drops the request, so the next
+            // frame's times can be copied into the buffer.
+            self.read.unmap();
+            return None;
+        }
         let took = self.read.get_mapped_range(..).ok().and_then(|data| {
             let stamps: &[u64] = bytemuck::cast_slice(&data);
             let ticks = stamps.get(1)?.checked_sub(*stamps.first()?)?;
