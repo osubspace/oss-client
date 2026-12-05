@@ -228,8 +228,18 @@ pub struct Sandbox {
     /// position and id, drawn over the ships later in the frame. Kept here so
     /// the list is not made afresh every frame.
     pub(super) fly_under: std::cell::Cell<Vec<(f32, f32, u8)>>,
+    /// The names drawn beside other ships this frame, kept for the same reason.
+    pub(super) labels: std::cell::Cell<ShipLabels>,
     /// The stat box as last laid out, with what it was laid out from.
     statbox_cache: Option<StatboxCache>,
+}
+
+/// The names drawn beside other ships in one frame: where each goes, in what
+/// colour, and which part of `text` it is.
+#[derive(Default)]
+pub(super) struct ShipLabels {
+    pub at: Vec<(f32, f32, u32, std::ops::Range<usize>)>,
+    pub text: String,
 }
 
 /// A stat box layout and everything [`StatBox::layout`] made it from: whose
@@ -549,6 +559,7 @@ impl Sandbox {
             aim_bot: false,
             scripted: Vec::new(),
             fly_under: Default::default(),
+            labels: Default::default(),
             statbox_cache: None,
         };
         if s.me().is_alive() {
@@ -566,15 +577,29 @@ impl Sandbox {
     }
 
     /// "name(bounty)" for another player's ship, online.
-    pub(super) fn player_label(&self, id: u16) -> Option<String> {
-        let p = self.net.as_ref()?.session.player(id as i16)?;
-        let bounty = self
-            .world
-            .ship_index(id)
-            .map(|i| self.world.ships[i].bounty)
-            .unwrap_or(0);
-        let crown = if self.crowned.contains(&id) { "^" } else { "" };
-        Some(format!("{crown}{}({bounty})", p.name))
+    /// Writes the label Continuum shows beside another player's ship onto `out`: a
+    /// crown if they wear one, their name, and their bounty in brackets. False,
+    /// writing nothing, when no player has that ship's id.
+    ///
+    /// The bounty is the ship's own. That is the ship the world holds under its
+    /// id, because another player's ship only ever enters the world through
+    /// [`World::add_remote_ship`], which first takes out any ship with that id.
+    pub(super) fn write_player_label(&self, ship: &Ship, out: &mut String) -> bool {
+        use std::fmt::Write as _;
+        let Some(p) = self
+            .net
+            .as_ref()
+            .and_then(|n| n.session.player(ship.id as i16))
+        else {
+            return false;
+        };
+        let crown = if self.crowned.contains(&ship.id) {
+            "^"
+        } else {
+            ""
+        };
+        let _ = write!(out, "{crown}{}({})", p.name, ship.bounty);
+        true
     }
 
     pub(super) fn online(&self) -> bool {

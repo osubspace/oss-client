@@ -871,6 +871,15 @@ impl Renderer {
         h: f32,
         color: [f32; 4],
     ) {
+        // A rectangle wholly off the target covers no pixel centre and so draws
+        // nothing: leaving it out is the same picture. Written so that NaN, which
+        // fails every comparison, is queued as before.
+        let (x0, x1) = if w < 0.0 { (x + w, x) } else { (x, x + w) };
+        let (y0, y1) = if h < 0.0 { (y + h, y) } else { (y, y + h) };
+        let (sw, sh) = (self.config.width as f32, self.config.height as f32);
+        if x1 <= 0.0 || y1 <= 0.0 || x0 >= sw || y0 >= sh {
+            return;
+        }
         let Some(t) = self.gpu(texture) else {
             return;
         };
