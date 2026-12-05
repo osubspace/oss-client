@@ -1330,7 +1330,8 @@ mod tests {
     }
 
     /// SubSpace 1.34's name box stops at 23 characters, and so does this one.
-    /// The password box does not, because it is not a name. A longer name that
+    /// The password box stops at 31, the most a login carries, as the
+    /// original's does: silently, with nothing said. A longer name that
     /// arrives from the settings is shown whole and refused at Enter, not cut
     /// short into somebody else's.
     #[test]
@@ -1343,6 +1344,9 @@ mod tests {
         assert_eq!(l.focused(), Field::Password);
         l.input(&strokes(&[], "a password of thirty letters.."), false);
         assert_eq!(l.password.chars().count(), 30);
+        l.input(&strokes(&[], "and ten more"), false);
+        assert_eq!(l.password, "a password of thirty letters..a", "31");
+        assert_eq!(l.error, None, "nothing said");
 
         let mut l = Login::load(
             None,
