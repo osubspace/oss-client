@@ -5367,3 +5367,7 @@ mod saved_password_on_the_form {
         assert!(f.login.remember, "the player's own tick stays");
     }
 }
+
+/// The adversarial, model-based test of the login path.
+#[cfg(test)]
+mod login_adversarial;

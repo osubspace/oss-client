@@ -1,0 +1,2973 @@
+//! An adversarial, model-based test of the login, name and password path.
+//!
+//! Hand-written tests of this path kept missing sequences: each one checks the
+//! order of events its author thought of. This one generates long random
+//! orders -- typing, Backspace, the first key over a saved password, names and
+//! zones typed and picked, Remember, Enter and clicks on Play at every timing,
+//! the password store answering early, late, never, locked or failing, every
+//! answer a zone can give, cancels, timeouts, redirects, back from the game,
+//! quitting and starting again with the same store -- and after every step
+//! checks what the real code did against a small model written from the rules
+//! and from nothing else.
+//!
+//! **What is real:** [`Login`], [`remember::Recall`], [`remember::Hold`],
+//! [`remember::Vault`], [`EnterGuard`], the zone list, [`form_frame`],
+//! [`back_on_the_form`], [`entered`], the new-account [`Prompt`], and the
+//! password store's one background thread. In the wire test, [`Online`] and
+//! the session under it too, against zones this file binds on 127.0.0.1.
+//!
+//! **What is a copy:** the few lines of `App::frame` that stand between those
+//! -- the `Choice::Connect` arm, the connecting screen, `back_to_front_end`.
+//! They are inline in a function that needs a window, so the harness repeats
+//! them ([`World::connect`], [`World::connecting_frame`], [`World::back`]).
+//!
+//! **The model never reads the form's own bookkeeping** (`recalled`,
+//! `typed_for`, `closed`, `saved_in_box`, `offered`). It reads only what a
+//! player can see -- the name, the zone, which line has the cursor, the tick --
+//! and keeps its own account of what is in the password box and why, from the
+//! keys pressed, what the store was seen to answer, and what zones said.
+//!
+//! The invariants, checked after every step:
+//!
+//! * **I1** nothing is sent unless the player pressed Enter or Play for it (or
+//!   the command line named a zone, which is the one exception);
+//! * **I2** what is sent is exactly the password in the box: never a saved
+//!   one after the player cleared or edited the box, never another name's or
+//!   zone's, never empty, NUL-led, nothing but spaces, or longer than a login
+//!   carries;
+//! * **I3** a password refused as wrong is not sent again unless the player
+//!   typed it again;
+//! * **I4** a saved password refused as wrong, untouched -- whole, or cut to
+//!   what a login carries -- by the zone picked is deleted, once the store has
+//!   it; a typed one the same as the one saved may be;
+//! * **I5** a password is saved only after the zone accepts and checks it,
+//!   under the name and zone on the form;
+//! * **I6** a box the player cleared stays cleared until the name or zone
+//!   changes (part of the box check: the store may fill only an untouched box);
+//! * **I7** one Play, at most one login (in the wire test: counted at the zone);
+//! * **I8** nothing is deleted from the store except by an untick or by I4;
+//! * **BOX** the box holds exactly what the model says after every frame;
+//! * **L1** a click on Play with a name, a zone and a password that is more
+//!   than spaces does send.
+//!
+//! Run it by itself, on one thread -- the password store's thread is one for
+//! the whole process, and other tests' jobs would share it:
+//!
+//! ```text
+//! cargo test -p oss-client --lib login_adversarial -- --test-threads=1 --nocapture
+//! ```
+//!
+//! `OSS_ADV_STEPS` sets the number of steps (default 30000), `OSS_ADV_SEED`
+//! the first seed, `OSS_ADV_SKIP` a comma-separated list of violation classes
+//! to pass over beside [`KNOWN`], `OSS_ADV_STRICT=1` to pass over none,
+//! `OSS_ADV_OUT` a file to write counterexamples to.
+
+use super::*;
+use crate::game::login::Field;
+use crate::game::remember::{Hold, IfNone, Recall, Vault};
+use oss_credstore::{MemoryStore, PasswordStore, StoreError};
+use oss_session::directory::ZoneInfo;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::sync::mpsc;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+const WRONG: u8 = oss_proto::s2c::login_code::BAD_PASSWORD;
+const NO_SCORES: u8 = oss_proto::s2c::login_code::NO_SCORES;
+const ANSWER_WAIT: Duration = crate::game::ANSWER_WAIT;
+const BOX_MAX: usize = 31;
+const NAME_MAX: usize = 23;
+const FIELD_MAX: usize = 64;
+
+// ---------------------------------------------------------------------------
+// A small seeded generator, so the harness needs no crate the client lacks.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        // splitmix64
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len())]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The password store: in memory, with a gate, failures, and a record.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+enum Op {
+    Load {
+        who: String,
+        got: Result<Option<String>, ()>,
+    },
+    Save {
+        who: String,
+        password: String,
+        ok: bool,
+    },
+    Forget {
+        who: String,
+        ok: bool,
+    },
+}
+
+#[derive(Default)]
+struct CtlState {
+    kept: BTreeMap<String, String>,
+    /// Shut: every call waits for a permit.
+    gated: bool,
+    permits: usize,
+    waiting: usize,
+    done: u64,
+    fail_load: bool,
+    fail_save: bool,
+    fail_forget: bool,
+    log: Vec<Op>,
+}
+
+/// A store whose every answer the harness lets go, or does not.
+struct Ctl {
+    st: Mutex<CtlState>,
+    cv: Condvar,
+    /// Always locked: where a failing call gets its error from.
+    locked: MemoryStore,
+}
+
+impl Ctl {
+    fn new(kept: &[(String, String)]) -> Arc<Self> {
+        let locked = MemoryStore::default();
+        locked.lock(true);
+        Arc::new(Self {
+            st: Mutex::new(CtlState {
+                kept: kept.iter().cloned().collect(),
+                ..Default::default()
+            }),
+            cv: Condvar::new(),
+            locked,
+        })
+    }
+
+    fn st(&self) -> std::sync::MutexGuard<'_, CtlState> {
+        self.st
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Waits at the gate, as a slow or locked keyring makes a call wait.
+    fn pass(&self) -> std::sync::MutexGuard<'_, CtlState> {
+        let mut st = self.st();
+        if st.gated && st.permits == 0 {
+            st.waiting += 1;
+            self.cv.notify_all();
+            let (g, _) = self
+                .cv
+                .wait_timeout_while(st, Duration::from_secs(30), |s| s.gated && s.permits == 0)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st = g;
+            st.waiting -= 1;
+            self.cv.notify_all();
+        }
+        if st.gated && st.permits > 0 {
+            st.permits -= 1;
+        }
+        st
+    }
+
+    fn finish(&self, mut st: std::sync::MutexGuard<'_, CtlState>, op: Op) {
+        st.log.push(op);
+        st.done += 1;
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    fn waiting(&self) -> usize {
+        self.st().waiting
+    }
+
+    fn set_gate(&self, shut: bool) {
+        let mut st = self.st();
+        st.gated = shut;
+        st.permits = 0;
+        self.cv.notify_all();
+        if !shut {
+            let _ = self
+                .cv
+                .wait_timeout_while(st, Duration::from_secs(30), |s| s.waiting > 0)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Lets the one call waiting at the gate through, and waits for it.
+    fn release_one(&self) {
+        let mut st = self.st();
+        if !st.gated || st.waiting == 0 {
+            return;
+        }
+        let target = st.done + 1;
+        st.permits += 1;
+        self.cv.notify_all();
+        let _ = self
+            .cv
+            .wait_timeout_while(st, Duration::from_secs(30), |s| s.done < target)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+impl PasswordStore for Ctl {
+    fn save(&self, who: &str, password: &str) -> Result<(), StoreError> {
+        let mut st = self.pass();
+        let failed = st.fail_save;
+        if !failed {
+            st.kept.insert(who.to_string(), password.to_string());
+        }
+        self.finish(
+            st,
+            Op::Save {
+                who: who.to_string(),
+                password: password.to_string(),
+                ok: !failed,
+            },
+        );
+        if failed {
+            self.locked.save(who, "")
+        } else {
+            Ok(())
+        }
+    }
+    fn load(&self, who: &str) -> Result<Option<String>, StoreError> {
+        let st = self.pass();
+        let failed = st.fail_load;
+        let got = st.kept.get(who).cloned();
+        self.finish(
+            st,
+            Op::Load {
+                who: who.to_string(),
+                got: if failed { Err(()) } else { Ok(got.clone()) },
+            },
+        );
+        if failed {
+            self.locked.load(who)
+        } else {
+            Ok(got)
+        }
+    }
+    fn forget(&self, who: &str) -> Result<(), StoreError> {
+        let mut st = self.pass();
+        let failed = st.fail_forget;
+        if !failed {
+            st.kept.remove(who);
+        }
+        self.finish(
+            st,
+            Op::Forget {
+                who: who.to_string(),
+                ok: !failed,
+            },
+        );
+        if failed {
+            self.locked.forget(who)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Waits until the store's thread has done everything asked of it so far, or
+/// stands at the gate. Every job runs on that one thread in order, so a job
+/// put behind the rest and seen to finish means the rest have finished.
+fn quiesce(store: &Ctl) {
+    if store.waiting() > 0 {
+        return;
+    }
+    let nothing: Arc<dyn PasswordStore> = Arc::new(MemoryStore::default());
+    let done = remember::forget(&nothing, String::new());
+    let started = Instant::now();
+    loop {
+        match done.try_recv() {
+            Ok(()) | Err(mpsc::TryRecvError::Disconnected) => return,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if store.waiting() > 0 {
+            return;
+        }
+        if started.elapsed() > Duration::from_millis(20) {
+            std::thread::sleep(Duration::from_micros(200));
+        } else {
+            std::thread::yield_now();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the password store's thread never came back"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Events: what a player, a store, a zone and the world can do.
+// ---------------------------------------------------------------------------
+
+/// One key, as the window would deliver it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum K {
+    Ch(char),
+    /// A character from a key held down: the OS repeating it.
+    ChRep(char),
+    /// Backspace; `true` when the OS is repeating a held key.
+    Back(bool),
+    Tab,
+    Down(bool),
+    Up(bool),
+    Esc,
+}
+
+/// Enter in a frame, always its last key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ent {
+    /// Pressed and let go.
+    Tap,
+    /// Pressed and kept down, until [`Ev::EnterUp`].
+    Hold,
+    /// The OS repeating an Enter already down.
+    Repeat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Click {
+    Play,
+    Field(Field),
+    /// A row of the zone list as it was last drawn.
+    Zone(usize),
+    Ship,
+    Sandbox,
+    /// A click that landed on nothing.
+    Nothing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ZoneEv {
+    Refuse {
+        code: u8,
+        redirected: bool,
+    },
+    Accept {
+        code: u8,
+        caret: bool,
+        redirected: bool,
+    },
+    /// "No such name; create it?"
+    OfferNew,
+    Timeout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum VaultAt {
+    Ready,
+    /// Still being asked for; [`Ev::VaultAnswer`] answers.
+    Asking,
+    None,
+}
+
+/// How the program starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Start {
+    Plain(VaultAt),
+    /// `--server zone --name a`, no password: the form plays by itself once
+    /// the saved password is found.
+    CommandLine(VaultAt, usize, &'static str),
+    /// `--server zone --name a --password x`: straight in, no form.
+    Straight(usize, &'static str),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Ev {
+    /// One frame of whichever screen is up, `dt` ms after the last.
+    Frame {
+        dt: u32,
+        keys: Vec<K>,
+        enter: Option<Ent>,
+        click: Option<Click>,
+        /// If this frame plays, the socket cannot be opened.
+        no_socket: bool,
+    },
+    EnterUp,
+    /// The mouse wheel over the zone list, by this many rows (app.rs:799-813):
+    /// it picks a zone with no key and no click.
+    Wheel(i32),
+    StoreGate(bool),
+    StoreRelease,
+    /// Bits: 1 reading fails, 2 saving fails, 4 deleting fails.
+    StoreFail(u8),
+    /// The store says whether it is there.
+    VaultAnswer(bool),
+    /// Pings re-sort the zone list after it was drawn.
+    Resort,
+    Zone(ZoneEv),
+    /// Leaving the game; `Some(code)` when a redirect followed in the game
+    /// ended in a refusal.
+    LeaveGame(Option<u8>),
+    /// The window is closed, whatever screen is up, and the program started again.
+    Kill(Start),
+}
+
+fn show_char(c: char) -> String {
+    match c {
+        ' ' => "SPACE".into(),
+        c if c.is_ascii_graphic() => format!("'{c}'"),
+        c => format!("U+{:04X}", c as u32),
+    }
+}
+
+impl fmt::Display for Ev {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Ev::Frame {
+                dt,
+                keys,
+                enter,
+                click,
+                no_socket,
+            } => {
+                write!(f, "frame +{dt}ms")?;
+                if let Some(c) = click {
+                    write!(f, ", click {c:?}")?;
+                }
+                // Runs of one key are written once with a count.
+                let mut i = 0;
+                while i < keys.len() {
+                    let mut n = 1;
+                    while i + n < keys.len() && keys[i + n] == keys[i] {
+                        n += 1;
+                    }
+                    let name = match keys[i] {
+                        K::Ch(c) => format!("type {}", show_char(c)),
+                        K::ChRep(c) => format!("type {} (key held, repeating)", show_char(c)),
+                        K::Back(false) => "Backspace".into(),
+                        K::Back(true) => "Backspace(repeat)".into(),
+                        K::Tab => "Tab".into(),
+                        K::Down(false) => "Down".into(),
+                        K::Down(true) => "Down(repeat)".into(),
+                        K::Up(false) => "Up".into(),
+                        K::Up(true) => "Up(repeat)".into(),
+                        K::Esc => "Esc".into(),
+                    };
+                    if n > 1 {
+                        write!(f, ", {name} x{n}")?;
+                    } else {
+                        write!(f, ", {name}")?;
+                    }
+                    i += n;
+                }
+                match enter {
+                    Some(Ent::Tap) => write!(f, ", Enter")?,
+                    Some(Ent::Hold) => write!(f, ", Enter (kept down)")?,
+                    Some(Ent::Repeat) => write!(f, ", Enter(repeat)")?,
+                    None => {}
+                }
+                if *no_socket {
+                    write!(f, " [a Play here cannot open its socket]")?;
+                }
+                Ok(())
+            }
+            Ev::EnterUp => write!(f, "Enter let go"),
+            Ev::Wheel(rows) => write!(f, "mouse wheel over the zone list, {rows} row(s)"),
+            Ev::StoreGate(true) => write!(f, "store: goes slow (answers held)"),
+            Ev::StoreGate(false) => write!(f, "store: answers at once again"),
+            Ev::StoreRelease => write!(f, "store: one held answer arrives"),
+            Ev::StoreFail(b) => write!(
+                f,
+                "store: reading {}, saving {}, deleting {}",
+                if b & 1 != 0 { "fails" } else { "works" },
+                if b & 2 != 0 { "fails" } else { "works" },
+                if b & 4 != 0 { "fails" } else { "works" }
+            ),
+            Ev::VaultAnswer(yes) => write!(
+                f,
+                "store: says it is {}",
+                if *yes { "there" } else { "not there" }
+            ),
+            Ev::Resort => write!(f, "zone list re-sorted by pings"),
+            Ev::Zone(ZoneEv::Refuse { code, redirected }) => write!(
+                f,
+                "zone: refuses with {code:#04x}{}",
+                if *redirected {
+                    " (from the server a redirect led to)"
+                } else {
+                    ""
+                }
+            ),
+            Ev::Zone(ZoneEv::Accept {
+                code,
+                caret,
+                redirected,
+            }) => write!(
+                f,
+                "zone: lets the login in with {code:#04x}{}{}",
+                if *caret { ", name shown with ^" } else { "" },
+                if *redirected {
+                    ", after a redirect"
+                } else {
+                    ""
+                }
+            ),
+            Ev::Zone(ZoneEv::OfferNew) => write!(f, "zone: unknown name, offers to create it"),
+            Ev::Zone(ZoneEv::Timeout) => write!(f, "zone: no answer, the connection times out"),
+            Ev::LeaveGame(None) => write!(f, "leave the game"),
+            Ev::LeaveGame(Some(code)) => write!(
+                f,
+                "leave the game: a redirect in the game ended in a refusal {code:#04x}"
+            ),
+            Ev::Kill(s) => write!(f, "close the window; start again as {s:?}"),
+        }
+    }
+}
+
+/// What the store holds before the first start, and how that start is made.
+#[derive(Clone, Debug)]
+struct Setup {
+    kept: Vec<(String, String)>,
+    start: Start,
+    /// `login.ini` as an earlier run left it: (zone, name).
+    file: Option<(String, String)>,
+    zones: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// The model: what is in the password box and why, from events alone.
+// ---------------------------------------------------------------------------
+
+/// What the box's content is.
+#[derive(Clone, Debug, PartialEq)]
+enum Kind {
+    /// Empty and not touched by the player for this name and zone.
+    Fresh,
+    /// The player's: typed, or cleared.
+    Player,
+    /// The saved password for `acct`, untouched. `exact` unless it was longer
+    /// than a login carries and was cut to fit.
+    Saved { acct: String, exact: bool },
+    /// What a login sent, back with the form, or the command line's:
+    /// untouched; the first key replaces it; it leaves with its name and zone.
+    Returned { acct: String },
+}
+
+#[derive(Clone, Debug)]
+struct Pending {
+    acct: Option<String>,
+    command_line: bool,
+}
+
+/// A password a zone refused as wrong.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Refusal {
+    acct: String,
+    password: String,
+    redirected: bool,
+    saved_untouched: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Model {
+    name: String,
+    server: String,
+    pw: String,
+    kind: Kind,
+    /// The name and zone on the form when the player last put a key in the box.
+    player_for: Option<String>,
+    /// Refused as wrong on this run's form, and not let in since.
+    closed: BTreeSet<String>,
+    /// What the store was seen to answer since the form last appeared.
+    answers: BTreeMap<String, Option<String>>,
+    pending: Option<Pending>,
+    screen_since: Instant,
+    /// Deletions a click or Space on Remember allows.
+    allowed_forgets: Vec<String>,
+    /// Deletions I4 requires.
+    owed_forgets: Vec<String>,
+    /// The account whose password a login just let in is being saved: it is
+    /// the saved password only once the store has saved it.
+    unconfirmed_save: Option<String>,
+    /// A form frame has run since the last was owed.
+    framed_since_owed: bool,
+    expect_save: VecDeque<(String, String)>,
+    refused: BTreeSet<Refusal>,
+    log_seen: usize,
+}
+
+fn acct(name: &str, server: &str) -> Option<String> {
+    (!name.trim().is_empty() && server.contains(':')).then(|| entry(name, server))
+}
+
+fn entry(name: &str, server: &str) -> String {
+    format!("{}@{}", name.trim().to_lowercase(), server.trim())
+}
+
+fn push(s: &mut String, c: char, max: usize) {
+    if !c.is_control() && s.chars().count() < max {
+        s.push(c);
+    }
+}
+
+const LINES: [Field; 6] = [
+    Field::Name,
+    Field::Password,
+    Field::Arena,
+    Field::Server,
+    Field::Ship,
+    Field::Zones,
+];
+const LINES_WITH_REMEMBER: [Field; 7] = [
+    Field::Name,
+    Field::Password,
+    Field::Remember,
+    Field::Arena,
+    Field::Server,
+    Field::Ship,
+    Field::Zones,
+];
+
+fn lines(vault: bool) -> &'static [Field] {
+    if vault { &LINES_WITH_REMEMBER } else { &LINES }
+}
+
+/// What the player sees besides the text: where the cursor is, which row of
+/// the list is lit.
+#[derive(Clone, Copy)]
+struct Vis {
+    focus: Field,
+    selected: usize,
+    toggled: bool,
+}
+
+struct Seen<'a> {
+    vault: bool,
+    zones: &'a [String],
+    drawn: &'a [(usize, String)],
+}
+
+impl Model {
+    fn acct(&self) -> Option<String> {
+        acct(&self.name, &self.server)
+    }
+
+    /// The name or zone may have changed: an untouched password for another
+    /// name and zone leaves, and a cleared box is no longer held to the old one.
+    fn follow(&mut self) {
+        let a = self.acct();
+        if self.player_for.is_some() && self.player_for != a {
+            self.player_for = None;
+        }
+        if let Kind::Saved { acct, .. } | Kind::Returned { acct } = &self.kind
+            && Some(acct) != a.as_ref()
+        {
+            self.pw.clear();
+            self.kind = Kind::Fresh;
+        }
+    }
+
+    /// A box the player cleared is theirs only while the form names the same
+    /// name and zone: once another has been named, even for a moment, coming
+    /// back is a new choice.
+    fn new_choice(&mut self) {
+        if self.player_for.is_some() && self.player_for != self.acct() {
+            self.player_for = None;
+        }
+    }
+
+    /// The saved password the store may put in the box now, if any.
+    fn may_fill(&self, vault: bool) -> Option<String> {
+        let a = self.acct()?;
+        if !vault
+            || !self.pw.is_empty()
+            || self.player_for.as_ref() == Some(&a)
+            || self.closed.contains(&a)
+        {
+            return None;
+        }
+        self.answers.get(&a).cloned().flatten()
+    }
+
+    fn fill(&mut self, saved: &str) {
+        let a = self.acct().unwrap_or_default();
+        self.pw = saved.chars().take(BOX_MAX).collect();
+        self.kind = Kind::Saved {
+            acct: a,
+            exact: saved.chars().count() <= BOX_MAX,
+        };
+    }
+
+    /// A key into the password box: `Some` a character, `None` Backspace.
+    fn password_key(&mut self, c: Option<char>) {
+        self.player_for = self.acct();
+        // What the player types after a refusal is a new try and theirs to
+        // make, the same password again included.
+        if let Some(a) = &self.player_for {
+            self.refused.retain(|r| r.acct != *a);
+        }
+        let untouched = matches!(self.kind, Kind::Saved { .. } | Kind::Returned { .. });
+        self.kind = Kind::Player;
+        if untouched {
+            self.pw.clear();
+            if c.is_none() {
+                return;
+            }
+        }
+        match c {
+            Some(c) => push(&mut self.pw, c, BOX_MAX),
+            None => {
+                self.pw.pop();
+            }
+        }
+    }
+
+    /// Whether a Play now has a name, zone and password a zone can receive.
+    fn sendable(&self) -> bool {
+        let name = self.name.trim();
+        !self.pw.is_empty()
+            && !self.pw.starts_with('\0')
+            && !self.pw.chars().all(|c| c == ' ')
+            && self.server.trim().contains(':')
+            && !name.is_empty()
+            && name.chars().count() <= NAME_MAX
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            && !name.contains(':')
+            && oss_session::windows_1252::encode(name).is_ok()
+            && oss_session::windows_1252::encode(&self.pw).is_ok()
+    }
+
+    fn toggle(&mut self, v: &mut Vis) {
+        v.toggled = true;
+        if !self.name.trim().is_empty() {
+            self.allowed_forgets.push(entry(&self.name, &self.server));
+        }
+    }
+
+    /// One frame's click and keys, in the order the screen takes them.
+    fn apply(&mut self, v: &mut Vis, seen: &Seen<'_>, keys: &[K], click: Option<Click>) {
+        let fields = lines(seen.vault);
+        match click {
+            Some(Click::Field(f)) => {
+                if fields.contains(&f) {
+                    v.focus = f;
+                }
+                if f == Field::Remember && seen.vault {
+                    self.toggle(v);
+                }
+            }
+            Some(Click::Zone(row)) => {
+                if let Some((_, address)) = seen.drawn.iter().find(|(i, _)| *i == row) {
+                    if let Some(at) = seen.zones.iter().position(|z| z == address) {
+                        v.selected = at;
+                    }
+                    v.focus = Field::Zones;
+                    self.server.clone_from(address);
+                }
+            }
+            Some(Click::Ship) => v.focus = Field::Ship,
+            // A click on Sandbox is a choice: the frame's keys go nowhere.
+            Some(Click::Sandbox) => return,
+            Some(Click::Play) | Some(Click::Nothing) | None => {}
+        }
+        // With the cursor on the list and no click, Up and Down walk it and
+        // the Zone field follows.
+        if matches!(click, None | Some(Click::Nothing)) && v.focus == Field::Zones {
+            let mut walked = false;
+            for k in keys {
+                match k {
+                    K::Down(_) => {
+                        walked = true;
+                        v.selected = (v.selected + 1).min(seen.zones.len().saturating_sub(1));
+                    }
+                    K::Up(_) => {
+                        walked = true;
+                        v.selected = v.selected.saturating_sub(1);
+                    }
+                    K::Esc => break,
+                    _ => {}
+                }
+            }
+            if walked && let Some(z) = seen.zones.get(v.selected) {
+                self.server.clone_from(z);
+            }
+        }
+        for k in keys {
+            match *k {
+                K::Ch(c) | K::ChRep(c) => match v.focus {
+                    Field::Name => push(&mut self.name, c, NAME_MAX),
+                    Field::Server => push(&mut self.server, c, FIELD_MAX),
+                    Field::Password => {
+                        if !c.is_control() {
+                            self.password_key(Some(c));
+                        }
+                    }
+                    // Space ticks and unticks; a Space the OS repeats does not.
+                    Field::Remember if c == ' ' && seen.vault && matches!(k, K::Ch(_)) => {
+                        self.toggle(v);
+                    }
+                    _ => {}
+                },
+                K::Back(_) => match v.focus {
+                    Field::Name => {
+                        self.name.pop();
+                    }
+                    Field::Server => {
+                        self.server.pop();
+                    }
+                    Field::Password => self.password_key(None),
+                    _ => {}
+                },
+                K::Tab => {
+                    let i = fields.iter().position(|f| *f == v.focus).unwrap_or(0);
+                    v.focus = fields[(i + 1) % fields.len()];
+                }
+                K::Down(_) | K::Up(_) => {
+                    // Off the list these move the cursor. The generator only
+                    // presses them on the list, alone.
+                    if v.focus != Field::Zones && v.focus != Field::Ship {
+                        let i = fields.iter().position(|f| *f == v.focus).unwrap_or(0);
+                        let n = fields.len();
+                        v.focus = if matches!(k, K::Down(_)) {
+                            fields[(i + 1) % n]
+                        } else {
+                            fields[(i + n - 1) % n]
+                        };
+                    }
+                }
+                K::Esc => break,
+            }
+        }
+        self.new_choice();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The world: the real parts, wired as `App::frame` wires them.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Viol {
+    class: String,
+    msg: String,
+}
+
+fn viol<T>(class: impl Into<String>, msg: impl Into<String>) -> Result<T, Viol> {
+    Err(Viol {
+        class: class.into(),
+        msg: msg.into(),
+    })
+}
+
+/// What a login carried, kept while the zone answers.
+#[derive(Clone, Debug)]
+struct Sent {
+    opts: ServerOptions,
+    acct: String,
+}
+
+struct Conn {
+    /// `None` for a straight-in start, which had no form.
+    sent: Option<Sent>,
+    prompt: Option<Prompt>,
+    prompt_seen: Option<Instant>,
+    guard: EnterGuard,
+    created: bool,
+    net: Option<Online>,
+}
+
+enum Scr {
+    Form,
+    Connecting(Box<Conn>),
+    Game {
+        /// `None` for a straight-in start: the form is made on the way back.
+        straight: Option<(usize, &'static str)>,
+    },
+}
+
+#[derive(Default, Clone, Debug)]
+struct Stats {
+    steps: u64,
+    form_frames: u64,
+    plays: u64,
+    connects: u64,
+    held_plays_sent: u64,
+    fills: u64,
+    refused_wrong: u64,
+    refused_other: u64,
+    accepted: u64,
+    saves: u64,
+    forgets: u64,
+    restarts: u64,
+    new_names_made: u64,
+    wire_logins: u64,
+}
+
+impl Stats {
+    fn add(&mut self, o: &Stats) {
+        self.steps += o.steps;
+        self.form_frames += o.form_frames;
+        self.plays += o.plays;
+        self.connects += o.connects;
+        self.held_plays_sent += o.held_plays_sent;
+        self.fills += o.fills;
+        self.refused_wrong += o.refused_wrong;
+        self.refused_other += o.refused_other;
+        self.accepted += o.accepted;
+        self.saves += o.saves;
+        self.forgets += o.forgets;
+        self.restarts += o.restarts;
+        self.new_names_made += o.new_names_made;
+        self.wire_logins += o.wire_logins;
+    }
+}
+
+static FILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct World {
+    login: Login,
+    recall: Recall,
+    browser: crate::game::zones::ZoneBrowser,
+    hold: Option<Hold>,
+    held_for_command_line: bool,
+    guard: EnterGuard,
+    vault: Vault,
+    vault_answer: Option<mpsc::Sender<Option<Arc<dyn PasswordStore>>>>,
+    store: Arc<Ctl>,
+    now: Instant,
+    scr: Scr,
+    enter_down: bool,
+    drawn: Vec<(usize, String)>,
+    file: PathBuf,
+    zones: Vec<String>,
+    m: Model,
+    stats: Stats,
+    wire: Option<Wire>,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // The store's one thread serves every case: nothing may be left at the gate.
+        self.store.set_gate(false);
+        quiesce(&self.store);
+        let _ = std::fs::remove_file(&self.file);
+    }
+}
+
+fn zone_info(address: &str) -> ZoneInfo {
+    ZoneInfo {
+        name: address.into(),
+        description: String::new(),
+        address: address.into(),
+        players: 0,
+        ping_ms: None,
+    }
+}
+
+fn stroke(k: K) -> Stroke {
+    match k {
+        K::Ch(' ') => Stroke::press(KeyCode::Space).typing(' '),
+        K::Ch(c) => Stroke::text(c),
+        K::ChRep(' ') => Stroke::press(KeyCode::Space).typing(' ').repeated(true),
+        K::ChRep(c) => Stroke::press(KeyCode::KeyX).typing(c).repeated(true),
+        K::Back(r) => Stroke::press(KeyCode::Backspace)
+            .typing('\u{8}')
+            .repeated(r),
+        K::Tab => Stroke::press(KeyCode::Tab).typing('\t'),
+        K::Down(r) => Stroke::press(KeyCode::ArrowDown).repeated(r),
+        K::Up(r) => Stroke::press(KeyCode::ArrowUp).repeated(r),
+        K::Esc => Stroke::press(KeyCode::Escape),
+    }
+}
+
+fn base_options() -> ServerOptions {
+    Login::default().into_base()
+}
+
+impl World {
+    fn new(setup: &Setup, wire: Option<Wire>) -> Self {
+        let dir = std::env::var_os("OSS_ADV_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let n = FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = dir.join(format!(
+            "oss-login-adversarial-{}-{n}.ini",
+            std::process::id()
+        ));
+        if let Some((server, name)) = &setup.file {
+            let _ = std::fs::write(&file, format!("server = {server}\nname = {name}\n"));
+        }
+        let store = Ctl::new(&setup.kept);
+        let now = Instant::now();
+        let mut browser = crate::game::zones::ZoneBrowser::open(&[]);
+        browser.zones = setup.zones.iter().map(|z| zone_info(z)).collect();
+        let mut w = Self {
+            login: Login::default(),
+            recall: Recall::default(),
+            browser,
+            hold: None,
+            held_for_command_line: false,
+            guard: EnterGuard::default(),
+            vault: Vault::None,
+            vault_answer: None,
+            store,
+            now,
+            scr: Scr::Form,
+            enter_down: false,
+            drawn: Vec::new(),
+            file,
+            zones: setup.zones.clone(),
+            m: Model {
+                name: String::new(),
+                server: String::new(),
+                pw: String::new(),
+                kind: Kind::Fresh,
+                player_for: None,
+                closed: BTreeSet::new(),
+                answers: BTreeMap::new(),
+                pending: None,
+                screen_since: now,
+                allowed_forgets: Vec::new(),
+                owed_forgets: Vec::new(),
+                unconfirmed_save: None,
+                framed_since_owed: false,
+                expect_save: VecDeque::new(),
+                refused: BTreeSet::new(),
+                log_seen: 0,
+            },
+            stats: Stats::default(),
+            wire,
+        };
+        w.start(setup.start);
+        w
+    }
+
+    fn dyn_store(&self) -> Arc<dyn PasswordStore> {
+        self.store.clone()
+    }
+
+    /// The program starts: `App::resumed`, `Mode::Login` (app.rs:633-672) or
+    /// `Mode::Zone`.
+    fn start(&mut self, start: Start) {
+        let vault_at = match start {
+            Start::Plain(v) | Start::CommandLine(v, ..) => v,
+            Start::Straight(..) => VaultAt::Ready,
+        };
+        self.vault_answer = None;
+        self.vault = match vault_at {
+            VaultAt::Ready => Vault::Ready(self.dyn_store()),
+            VaultAt::None => Vault::None,
+            VaultAt::Asking => {
+                let (tx, rx) = mpsc::channel();
+                self.vault_answer = Some(tx);
+                Vault::Asking(rx, Instant::now())
+            }
+        };
+        self.enter_down = false;
+        self.recall = Recall::default();
+        self.hold = None;
+        self.held_for_command_line = false;
+        self.browser.selected = 0;
+        self.drawn.clear();
+        self.guard = EnterGuard::new(self.now, false);
+        self.m.closed.clear();
+        self.m.player_for = None;
+        self.m.answers.clear();
+        self.m.pending = None;
+        self.m.screen_since = self.now;
+        self.m.allowed_forgets.clear();
+        self.m.unconfirmed_save = None;
+        match start {
+            Start::Plain(_) => {
+                self.login = Login::load(Some(&self.file), None, Box::new(base_options()));
+                self.scr = Scr::Form;
+            }
+            Start::CommandLine(_, zone, name) => {
+                let mut z = base_options();
+                z.server = self.zones[zone % self.zones.len()].clone();
+                z.name = name.into();
+                let z = Box::new(z);
+                self.login = Login::load(Some(&self.file), None, z.clone());
+                self.login.as_command_line(&z);
+                self.hold = Some(Hold::new(self.now, IfNone::Stay, self.login.account()));
+                self.held_for_command_line = true;
+                self.scr = Scr::Form;
+            }
+            Start::Straight(zone, name) => {
+                // Straight in with the command line's password: no form until
+                // the game is left. Taken here as let in.
+                self.login = Login::default();
+                self.scr = Scr::Game {
+                    straight: Some((zone, name)),
+                };
+            }
+        }
+        self.sync_model_to_form();
+        if matches!(start, Start::CommandLine(..)) {
+            self.m.pending = Some(Pending {
+                acct: self.m.acct(),
+                command_line: true,
+            });
+        }
+    }
+
+    /// A new form has been read from the file: the model takes what it shows.
+    fn sync_model_to_form(&mut self) {
+        self.m.name.clone_from(&self.login.name);
+        self.m.server.clone_from(&self.login.server);
+        self.m.pw.clone_from(&self.login.password);
+        self.m.kind = match (self.m.pw.is_empty(), self.m.acct()) {
+            (true, _) => Kind::Fresh,
+            (false, Some(a)) => Kind::Returned { acct: a },
+            (false, None) => Kind::Player,
+        };
+    }
+
+    fn on_form(&self) -> bool {
+        matches!(self.scr, Scr::Form)
+    }
+
+    // -- the store's record ------------------------------------------------
+
+    /// Reads what the store has done since last looked, and holds it to I4,
+    /// I5 and I8.
+    fn absorb(&mut self) -> Result<(), Viol> {
+        quiesce(&self.store);
+        let (ops, blocked): (Vec<Op>, bool) = {
+            let st = self.store.st();
+            (st.log[self.m.log_seen..].to_vec(), st.waiting > 0)
+        };
+        self.m.log_seen += ops.len();
+        for op in ops {
+            match op {
+                Op::Load { who, got } => {
+                    if let Ok(v) = got {
+                        self.m.answers.insert(who, v);
+                    }
+                }
+                Op::Save { who, password, ok } => {
+                    self.stats.saves += 1;
+                    // A save the store refused leaves the box holding what was
+                    // sent, not the saved password.
+                    if self.m.unconfirmed_save.as_ref() == Some(&who) {
+                        self.m.unconfirmed_save = None;
+                        if !ok && matches!(&self.m.kind, Kind::Saved { acct, .. } if *acct == who) {
+                            self.m.kind = Kind::Returned { acct: who.clone() };
+                        }
+                    }
+                    match self.m.expect_save.pop_front() {
+                        Some((w, p)) if w == who && p == password => {}
+                        other => {
+                            return viol(
+                                "I5",
+                                format!(
+                                    "a password was saved for {who} ({:?}) that no accepted, \
+                                     checked login with Remember ticked accounts for (expected: \
+                                     {other:?})",
+                                    password
+                                ),
+                            );
+                        }
+                    }
+                }
+                Op::Forget { who, .. } => {
+                    self.stats.forgets += 1;
+                    self.m.answers.remove(&who);
+                    if let Some(i) = self.m.owed_forgets.iter().position(|w| *w == who) {
+                        self.m.owed_forgets.remove(i);
+                    } else if let Some(i) = self.m.allowed_forgets.iter().position(|w| *w == who) {
+                        self.m.allowed_forgets.remove(i);
+                    } else {
+                        return viol(
+                            "I8",
+                            format!(
+                                "the saved password for {who} was deleted, and neither an untick \
+                                 nor a refusal of it as wrong asked for that"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        if !blocked {
+            if let Some((w, _)) = self.m.expect_save.front() {
+                return viol(
+                    "L2",
+                    format!("Remember was ticked and the zone let {w} in, but nothing was saved"),
+                );
+            }
+            if self.on_form()
+                && self.m.framed_since_owed
+                && self.vault.store().is_some()
+                && let Some(w) = self.m.owed_forgets.first()
+            {
+                return viol(
+                    "I4",
+                    format!(
+                        "the saved password for {w} was refused as wrong, untouched, by the zone \
+                         picked, and was not deleted"
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // -- the form ------------------------------------------------------------
+
+    fn form_frame(
+        &mut self,
+        keys: &[K],
+        enter: Option<Ent>,
+        click: Option<Click>,
+        no_socket: bool,
+    ) -> Result<(), Viol> {
+        self.stats.form_frames += 1;
+        let mut strokes: Vec<Stroke> = keys.iter().map(|k| stroke(*k)).collect();
+        let mut enter_pressed = false;
+        match enter {
+            Some(Ent::Tap | Ent::Hold) if !self.enter_down => {
+                strokes.push(Stroke::press(KeyCode::Enter).typing('\r'));
+                self.enter_down = true;
+                enter_pressed = true;
+            }
+            Some(_) => strokes.push(Stroke::press(KeyCode::Enter).typing('\r').repeated(true)),
+            None => {}
+        }
+        let enter_held = self.enter_down;
+
+        // What the player sees before the frame.
+        let was_focus = self.login.focused();
+        let was_remember = self.login.remember;
+        // app.rs:941: the Remember line appears once the store says it is there.
+        self.vault.poll();
+        let vault = self.vault.store().is_some();
+        let mut vis = Vis {
+            focus: if !vault && was_focus == Field::Remember {
+                Field::Password
+            } else {
+                was_focus
+            },
+            selected: self.browser.selected,
+            toggled: false,
+        };
+
+        // The model's frame, with and without the store filling the box first.
+        self.m.follow();
+        let seen = Seen {
+            vault,
+            zones: &self.zones,
+            drawn: &self.drawn,
+        };
+        let mut plain = self.m.clone();
+        let mut plain_vis = vis;
+        plain.apply(&mut plain_vis, &seen, keys, click);
+        let filled = self.m.may_fill(vault).map(|saved| {
+            let mut m = self.m.clone();
+            m.fill(&saved);
+            let mut v = vis;
+            m.apply(&mut v, &seen, keys, click);
+            (m, v)
+        });
+
+        // The real frame.
+        let spot = match click {
+            Some(Click::Play) => Some(Spot::Play),
+            Some(Click::Field(f)) => Some(Spot::Field(f)),
+            Some(Click::Zone(row)) => Some(Spot::Zone(row)),
+            Some(Click::Ship) => Some(Spot::Spectate),
+            Some(Click::Sandbox) => Some(Spot::Sandbox),
+            Some(Click::Nothing) | None => None,
+        };
+        let (choice, from_command_line) = form_frame(
+            FormParts {
+                login: &mut self.login,
+                recall: &mut self.recall,
+                browser: &mut self.browser,
+                hold: &mut self.hold,
+                held_for_command_line: &mut self.held_for_command_line,
+                guard: &mut self.guard,
+            },
+            &self.vault,
+            FormInput {
+                strokes: &strokes,
+                shift: false,
+                clicked: click.is_some(),
+                pointed: spot,
+                drawn_zones: &self.drawn,
+                enter_held,
+                now: self.now,
+            },
+        );
+        if enter == Some(Ent::Tap) {
+            self.enter_down = false;
+        }
+
+        // Which of the two the real frame was. An untouched password for a
+        // name and zone the keys have just changed leaves at Play, or at the
+        // start of the next frame: either is right for this one.
+        let matches = |m: &Model| {
+            let mut after = m.clone();
+            after.follow();
+            self.login.password == m.pw || self.login.password == after.pw
+        };
+        let ticked_by_itself = self.login.remember && !was_remember && !plain_vis.toggled;
+        let was_filled;
+        match filled {
+            Some((m, v)) if matches(&m) && (!matches(&plain) || ticked_by_itself) => {
+                self.m = m;
+                vis = v;
+                was_filled = true;
+                self.stats.fills += 1;
+            }
+            _ if matches(&plain) => {
+                self.m = plain;
+                vis = plain_vis;
+                was_filled = false;
+            }
+            other => {
+                let also = other
+                    .map(|(m, _)| format!(", or {:?} had the store filled it first", m.pw))
+                    .unwrap_or_default();
+                return viol(
+                    "BOX",
+                    format!(
+                        "the password box holds {:?}; the keys pressed and the rules say {:?}{also}                          (name {:?}, zone {:?})",
+                        self.login.password, plain.pw, self.login.name, self.login.server
+                    ),
+                );
+            }
+        }
+        if self.login.password != self.m.pw {
+            self.m.follow();
+        }
+        if self.login.name != self.m.name || self.login.server != self.m.server {
+            return viol(
+                "MODEL",
+                format!(
+                    "name/zone differ from the model: form {:?} {:?}, model {:?} {:?}",
+                    self.login.name, self.login.server, self.m.name, self.m.server
+                ),
+            );
+        }
+        if self.login.remember && !was_remember && !vis.toggled && !was_filled {
+            return viol(
+                "TICK",
+                "Remember became ticked with no click or Space on it and no saved password filled in",
+            );
+        }
+
+        // A waiting Play gives way to the player's next key or click, and to
+        // a change of name or zone.
+        let since = self.now.duration_since(self.m.screen_since);
+        let takes_back = click.is_some()
+            || keys.iter().any(|k| match k {
+                K::Ch(_) | K::ChRep(_) | K::Back(_) | K::Tab | K::Esc => true,
+                K::Down(r) | K::Up(r) => !r,
+            })
+            || (enter_pressed && since >= ANSWER_WAIT);
+        if takes_back {
+            self.m.pending = None;
+        }
+        if self
+            .m
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.acct != self.m.acct())
+        {
+            self.m.pending = None;
+        }
+
+        // Whether the player asked for a login in this frame.
+        let asked = (enter_pressed || click == Some(Click::Play)) && since >= ANSWER_WAIT;
+        if asked {
+            self.stats.plays += 1;
+        }
+        let quit = matches!(choice, Some(Choice::Quit));
+        let sandbox = matches!(choice, Some(Choice::Sandbox));
+        match choice {
+            Some(Choice::Connect(o)) => {
+                self.stats.connects += 1;
+                let waited = !asked;
+                if waited {
+                    match &self.m.pending {
+                        Some(p) => {
+                            if !matches!(self.m.kind, Kind::Saved { .. }) {
+                                return viol(
+                                    "I1",
+                                    format!(
+                                        "a Play that was waiting for the saved password went with \
+                                         something else in the box ({:?}); command line: {}",
+                                        self.m.kind, p.command_line
+                                    ),
+                                );
+                            }
+                            self.stats.held_plays_sent += 1;
+                        }
+                        None => {
+                            return viol(
+                                "I1",
+                                format!(
+                                    "a login was made {} ms after the screen appeared with no \
+                                     Enter or click on Play for it (enter pressed: {enter_pressed}, \
+                                     click: {click:?})",
+                                    since.as_millis()
+                                ),
+                            );
+                        }
+                    }
+                }
+                // A Play is made from the form as it stands: an untouched
+                // password for another name and zone has left by now.
+                self.m.follow();
+                self.check_sent(&o)?;
+                self.m.pending = None;
+                // app.rs:1013-1019: the form is kept as the last choice.
+                if !from_command_line {
+                    self.login.save(&self.file);
+                }
+                self.connect(*o, no_socket);
+            }
+            _ => {
+                // L1: a click on Play with everything in place must send.
+                let mut at_play = self.m.clone();
+                at_play.follow();
+                if click == Some(Click::Play)
+                    && since >= ANSWER_WAIT
+                    && at_play.sendable()
+                    && !quit
+                    && !sandbox
+                {
+                    return viol(
+                        "L1",
+                        format!(
+                            "Play was clicked with a name, a zone and a password in the box, and \
+                             nothing was sent; the form says {:?}",
+                            self.login.error
+                        ),
+                    );
+                }
+                if asked && at_play.pw.is_empty() {
+                    self.m.pending = Some(Pending {
+                        acct: self.m.acct(),
+                        command_line: false,
+                    });
+                }
+            }
+        }
+        self.m.framed_since_owed = true;
+        // The screen is drawn: the rows a later click will be measured against.
+        self.drawn = (self.browser.zones.iter().enumerate())
+            .map(|(i, z)| (i, z.address.clone()))
+            .collect();
+        self.absorb()?;
+        if quit {
+            // Esc on the form: the program ends, and is started again.
+            self.kill(Start::Plain(VaultAt::Ready))?;
+        } else if sandbox {
+            // app.rs:997-1011: the form is kept for the way back.
+            self.scr = Scr::Game { straight: None };
+        }
+        Ok(())
+    }
+
+    /// I2 and I3, on what a Play is about to send.
+    fn check_sent(&mut self, o: &ServerOptions) -> Result<(), Viol> {
+        if o.password != self.m.pw {
+            return viol(
+                "I2",
+                format!(
+                    "the login carries {:?}, and the box, by the keys pressed and the rules, \
+                     holds {:?} ({:?})",
+                    o.password, self.m.pw, self.m.kind
+                ),
+            );
+        }
+        if o.password.is_empty() || o.password.starts_with('\0') {
+            return viol("I2", "the login carries an empty or NUL-led password");
+        }
+        if o.password.chars().count() > BOX_MAX {
+            return viol(
+                "I2",
+                "the login carries more than 31 characters of password",
+            );
+        }
+        if o.name != self.m.name.trim() || o.server != self.m.server.trim() {
+            return viol(
+                "I2",
+                format!(
+                    "the login goes as {:?} to {:?}; the form shows {:?} and {:?}",
+                    o.name, o.server, self.m.name, self.m.server
+                ),
+            );
+        }
+        let a = entry(&o.name, &o.server);
+        if let Kind::Saved { acct, .. } | Kind::Returned { acct } = &self.m.kind
+            && *acct != a
+        {
+            return viol(
+                "I2",
+                format!("a password put in the box for {acct} goes to {a}"),
+            );
+        }
+        if self.m.kind != Kind::Player
+            && let Some(r) = self
+                .m
+                .refused
+                .iter()
+                .find(|r| r.acct == a && r.password == o.password)
+        {
+            return viol(
+                format!(
+                    "I3/{}{}",
+                    if r.saved_untouched {
+                        "saved-untouched"
+                    } else {
+                        "typed"
+                    },
+                    if r.redirected { "/redirected" } else { "" }
+                ),
+                format!(
+                    "{:?} was refused as wrong for {a} and is sent again without the player \
+                     typing it ({:?})",
+                    o.password, self.m.kind
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// The `Choice::Connect` arm (app.rs:1012-1055).
+    fn connect(&mut self, o: ServerOptions, no_socket: bool) {
+        let a = entry(&o.name, &o.server);
+        let net = if no_socket {
+            Err("no socket".to_string())
+        } else if let Some(wire) = self.wire.as_mut() {
+            if wire.addresses().contains(&o.server) {
+                // A new connection: the zones start it with nothing heard.
+                wire.reset();
+                self.stats.wire_logins += 1;
+                // The automatic order offers OpenSec first and waits a second
+                // and a half for these zones, which only speak VIE, before
+                // falling back. One login in twelve goes that way; the rest
+                // ask for VIE by name, which changes the handshake and not
+                // the login.
+                let supplied = Supplied::default();
+                let mut direct = o.clone();
+                if !self.stats.wire_logins.is_multiple_of(12)
+                    && let Ok(vie) =
+                        oss_session::security::SecurityMode::parse("vie", &supplied.mechanisms)
+                {
+                    direct.security = vie;
+                }
+                Online::connect(&direct, (800, 600), &supplied).map(Some)
+            } else {
+                // Never to an address this harness did not bind.
+                Err("not a zone of this test".to_string())
+            }
+        } else {
+            Ok(None)
+        };
+        match net {
+            Ok(net) => {
+                self.scr = Scr::Connecting(Box::new(Conn {
+                    sent: Some(Sent { opts: o, acct: a }),
+                    prompt: None,
+                    prompt_seen: None,
+                    guard: EnterGuard::default(),
+                    created: false,
+                    net,
+                }));
+            }
+            Err(e) => {
+                self.login.error = Some(e);
+                self.login.came_back(false, true);
+                if !self.m.pw.is_empty() && !matches!(self.m.kind, Kind::Saved { .. }) {
+                    self.m.kind = Kind::Returned { acct: a };
+                }
+            }
+        }
+    }
+
+    /// The form comes back: app.rs:1128-1162 from the connecting screen,
+    /// `back_to_front_end` (app.rs:480-526) from the game.
+    fn back(&mut self, ended: LoginEnd, from_game: bool) -> Result<(), Viol> {
+        if from_game {
+            self.login.error = None;
+        }
+        self.recall = back_on_the_form(&mut self.login, ended, &self.vault);
+        self.hold = None;
+        self.held_for_command_line = false;
+        self.guard = EnterGuard::new(self.now, self.enter_down);
+        self.drawn.clear();
+        if from_game {
+            // `self.input.clear()`
+            self.enter_down = false;
+        }
+        self.scr = Scr::Form;
+
+        let a = self.m.acct();
+        if ended.refused == Some(WRONG) {
+            self.stats.refused_wrong += 1;
+            if let Some(a) = &a {
+                self.m.closed.insert(a.clone());
+                // The saved password, untouched: whole, or cut to what a
+                // login carries.
+                let saved_untouched = matches!(&self.m.kind, Kind::Saved { acct, .. } if acct == a);
+                self.m.refused.insert(Refusal {
+                    acct: a.clone(),
+                    password: self.m.pw.clone(),
+                    redirected: ended.redirected,
+                    saved_untouched,
+                });
+                // What the store holds for the account, as much of it as a
+                // login carries, is what was refused -- now, or once a save
+                // still on its way has been made.
+                let same = |s: &String| s.chars().take(BOX_MAX).eq(self.m.pw.chars());
+                let refused_is_saved = !self.m.pw.is_empty()
+                    && (self.store.st().kept.get(a).is_some_and(same)
+                        || self.m.expect_save.iter().any(|(w, s)| w == a && same(s)));
+                if !ended.redirected {
+                    if saved_untouched && self.m.unconfirmed_save.as_ref() != Some(a) {
+                        self.m.owed_forgets.push(a.clone());
+                        self.m.framed_since_owed = false;
+                    } else if saved_untouched || refused_is_saved {
+                        // Deleted if the store holds what was refused when
+                        // it gets to it: a save still on its way, or a typed
+                        // password equal to the saved one.
+                        self.m.allowed_forgets.push(a.clone());
+                    }
+                }
+            }
+            self.m.pw.clear();
+            self.m.kind = Kind::Fresh;
+        } else {
+            if ended.refused.is_some() {
+                self.stats.refused_other += 1;
+            }
+            if !self.m.pw.is_empty()
+                && !matches!(self.m.kind, Kind::Saved { .. })
+                && let Some(a) = &a
+            {
+                self.m.kind = Kind::Returned { acct: a.clone() };
+            }
+        }
+        self.m.answers.clear();
+        self.m.pending = None;
+        self.m.screen_since = self.now;
+        if self.login.password != self.m.pw {
+            return viol(
+                "BOX",
+                format!(
+                    "the form came back with {:?} in the box; the rules say {:?}",
+                    self.login.password, self.m.pw
+                ),
+            );
+        }
+        self.absorb()
+    }
+
+    // -- the connecting screen -------------------------------------------------
+
+    /// One frame of the connecting screen (app.rs:1060-1127): the question
+    /// over it, or Esc.
+    fn connecting_frame(&mut self, keys: &[K], enter: Option<Ent>) -> Result<(), Viol> {
+        let mut strokes: Vec<Stroke> = keys.iter().map(|k| stroke(*k)).collect();
+        let mut enter_pressed = false;
+        match enter {
+            Some(Ent::Tap | Ent::Hold) if !self.enter_down => {
+                strokes.push(Stroke::press(KeyCode::Enter).typing('\r'));
+                self.enter_down = true;
+                enter_pressed = true;
+            }
+            Some(_) => strokes.push(Stroke::press(KeyCode::Enter).typing('\r').repeated(true)),
+            None => {}
+        }
+        let now = self.now;
+        let enter_held = self.enter_down;
+        let Scr::Connecting(conn) = &mut self.scr else {
+            return Ok(());
+        };
+        let strokes = conn.guard.filter(&strokes, enter_held, now);
+        let mut give_up = None;
+        let mut create = false;
+        if let Some(prompt) = conn.prompt.as_mut() {
+            let first = conn.prompt_seen.is_none();
+            let seen = *conn.prompt_seen.get_or_insert(now);
+            match prompt.input(&strokes, false, now) {
+                Some(Answer::Create) => {
+                    let said_yes = enter_pressed
+                        || keys
+                            .iter()
+                            .any(|k| matches!(k, K::Ch(c) if c.eq_ignore_ascii_case(&'y')));
+                    if first || now.duration_since(seen) < ANSWER_WAIT || !said_yes {
+                        return viol(
+                            "I1/create",
+                            format!(
+                                "the name was created {} ms after the question appeared, yes \
+                                 pressed: {said_yes}",
+                                now.duration_since(seen).as_millis()
+                            ),
+                        );
+                    }
+                    create = true;
+                }
+                Some(Answer::Cancel) => give_up = Some("No account was created.".to_string()),
+                Some(Answer::Disconnect) => {
+                    give_up = Some("Disconnected from the zone.".to_string());
+                }
+                Some(Answer::Send(_)) | None => {}
+            }
+        } else if strokes
+            .iter()
+            .any(|s| s.first_press() == Some(KeyCode::Escape))
+        {
+            give_up = Some("Cancelled".to_string());
+        }
+        if enter == Some(Ent::Tap) {
+            self.enter_down = false;
+        }
+        if create {
+            conn.prompt = None;
+            conn.created = true;
+            self.stats.new_names_made += 1;
+            if let Some(net) = conn.net.as_mut() {
+                net.create_account();
+            }
+            return Ok(());
+        }
+        if let Some(why) = give_up {
+            return self.leave_connecting(Some(why), None);
+        }
+        Ok(())
+    }
+
+    /// Back to the form from the connecting screen, or out of the program
+    /// when there was no form (app.rs:1118-1170).
+    fn leave_connecting(
+        &mut self,
+        give_up: Option<String>,
+        failed: Option<(String, LoginEnd)>,
+    ) -> Result<(), Viol> {
+        let Scr::Connecting(conn) = std::mem::replace(&mut self.scr, Scr::Form) else {
+            return Ok(());
+        };
+        let mut conn = *conn;
+        let (error, mut ended) = match failed {
+            Some((e, ended)) => (Some(e), ended),
+            None => (None, LoginEnd::default()),
+        };
+        if let Some(net) = conn.net.as_mut() {
+            if error.is_none() {
+                net.disconnect();
+            }
+            ended = net.login_end();
+        }
+        match conn.sent {
+            Some(_) => {
+                self.login.error = error.or(give_up);
+                self.back(ended, false)
+            }
+            None => self.kill(Start::Plain(VaultAt::Ready)),
+        }
+    }
+
+    /// The zone answers the login.
+    fn zone(&mut self, ev: ZoneEv) -> Result<(), Viol> {
+        let Scr::Connecting(conn) = &mut self.scr else {
+            return Ok(());
+        };
+        if conn.prompt.is_some() {
+            return Ok(());
+        }
+        // Over the wire, the zone is told what to answer and the real
+        // connection is pumped until it has heard it.
+        let ev = if let Some(net) = conn.net.as_mut() {
+            let Some(sent) = conn.sent.clone() else {
+                return Ok(());
+            };
+            let wire = self.wire.as_mut().expect("a wire world");
+            let created = conn.created;
+            match wire.answer(net, &sent, ev, created)? {
+                Some(ev) => ev,
+                None => return Ok(()),
+            }
+        } else {
+            ev
+        };
+        let Scr::Connecting(conn) = &mut self.scr else {
+            return Ok(());
+        };
+        match ev {
+            ZoneEv::OfferNew if !conn.created => {
+                // app.rs:1064-1073
+                conn.prompt = Some(Prompt::new_account(None, None));
+                conn.prompt_seen = None;
+                conn.guard = EnterGuard::new(self.now, self.enter_down);
+                Ok(())
+            }
+            // A second "unknown name" is a refusal, not a loop.
+            ZoneEv::OfferNew => self.leave_connecting(
+                None,
+                Some((
+                    "refused".into(),
+                    LoginEnd {
+                        refused: Some(oss_proto::s2c::login_code::NEW_USER),
+                        redirected: false,
+                    },
+                )),
+            ),
+            ZoneEv::Refuse { code, redirected } => self.leave_connecting(
+                None,
+                Some((
+                    "The zone refused the login".into(),
+                    LoginEnd {
+                        refused: Some(code),
+                        redirected,
+                    },
+                )),
+            ),
+            ZoneEv::Timeout => {
+                self.leave_connecting(None, Some(("timed out".into(), LoginEnd::default())))
+            }
+            ZoneEv::Accept { code, caret, .. } => {
+                let Scr::Connecting(conn) = std::mem::replace(&mut self.scr, Scr::Form) else {
+                    return Ok(());
+                };
+                self.stats.accepted += 1;
+                let Some(sent) = conn.sent else {
+                    self.scr = Scr::Game { straight: None };
+                    return Ok(());
+                };
+                // app.rs:1174-1196
+                let shown = if caret {
+                    format!("^{}", sent.opts.name)
+                } else {
+                    sent.opts.name.clone()
+                };
+                let store = self.vault.store();
+                let vault = store.is_some();
+                let checked = code != NO_SCORES && !caret;
+                let ticked = self.login.remember;
+                entered(&mut self.login, store.as_ref(), Some(code), Some(&shown));
+                self.m.closed.remove(&sent.acct);
+                if checked {
+                    self.m
+                        .refused
+                        .retain(|r| !(r.acct == sent.acct && r.password == sent.opts.password));
+                }
+                if vault && checked && ticked {
+                    self.m
+                        .expect_save
+                        .push_back((sent.acct.clone(), sent.opts.password.clone()));
+                    self.m.kind = Kind::Saved {
+                        acct: sent.acct.clone(),
+                        exact: true,
+                    };
+                    self.m.unconfirmed_save = Some(sent.acct.clone());
+                }
+                self.scr = Scr::Game { straight: None };
+                self.absorb()
+            }
+        }
+    }
+
+    /// Leaving the game: `back_to_front_end` (app.rs:480-526).
+    fn leave_game(&mut self, refused: Option<u8>) -> Result<(), Viol> {
+        let Scr::Game { straight } = self.scr else {
+            return Ok(());
+        };
+        let ended = LoginEnd {
+            refused,
+            redirected: refused.is_some(),
+        };
+        if let Some((zone, name)) = straight {
+            // No form was passed through: one is made from the file and what
+            // the run was playing.
+            let mut z = base_options();
+            z.server = self.zones[zone % self.zones.len()].clone();
+            z.name = name.into();
+            z.password = "CmdLine7".into();
+            self.login = Login::load(Some(&self.file), None, Box::new(z));
+            self.sync_model_to_form();
+            // Given on the command line for this run: the player's own try.
+            if let Some(a) = self.m.acct() {
+                self.m.refused.retain(|r| r.acct != a);
+            }
+        }
+        self.back(ended, true)
+    }
+
+    /// The window is closed and the program started again, with the same store.
+    fn kill(&mut self, start: Start) -> Result<(), Viol> {
+        self.stats.restarts += 1;
+        if let Scr::Connecting(conn) = &mut self.scr
+            && let Some(net) = conn.net.as_mut()
+        {
+            net.disconnect();
+        }
+        // `remember::finish_pending` at exit: here every job asked for is
+        // let finish, which is the kindest reading of a two-second wait.
+        self.store.set_gate(false);
+        self.absorb()?;
+        if let Some(w) = self.m.owed_forgets.first() {
+            return viol(
+                "I4/quit",
+                format!(
+                    "the saved password for {w} was refused as wrong and the program closed \
+                     before it was deleted: it is still in the store for the next start"
+                ),
+            );
+        }
+        self.m.expect_save.clear();
+        self.start(start);
+        Ok(())
+    }
+
+    fn step(&mut self, ev: &Ev) -> Result<(), Viol> {
+        self.stats.steps += 1;
+        match ev {
+            Ev::Frame {
+                dt,
+                keys,
+                enter,
+                click,
+                no_socket,
+            } => {
+                self.now += Duration::from_millis(u64::from(*dt));
+                match self.scr {
+                    Scr::Form => self.form_frame(keys, *enter, *click, *no_socket),
+                    Scr::Connecting(_) => self.connecting_frame(keys, *enter),
+                    Scr::Game { .. } => {
+                        match enter {
+                            Some(Ent::Hold) => self.enter_down = true,
+                            Some(Ent::Tap) => self.enter_down = false,
+                            _ => {}
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            Ev::EnterUp => {
+                self.enter_down = false;
+                Ok(())
+            }
+            Ev::Wheel(rows) => {
+                if self.on_form() && !self.zones.is_empty() {
+                    // app.rs:803-812
+                    let was = self.browser.selected;
+                    self.browser.scroll_by(*rows);
+                    self.login.focus_zones();
+                    if let Some(z) = self.browser.zones.get(self.browser.selected) {
+                        self.login.server.clone_from(&z.address);
+                        self.login.error = None;
+                    }
+                    // The model: the row lit moves, and the Zone field follows.
+                    let last = self.zones.len() as i64 - 1;
+                    let at = (was as i64 + i64::from(*rows)).clamp(0, last) as usize;
+                    self.m.server.clone_from(&self.zones[at]);
+                    self.m.new_choice();
+                }
+                Ok(())
+            }
+            Ev::StoreGate(shut) => {
+                self.store.set_gate(*shut);
+                self.absorb()
+            }
+            Ev::StoreRelease => {
+                self.store.release_one();
+                self.absorb()
+            }
+            Ev::StoreFail(bits) => {
+                let mut st = self.store.st();
+                st.fail_load = bits & 1 != 0;
+                st.fail_save = bits & 2 != 0;
+                st.fail_forget = bits & 4 != 0;
+                Ok(())
+            }
+            Ev::VaultAnswer(yes) => {
+                if let Some(tx) = self.vault_answer.take() {
+                    let _ = tx.send(yes.then(|| self.dyn_store()));
+                }
+                Ok(())
+            }
+            Ev::Resort => {
+                self.browser.zones.reverse();
+                self.zones.reverse();
+                Ok(())
+            }
+            Ev::Zone(z) => self.zone(*z),
+            Ev::LeaveGame(refused) => self.leave_game(*refused),
+            Ev::Kill(start) => self.kill(*start),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The generator.
+// ---------------------------------------------------------------------------
+
+const NAMES: [&str; 4] = ["a", "ab", "b", "A"];
+const NAME_KEYS: [char; 5] = ['a', 'b', 'A', ' ', ':'];
+const ZONE_KEYS: [char; 4] = ['1', ':', 'z', ' '];
+/// `ő` has no Windows-1252 byte; `é` and `€` have one.
+const PASSWORD_KEYS: [char; 9] = [
+    'p', 'q', '*', ' ', '1', '\u{e9}', '\u{20ac}', '\u{151}', 'S',
+];
+const GAPS: [u32; 22] = [
+    1, 1, 16, 16, 16, 16, 16, 100, 399, 400, 401, 499, 500, 501, 749, 750, 751, 1000, 7999, 8000,
+    8001, 3000,
+];
+const REFUSALS: [u8; 9] = [0x02, 0x02, 0x02, 0x02, 0x0E, 0x04, 0x03, 0x0B, 0x13];
+
+fn gen_setup(rng: &mut Rng, zones: &[String], wire: bool) -> Setup {
+    let mut kept = Vec::new();
+    for name in ["a", "ab", "b"] {
+        for zone in zones {
+            if !rng.chance(55) {
+                continue;
+            }
+            let i = kept.len();
+            let saved = match rng.below(if wire { 14 } else { 18 }) {
+                0 => "p".to_string(),
+                1 => "pq".to_string(),
+                2 => "x".repeat(31),
+                3 => "x".repeat(32),
+                4 => "x".repeat(40),
+                5 => " leading".to_string(),
+                6 => "trail ".to_string(),
+                7 => "caf\u{e9}\u{20ac}".to_string(),
+                8 => "*".to_string(),
+                14 => String::new(),
+                15 => "\0nul".to_string(),
+                16 => "no\u{151}byte".to_string(),
+                17 => "mid\0nul".to_string(),
+                _ => format!("Saved{i}"),
+            };
+            kept.push((entry(name, zone), saved));
+        }
+    }
+    let vault = match rng.below(10) {
+        0 => VaultAt::None,
+        1 | 2 => VaultAt::Asking,
+        _ => VaultAt::Ready,
+    };
+    let start = if wire {
+        Start::Plain(VaultAt::Ready)
+    } else {
+        match rng.below(10) {
+            0 => Start::CommandLine(vault, rng.below(3), rng.pick(&NAMES)),
+            1 => Start::Straight(rng.below(3), rng.pick(&NAMES)),
+            _ => Start::Plain(vault),
+        }
+    };
+    let file = (wire || rng.chance(80)).then(|| {
+        (
+            zones[rng.below(zones.len())].clone(),
+            rng.pick(&NAMES).to_string(),
+        )
+    });
+    // More often than not the name and zone the form opens on have a saved
+    // password, as a returning player's do.
+    if let Some((zone, name)) = &file
+        && rng.chance(60)
+        && !kept.iter().any(|(who, _)| *who == entry(name, zone))
+    {
+        kept.push((entry(name, zone), format!("Saved{}", kept.len())));
+    }
+    Setup {
+        kept,
+        start,
+        file,
+        zones: zones.to_vec(),
+    }
+}
+
+fn gen_start(rng: &mut Rng, wire: bool) -> Start {
+    if wire {
+        return Start::Plain(VaultAt::Ready);
+    }
+    let vault = match rng.below(10) {
+        0 => VaultAt::None,
+        1 | 2 => VaultAt::Asking,
+        _ => VaultAt::Ready,
+    };
+    match rng.below(10) {
+        0 => Start::CommandLine(vault, rng.below(3), rng.pick(&NAMES)),
+        1 => Start::Straight(rng.below(3), rng.pick(&NAMES)),
+        _ => Start::Plain(vault),
+    }
+}
+
+fn gen_frame(rng: &mut Rng, w: &World, wire: bool) -> Ev {
+    let dt = rng.pick(&GAPS);
+    let mut click = None;
+    if rng.chance(28) {
+        click = Some(match rng.below(100) {
+            0..=34 => Click::Play,
+            35..=44 => Click::Field(Field::Name),
+            45..=62 => Click::Field(Field::Password),
+            63..=70 => Click::Field(Field::Remember),
+            71..=75 => Click::Field(if wire { Field::Password } else { Field::Server }),
+            76..=92 => Click::Zone(rng.below(3)),
+            93..=95 => Click::Nothing,
+            96..=97 => Click::Ship,
+            _ => Click::Sandbox,
+        });
+    }
+    let focus = match click {
+        Some(Click::Field(f)) => f,
+        Some(Click::Zone(_)) => Field::Zones,
+        Some(Click::Ship) => Field::Ship,
+        _ => w.login.focused(),
+    };
+    let mut keys = Vec::new();
+    let mut enter = None;
+    if click == Some(Click::Sandbox) {
+        // nothing more
+    } else if focus == Field::Zones {
+        for _ in 0..rng.below(3) {
+            let repeat = rng.chance(25);
+            keys.push(if rng.chance(60) {
+                K::Down(repeat)
+            } else {
+                K::Up(repeat)
+            });
+        }
+        // Tab away, alone, so the list is left as well as walked.
+        if keys.is_empty() && rng.chance(25) {
+            keys.push(K::Tab);
+        }
+    } else {
+        let alphabet: &[char] = match focus {
+            Field::Name => &NAME_KEYS,
+            Field::Server => &ZONE_KEYS,
+            _ => &PASSWORD_KEYS,
+        };
+        match rng.below(100) {
+            // A long run of one key: to the box's limit and past it.
+            0..=2 => {
+                let c = rng.pick(alphabet);
+                let n = rng.pick(&[30usize, 31, 32, 40]);
+                keys.extend(std::iter::repeat_n(K::Ch(c), n));
+            }
+            // Backspace held down.
+            3..=5 => {
+                keys.push(K::Back(false));
+                keys.extend(std::iter::repeat_n(K::Back(true), rng.below(40)));
+            }
+            _ => {
+                for _ in 0..rng.below(4) {
+                    keys.push(match rng.below(100) {
+                        0..=4 => K::ChRep(rng.pick(alphabet)),
+                        5..=59 => K::Ch(rng.pick(alphabet)),
+                        60..=79 => K::Back(rng.chance(20)),
+                        80..=94 => K::Tab,
+                        _ => K::Ch(' '),
+                    });
+                }
+            }
+        }
+        if click.is_none() && rng.chance(1) {
+            keys.push(K::Esc);
+        }
+    }
+    if keys.last() != Some(&K::Esc) && click != Some(Click::Sandbox) && rng.chance(30) {
+        enter = Some(match rng.below(10) {
+            0..=6 => Ent::Tap,
+            7..=8 => Ent::Hold,
+            _ => Ent::Repeat,
+        });
+    }
+    Ev::Frame {
+        dt,
+        keys,
+        enter,
+        click,
+        no_socket: !wire && rng.chance(4),
+    }
+}
+
+fn gen_event(rng: &mut Rng, w: &World, wire: bool) -> Ev {
+    match &w.scr {
+        Scr::Form => {
+            let waiting = w.store.waiting() > 0;
+            let idle = |rng: &mut Rng| Ev::Frame {
+                dt: rng.pick(&GAPS),
+                keys: Vec::new(),
+                enter: None,
+                click: None,
+                no_socket: false,
+            };
+            // A form that has only just appeared is often left alone for a
+            // moment, which is when the store looks up and fills the box.
+            // A Play is waiting for the store: the zone moves under it with
+            // no key going down, the store answers, time passes.
+            if w.m.pending.is_some() && rng.chance(45) {
+                return match rng.below(6) {
+                    0 => Ev::Wheel(if rng.chance(50) { 1 } else { -1 }),
+                    1 if w.login.focused() == Field::Zones => Ev::Frame {
+                        dt: rng.pick(&GAPS),
+                        keys: vec![if rng.chance(50) {
+                            K::Down(true)
+                        } else {
+                            K::Up(true)
+                        }],
+                        enter: rng.chance(30).then_some(Ent::Repeat),
+                        click: None,
+                        no_socket: false,
+                    },
+                    2 | 3 => Ev::StoreRelease,
+                    _ => idle(rng),
+                };
+            }
+            // A refusal has just come back: sometimes the window is closed on
+            // the spot, before the form has drawn once.
+            if !w.m.owed_forgets.is_empty() && !w.m.framed_since_owed && rng.chance(8) {
+                return Ev::Kill(gen_start(rng, wire));
+            }
+            let fresh = w.now.duration_since(w.m.screen_since) < Duration::from_millis(1500);
+            if fresh && rng.chance(45) {
+                return idle(rng);
+            }
+            // A saved password standing in the box draws the player to it:
+            // clear it, type over it, play it.
+            if matches!(w.m.kind, Kind::Saved { .. } | Kind::Returned { .. }) && rng.chance(25) {
+                let mut keys = Vec::new();
+                match rng.below(5) {
+                    0 => keys.push(K::Back(false)),
+                    1 => keys.push(K::Ch(rng.pick(&PASSWORD_KEYS))),
+                    2 => {
+                        keys.push(K::Back(false));
+                        keys.push(K::Ch(rng.pick(&PASSWORD_KEYS)));
+                    }
+                    _ => {}
+                }
+                return Ev::Frame {
+                    dt: rng.pick(&GAPS),
+                    keys,
+                    enter: rng.chance(40).then_some(Ent::Tap),
+                    click: Some(if rng.chance(70) {
+                        Click::Field(Field::Password)
+                    } else {
+                        Click::Play
+                    }),
+                    no_socket: false,
+                };
+            }
+            // A box the player has emptied is left standing, to see whether
+            // anything creeps back into it.
+            if w.m.kind == Kind::Player && w.m.pw.is_empty() && rng.chance(35) {
+                return if rng.chance(70) {
+                    idle(rng)
+                } else {
+                    Ev::Frame {
+                        dt: rng.pick(&GAPS),
+                        keys: Vec::new(),
+                        enter: rng.chance(60).then_some(Ent::Tap),
+                        click: rng.chance(50).then_some(Click::Play),
+                        no_socket: false,
+                    }
+                };
+            }
+            match rng.below(100) {
+                0..=2 => Ev::EnterUp,
+                3..=5 => Ev::StoreGate(rng.chance(65)),
+                6..=11 => Ev::StoreRelease,
+                12 => Ev::StoreFail(if rng.chance(40) {
+                    0
+                } else {
+                    rng.below(8) as u8
+                }),
+                13..=15 => Ev::VaultAnswer(rng.chance(85)),
+                16 if rng.chance(50) => Ev::Wheel(if rng.chance(50) { 1 } else { -1 }),
+                16 => Ev::Resort,
+                17 => Ev::Kill(gen_start(rng, wire)),
+                18..=30 => Ev::Frame {
+                    dt: rng.pick(&GAPS),
+                    keys: Vec::new(),
+                    enter: None,
+                    click: None,
+                    no_socket: false,
+                },
+                31..=36 if waiting => Ev::StoreRelease,
+                _ => gen_frame(rng, w, wire),
+            }
+        }
+        Scr::Connecting(conn) => {
+            if conn.prompt.is_some() {
+                return match rng.below(100) {
+                    0..=3 => Ev::Kill(gen_start(rng, wire)),
+                    4..=9 => Ev::EnterUp,
+                    _ => Ev::Frame {
+                        dt: rng.pick(&GAPS),
+                        keys: match rng.below(10) {
+                            0 => vec![K::ChRep('y')],
+                            1..=2 => vec![K::Ch('y')],
+                            3..=4 => vec![K::Ch('n')],
+                            5 => vec![K::Esc],
+                            6 => vec![K::Ch('p')],
+                            _ => Vec::new(),
+                        },
+                        enter: rng.chance(30).then(|| {
+                            *[Ent::Tap, Ent::Tap, Ent::Hold, Ent::Repeat]
+                                .get(rng.below(4))
+                                .expect("in range")
+                        }),
+                        click: None,
+                        no_socket: false,
+                    },
+                };
+            }
+            match rng.below(100) {
+                0..=1 => Ev::Kill(gen_start(rng, wire)),
+                2..=4 => Ev::EnterUp,
+                5..=14 => Ev::Frame {
+                    dt: rng.pick(&GAPS),
+                    keys: if rng.chance(30) {
+                        vec![K::Esc]
+                    } else {
+                        Vec::new()
+                    },
+                    enter: rng.chance(40).then_some(Ent::Repeat),
+                    click: None,
+                    no_socket: false,
+                },
+                15..=49 => Ev::Zone(ZoneEv::Refuse {
+                    code: rng.pick(&REFUSALS),
+                    redirected: !wire && rng.chance(15),
+                }),
+                50..=79 => Ev::Zone(ZoneEv::Accept {
+                    code: if rng.chance(15) { NO_SCORES } else { 0 },
+                    caret: !wire && rng.chance(10),
+                    redirected: !wire && rng.chance(15),
+                }),
+                80..=92 => Ev::Zone(ZoneEv::OfferNew),
+                _ => Ev::Zone(ZoneEv::Timeout),
+            }
+        }
+        Scr::Game { .. } => match rng.below(100) {
+            0..=2 => Ev::Kill(gen_start(rng, wire)),
+            3..=9 => Ev::Frame {
+                dt: rng.pick(&GAPS),
+                keys: Vec::new(),
+                enter: rng.chance(50).then_some(Ent::Hold),
+                click: None,
+                no_socket: false,
+            },
+            10..=24 if !wire => Ev::LeaveGame(Some(if rng.chance(70) { WRONG } else { 0x0E })),
+            _ => Ev::LeaveGame(None),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Running, shrinking, reporting.
+// ---------------------------------------------------------------------------
+
+fn replay(setup: &Setup, events: &[Ev], wire: bool) -> Result<Stats, (usize, Viol)> {
+    assert!(
+        !wire,
+        "a wire case is not replayed: its zones' addresses are its own"
+    );
+    let mut w = World::new(setup, None);
+    for (i, ev) in events.iter().enumerate() {
+        if let Err(v) = w.step(ev) {
+            return Err((i, v));
+        }
+    }
+    Ok(w.stats.clone())
+}
+
+fn fails_as(setup: &Setup, events: &[Ev], class: &str) -> bool {
+    matches!(replay(setup, events, false), Err((_, v)) if v.class == class)
+}
+
+/// The shortest sequence this can find that still breaks the same rule:
+/// whole runs of events are taken out, then single ones, then the parts of
+/// each frame, until nothing more can go.
+fn shrink(setup: &Setup, events: &[Ev], class: &str) -> (Setup, Vec<Ev>) {
+    let mut setup = setup.clone();
+    let mut evs = events.to_vec();
+    loop {
+        let before = (evs.clone(), setup.kept.len());
+        let mut chunk = evs.len().div_ceil(2).max(1);
+        loop {
+            let mut i = 0;
+            while i < evs.len() {
+                let end = (i + chunk).min(evs.len());
+                let mut trial = evs.clone();
+                trial.drain(i..end);
+                if fails_as(&setup, &trial, class) {
+                    evs = trial;
+                } else {
+                    i += chunk;
+                }
+            }
+            if chunk == 1 {
+                break;
+            }
+            chunk = chunk.div_ceil(2);
+        }
+        // Each frame made plainer.
+        for i in 0..evs.len() {
+            let Ev::Frame {
+                dt,
+                keys,
+                enter,
+                click,
+                no_socket,
+            } = evs[i].clone()
+            else {
+                continue;
+            };
+            let mut best = (dt, keys, enter, click, no_socket);
+            #[allow(clippy::type_complexity)]
+            let mut tries: Vec<(u32, Vec<K>, Option<Ent>, Option<Click>, bool)> = Vec::new();
+            for shorter in [1u32, 16, 400, 500, 750] {
+                if shorter < best.0 {
+                    tries.push((shorter, best.1.clone(), best.2, best.3, best.4));
+                }
+            }
+            tries.push((best.0, best.1.clone(), None, best.3, best.4));
+            tries.push((best.0, best.1.clone(), best.2, None, best.4));
+            tries.push((best.0, best.1.clone(), best.2, best.3, false));
+            if best.2 == Some(Ent::Hold) {
+                tries.push((best.0, best.1.clone(), Some(Ent::Tap), best.3, best.4));
+            }
+            for t in tries {
+                let mut trial = evs.clone();
+                trial[i] = Ev::Frame {
+                    dt: t.0,
+                    keys: t.1.clone(),
+                    enter: t.2,
+                    click: t.3,
+                    no_socket: t.4,
+                };
+                if fails_as(&setup, &trial, class) {
+                    evs = trial;
+                    best = t;
+                }
+            }
+            let mut k = 0;
+            while k < best.1.len() {
+                let mut keys = best.1.clone();
+                keys.remove(k);
+                let mut trial = evs.clone();
+                trial[i] = Ev::Frame {
+                    dt: best.0,
+                    keys: keys.clone(),
+                    enter: best.2,
+                    click: best.3,
+                    no_socket: best.4,
+                };
+                if fails_as(&setup, &trial, class) {
+                    evs = trial;
+                    best.1 = keys;
+                } else {
+                    k += 1;
+                }
+            }
+        }
+        // The store emptier, the start plainer.
+        let mut k = 0;
+        while k < setup.kept.len() {
+            let mut trial = setup.clone();
+            trial.kept.remove(k);
+            if fails_as(&trial, &evs, class) {
+                setup = trial;
+            } else {
+                k += 1;
+            }
+        }
+        for plainer in [Start::Plain(VaultAt::Ready), Start::Plain(VaultAt::Asking)] {
+            if setup.start != plainer && setup.start != Start::Plain(VaultAt::Ready) {
+                let mut trial = setup.clone();
+                trial.start = plainer;
+                if fails_as(&trial, &evs, class) {
+                    setup = trial;
+                }
+            }
+        }
+        if before == (evs.clone(), setup.kept.len()) {
+            return (setup, evs);
+        }
+    }
+}
+
+fn describe(setup: &Setup, events: &[Ev], v: &Viol, seed: u64) -> String {
+    let mut out = format!("### {} (seed {seed})\n\n{}\n\n", v.class, v.msg);
+    out.push_str(&format!("Start: {:?}\n", setup.start));
+    match &setup.file {
+        Some((z, n)) => out.push_str(&format!("login.ini: name {n:?}, zone {z:?}\n")),
+        None => out.push_str("login.ini: none\n"),
+    }
+    out.push_str(&format!("Zone list: {:?}\n", setup.zones));
+    if setup.kept.is_empty() {
+        out.push_str("Store: empty\n");
+    }
+    for (who, saved) in &setup.kept {
+        out.push_str(&format!("Store: {who} -> {saved:?}\n"));
+    }
+    for (i, ev) in events.iter().enumerate() {
+        out.push_str(&format!("{:>3}. {ev}\n", i + 1));
+    }
+    out
+}
+
+/// Classes of counterexample known and passed over, so that the test says
+/// something about everything else. **Take a class out of this list when it
+/// is fixed or decided**, and the test then holds it. `OSS_ADV_STRICT=1`
+/// passes over nothing.
+///
+/// * `I3/saved-untouched/redirected`: a saved password refused as wrong by a
+///   server a redirect led to is kept by design -- only the zone picked can
+///   say its saved password is wrong -- and is offered again after a restart.
+const KNOWN: [&str; 1] = ["I3/saved-untouched/redirected"];
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn bulk_zones() -> Vec<String> {
+    vec!["z:1".into(), "z:11".into(), "y:1".into()]
+}
+
+/// One case: up to `len` generated events, stopped at the first violation.
+fn run_case(
+    seed: u64,
+    len: usize,
+    wire: bool,
+    zones: &[String],
+) -> (Setup, Vec<Ev>, Stats, Option<Viol>) {
+    let mut rng = Rng(seed);
+    // Over the wire, the zones on the list are the ones this case binds.
+    let bound = wire.then(|| Wire::bind(zones.len()).expect("three sockets on 127.0.0.1"));
+    let zones = bound
+        .as_ref()
+        .map_or_else(|| zones.to_vec(), Wire::addresses);
+    let setup = gen_setup(&mut rng, &zones, wire);
+    let mut w = World::new(&setup, bound);
+    let mut events = Vec::new();
+    let mut found = None;
+    for _ in 0..len {
+        let ev = gen_event(&mut rng, &w, wire);
+        events.push(ev.clone());
+        if let Err(v) = w.step(&ev) {
+            found = Some(v);
+            break;
+        }
+    }
+    (setup, events, w.stats.clone(), found)
+}
+
+/// The campaign: random cases until the step budget is spent. Every class of
+/// violation found is shrunk and reported once; the test fails if any was.
+#[test]
+fn login_adversarial_model() {
+    let budget = env_u64("OSS_ADV_STEPS", 30_000);
+    let first_seed = env_u64("OSS_ADV_SEED", 0x0B24_6000);
+    let case_len = env_u64("OSS_ADV_CASE", 250) as usize;
+    let mut skip: BTreeSet<String> = std::env::var("OSS_ADV_SKIP")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if std::env::var_os("OSS_ADV_STRICT").is_none() {
+        skip.extend(KNOWN.iter().map(|k| k.to_string()));
+    }
+    let zones = bulk_zones();
+    let mut total = Stats::default();
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    let mut skipped: BTreeMap<String, u64> = BTreeMap::new();
+    let mut cases = 0u64;
+    let mut seed = first_seed;
+    while total.steps < budget {
+        seed = seed.wrapping_add(1);
+        cases += 1;
+        let (setup, events, stats, v) = run_case(seed, case_len, false, &zones);
+        total.add(&stats);
+        let Some(v) = v else { continue };
+        if skip.contains(&v.class) {
+            *skipped.entry(v.class).or_default() += 1;
+            continue;
+        }
+        if found.contains_key(&v.class) {
+            *skipped.entry(v.class).or_default() += 1;
+            continue;
+        }
+        assert!(
+            fails_as(&setup, &events, &v.class),
+            "seed {seed}: {} did not reproduce on replay -- the harness is not deterministic",
+            v.class
+        );
+        let (small_setup, small) = shrink(&setup, &events, &v.class);
+        let last = match replay(&small_setup, &small, false) {
+            Err((_, last)) => last,
+            Ok(_) => v.clone(),
+        };
+        let text = describe(&small_setup, &small, &last, seed);
+        eprintln!("\nCOUNTEREXAMPLE\n{text}");
+        found.insert(v.class, text);
+    }
+    eprintln!(
+        "\nlogin_adversarial_model: {cases} cases from seed {first_seed:#x}, {total:?}\n\
+         passed over (already reported or OSS_ADV_SKIP): {skipped:?}"
+    );
+    if let Ok(path) = std::env::var("OSS_ADV_OUT") {
+        let mut text = format!(
+            "cases {cases}, first seed {first_seed:#x}, {total:?}\npassed over: {skipped:?}\n\n"
+        );
+        for t in found.values() {
+            text.push_str(t);
+            text.push('\n');
+        }
+        let _ = std::fs::write(path, text);
+    }
+    assert!(
+        found.is_empty(),
+        "{} class(es) of counterexample: {:?}",
+        found.len(),
+        found.keys().collect::<Vec<_>>()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The wire: real connections to zones bound here, counted at the zone.
+// ---------------------------------------------------------------------------
+
+/// A login as a zone received it.
+#[derive(Clone, Debug)]
+struct Heard {
+    name: Vec<u8>,
+    password: Vec<u8>,
+    new_user: bool,
+}
+
+/// A zone that answers a login with whatever it is told to, and keeps every
+/// login it hears, byte for byte.
+struct ScriptZone {
+    socket: std::net::UdpSocket,
+    net: oss_net::Server<std::net::SocketAddr>,
+    start: Instant,
+    heard: Vec<Heard>,
+    /// Logins not yet answered.
+    unanswered: VecDeque<std::net::SocketAddr>,
+}
+
+impl ScriptZone {
+    fn bind() -> Option<Self> {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
+        socket.set_nonblocking(true).ok()?;
+        let mut net = oss_net::Server::new(oss_net::Config::server());
+        net.add_acceptor(Box::new(oss_net::VieAcceptor::default()));
+        Some(Self {
+            socket,
+            net,
+            start: Instant::now(),
+            heard: Vec::new(),
+            unanswered: VecDeque::new(),
+        })
+    }
+
+    fn address(&self) -> String {
+        self.socket
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_default()
+    }
+
+    fn pump(&mut self) {
+        let mut buf = vec![0u8; 2048];
+        loop {
+            match self.socket.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    let now = self.start.elapsed().as_millis() as u64;
+                    self.net.handle_datagram(now, from, &buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        let now = self.start.elapsed().as_millis() as u64;
+        self.net.tick(now);
+        while let Some((from, ev)) = self.net.poll_event() {
+            if let oss_net::Event::Packet(p) = ev
+                && let Ok(oss_proto::C2SPacket::Login(l)) = oss_proto::C2SPacket::decode(&p)
+            {
+                self.heard.push(Heard {
+                    name: l.name.0.to_vec(),
+                    password: l.password.0.to_vec(),
+                    new_user: l.flags & 1 != 0,
+                });
+                self.unanswered.push_back(from);
+            }
+        }
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        while let Some((to, d)) = self.net.poll_transmit() {
+            let _ = self.socket.send_to(&d, to);
+        }
+    }
+
+    /// Answers the oldest unanswered login with `code`.
+    fn answer(&mut self, code: u8) -> bool {
+        use oss_proto::Packet;
+        let Some(to) = self.unanswered.pop_front() else {
+            return false;
+        };
+        let mut out = Vec::new();
+        oss_proto::s2c::LoginResponse {
+            code,
+            server_version: 134,
+            ..Default::default()
+        }
+        .encode(&mut out);
+        self.net.send(&to, &out, true);
+        self.flush();
+        true
+    }
+}
+
+struct Wire {
+    zones: Vec<ScriptZone>,
+}
+
+/// A fixed-width field up to its first NUL.
+fn to_nul(bytes: &[u8]) -> &[u8] {
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    &bytes[..end]
+}
+
+impl Wire {
+    fn bind(count: usize) -> Option<Self> {
+        let zones: Option<Vec<ScriptZone>> = (0..count).map(|_| ScriptZone::bind()).collect();
+        Some(Self { zones: zones? })
+    }
+
+    fn addresses(&self) -> Vec<String> {
+        self.zones.iter().map(ScriptZone::address).collect()
+    }
+
+    fn reset(&mut self) {
+        for z in &mut self.zones {
+            z.pump();
+            z.heard.clear();
+            z.unanswered.clear();
+        }
+    }
+
+    fn total_heard(&self) -> usize {
+        self.zones.iter().map(|z| z.heard.len()).sum()
+    }
+
+    /// Pumps the connection and every zone until `done`, or five seconds.
+    fn pump_until(&mut self, net: &mut Online, done: impl Fn(&Online, &Wire) -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            for z in &mut self.zones {
+                z.pump();
+            }
+            net.pump();
+            if done(net, self) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_micros(300));
+        }
+        false
+    }
+
+    /// The zone the login went to hears it, is held to I2 and I7, and answers
+    /// as `ev` says. Says what the real connection then made of it.
+    fn answer(
+        &mut self,
+        net: &mut Online,
+        sent: &Sent,
+        ev: ZoneEv,
+        created: bool,
+    ) -> Result<Option<ZoneEv>, Viol> {
+        let Some(at) = self.addresses().iter().position(|a| *a == sent.opts.server) else {
+            return viol(
+                "I2/wire",
+                format!(
+                    "a login went to {:?}, which is no zone on the list",
+                    sent.opts.server
+                ),
+            );
+        };
+        let want = 1 + usize::from(created);
+        if !self.pump_until(net, |_, w| w.zones[at].heard.len() >= want) {
+            return viol(
+                "WIRE",
+                format!(
+                    "the zone heard {} login(s) on this connection in five seconds, not {want}: {:?}",
+                    self.zones[at].heard.len(),
+                    net.error
+                ),
+            );
+        }
+        // A moment more, for anything that should not have come.
+        for _ in 0..3 {
+            for z in &mut self.zones {
+                z.pump();
+            }
+            net.pump();
+        }
+        if self.total_heard() != want {
+            return viol(
+                "I7",
+                format!(
+                    "one Play, and the zones heard {} logins (expected {want})",
+                    self.total_heard()
+                ),
+            );
+        }
+        let password = oss_session::windows_1252::encode(&sent.opts.password).unwrap_or_default();
+        let name = oss_session::windows_1252::encode(&sent.opts.name).unwrap_or_default();
+        for (i, heard) in self.zones[at].heard.iter().enumerate() {
+            if to_nul(&heard.password) != password.as_slice()
+                || heard.password.len() != 32
+                || password.is_empty()
+                || password.len() > 31
+            {
+                return viol(
+                    "I2/wire",
+                    format!(
+                        "the box held {:?}; the zone received the bytes {:?}",
+                        sent.opts.password,
+                        to_nul(&heard.password)
+                    ),
+                );
+            }
+            if to_nul(&heard.name) != name.as_slice() {
+                return viol(
+                    "I2/wire",
+                    format!(
+                        "the form named {:?}; the zone received {:?}",
+                        sent.opts.name,
+                        to_nul(&heard.name)
+                    ),
+                );
+            }
+            if heard.new_user != (i == 1) {
+                return viol(
+                    "I1/create",
+                    format!(
+                        "login {i} on the connection asked for a new name: {}",
+                        heard.new_user
+                    ),
+                );
+            }
+        }
+        let code = match ev {
+            ZoneEv::Refuse { code, .. } => code,
+            ZoneEv::Accept { code, .. } => code,
+            ZoneEv::OfferNew => oss_proto::s2c::login_code::NEW_USER,
+            // A real timeout takes too long to wait out: the zone stays silent
+            // and the harness ends the connection as a timeout would.
+            ZoneEv::Timeout => return Ok(Some(ZoneEv::Timeout)),
+        };
+        self.zones[at].answer(code);
+        let heard = self.pump_until(net, |n, _| {
+            n.error.is_some() || n.new_account.is_some() || n.session.admitted_with().is_some()
+        });
+        if !heard {
+            return viol(
+                "WIRE",
+                format!("the client never heard the zone's {code:#04x}"),
+            );
+        }
+        let made = if net.new_account.is_some() {
+            ZoneEv::OfferNew
+        } else if let Some(code) = net.session.admitted_with() {
+            ZoneEv::Accept {
+                code,
+                caret: false,
+                redirected: false,
+            }
+        } else {
+            let end = net.login_end();
+            match end.refused {
+                Some(code) => ZoneEv::Refuse {
+                    code,
+                    redirected: end.redirected,
+                },
+                None => ZoneEv::Timeout,
+            }
+        };
+        // The zones start the next Play with nothing heard.
+        if !matches!(made, ZoneEv::OfferNew) {
+            for z in &mut self.zones {
+                z.heard.clear();
+                z.unanswered.clear();
+            }
+        }
+        Ok(Some(made))
+    }
+}
+
+/// The same generator and the same model, with every login made over a real
+/// connection to a zone bound here: what the zone received is compared byte
+/// for byte with what was in the box, and counted.
+#[test]
+fn login_adversarial_wire() {
+    let budget = env_u64("OSS_ADV_WIRE_STEPS", 4_000);
+    let first_seed = env_u64("OSS_ADV_SEED", 0x0B24_6000) ^ 0x5157;
+    let mut total = Stats::default();
+    let mut cases = 0u64;
+    let mut seed = first_seed;
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    let like = bulk_zones();
+    while total.steps < budget {
+        seed = seed.wrapping_add(1);
+        cases += 1;
+        let (setup, events, stats, v) = run_case(seed, 200, true, &like);
+        total.add(&stats);
+        if let Some(v) = v
+            && !found.contains_key(&v.class)
+        {
+            // Not shrunk: the zones' addresses differ from run to run.
+            let text = describe(&setup, &events, &v, seed);
+            eprintln!("\nCOUNTEREXAMPLE (wire, not shrunk)\n{text}");
+            found.insert(v.class, text);
+        }
+    }
+    eprintln!("\nlogin_adversarial_wire: {cases} cases from seed {first_seed:#x}, {total:?}");
+    if let Ok(path) = std::env::var("OSS_ADV_OUT") {
+        let mut text = format!("wire: cases {cases}, first seed {first_seed:#x}, {total:?}\n\n");
+        for t in found.values() {
+            text.push_str(t);
+            text.push('\n');
+        }
+        let _ = std::fs::write(format!("{path}.wire"), text);
+    }
+    assert!(
+        found.is_empty(),
+        "{} class(es) of counterexample over the wire: {:?}",
+        found.len(),
+        found.keys().collect::<Vec<_>>()
+    );
+}
