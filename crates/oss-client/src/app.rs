@@ -2144,6 +2144,17 @@ fn form_frame(
     {
         match waiting.verdict(login, recall, vault, now) {
             remember::Verdict::Wait => {}
+            // The command line's Play does not send a saved password cut to
+            // fit the box by itself: the form has just said so, and the
+            // player decides. Enter sends it.
+            remember::Verdict::Play
+                if waiting.if_none == remember::IfNone::Stay && login.cut_in_box =>
+            {
+                log::info!("the saved password was cut to fit the box: waiting for Enter");
+                *hold = None;
+                *held_for_command_line = false;
+                login.focus_on(crate::game::login::Field::Password);
+            }
             remember::Verdict::Play => {
                 waited = true;
                 *hold = None;
@@ -2319,6 +2330,7 @@ fn entered(
             // later, it is deleted like one the store had filled in.
             if saving.is_some() {
                 login.saved_in_box = true;
+                login.cut_in_box = false;
             }
             saving
         }
@@ -3590,10 +3602,12 @@ mod saved_password_on_the_form {
         assert_eq!(f.login.server, B);
     }
 
-    /// A saved password longer than a login can send fills the box only as far
-    /// as a login sends it, and does not count as the saved one sent
-    /// untouched: refused, it is not deleted. The command line's password is
-    /// cut the same way.
+    /// A saved password longer than a login can send (an older build kept up
+    /// to 64 characters) fills the box only as far as a login sends it, and
+    /// the form says so. Refused as wrong by the zone picked, it is deleted:
+    /// this client can never send more of it than was just refused, so kept
+    /// it could only be offered again, one Enter from another wrong try. The
+    /// command line's password is cut the same way.
     #[test]
     fn a_saved_password_longer_than_a_login_sends() {
         let long = "x".repeat(40);
@@ -3603,13 +3617,28 @@ mod saved_password_on_the_form {
         f.until(|l| !l.password.is_empty());
         assert_eq!(f.login.password, "x".repeat(31), "as far as a login sends");
         assert!(!f.login.saved_in_box);
+        assert!(f.login.cut_in_box);
+        let said = f.login.error.clone().unwrap_or_default();
+        assert!(said.contains("longer"), "the form says so: {said:?}");
         assert_eq!(f.play(&[enter()]), (A.into(), "x".repeat(31)));
+        f.back(WRONG);
+        f.frame(&[]);
+        assert!(gone_from(&mem, &account("Pilot", A)), "deleted");
+
+        // Typed over, it is the player's: refused, the saved one is not
+        // what was tried, and stays.
+        mem.save(&account("Pilot", A), &long).expect("saved");
+        let mut f = Form::new(mem.clone());
+        f.until(|l| !l.password.is_empty());
+        f.type_text("other1");
+        assert!(!f.login.cut_in_box);
+        assert_eq!(f.play(&[enter()]), (A.into(), "other1".into()));
         f.back(WRONG);
         f.wait_frames(30);
         assert_eq!(
             mem.load(&account("Pilot", A)).expect("read").as_deref(),
             Some(long.as_str()),
-            "not deleted"
+            "typed over: kept"
         );
 
         let base = ServerOptions {
@@ -3618,6 +3647,50 @@ mod saved_password_on_the_form {
         };
         let l = Login::load(None, None, Box::new(base));
         assert_eq!(l.password, "y".repeat(31), "the command line's, cut too");
+    }
+
+    /// A zone and name on the command line with no password play by
+    /// themselves once the saved password is found -- but not a saved
+    /// password cut to fit the box: the form waits, says why, and the player
+    /// decides. Enter then sends it.
+    #[test]
+    fn the_command_line_does_not_play_a_cut_saved_password_by_itself() {
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&account("Pilot", A), &"x".repeat(40))
+            .expect("saved");
+        let mut f = Form::new(mem.clone());
+        f.login.focus_on(Field::Name);
+        f.hold = Some(remember::Hold::new(
+            f.now,
+            remember::IfNone::Stay,
+            f.login.account(),
+        ));
+        f.held = true;
+        f.wait_frames(60);
+        assert!(f.hold.is_none(), "answered");
+        assert!(!f.held);
+        assert_eq!(f.login.password, "x".repeat(31), "filled, not sent");
+        assert_eq!(f.login.focused(), Field::Password);
+        let said = f.login.error.clone().unwrap_or_default();
+        assert!(said.contains("longer"), "and says why: {said:?}");
+        assert_eq!(f.play(&[enter()]), (A.into(), "x".repeat(31)));
+
+        // The control: a saved password that fits plays by itself.
+        let (mut f, _) = Form::with_both();
+        f.hold = Some(remember::Hold::new(
+            f.now,
+            remember::IfNone::Stay,
+            f.login.account(),
+        ));
+        f.held = true;
+        let mut sent = None;
+        for _ in 0..300 {
+            if let Some(Choice::Connect(o)) = f.frame_and_wait(&[]) {
+                sent = Some(o.password);
+                break;
+            }
+        }
+        assert_eq!(sent.as_deref(), Some(SAVED));
     }
 
     /// Entering the game reopens the account to the store: a password typed

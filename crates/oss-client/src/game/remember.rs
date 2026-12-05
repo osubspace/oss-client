@@ -281,13 +281,21 @@ impl Recall {
         {
             if let Some(password) = saved {
                 // The box holds at most what a login can send. A saved password
-                // longer than that -- from an older build -- is not what goes
-                // out, so it does not count as the saved one sent untouched.
+                // longer than that -- from an older build, which kept up to 64
+                // characters -- is cut, and the form says so: the player may
+                // know it as something else, and only what fits will go.
                 let max = super::login::MAX_PASSWORD;
+                let cut = password.chars().count() > max;
                 login.password = password.chars().take(max).collect();
                 login.remember = true;
                 login.recalled = Some(who.clone());
-                login.saved_in_box = password.chars().count() <= max;
+                login.saved_in_box = !cut;
+                login.cut_in_box = cut;
+                if cut {
+                    login.error = Some(format!(
+                        "Your saved password is longer than a login can carry:                          only its first {max} characters will be sent"
+                    ));
+                }
                 self.filled_at = Some(now);
                 login.offered = Some(who.clone());
                 login.remember_for = Some(who);
@@ -355,6 +363,7 @@ impl Recall {
                 login.password.clear();
                 login.recalled = None;
                 login.saved_in_box = false;
+                login.cut_in_box = false;
                 true
             }
             _ => false,

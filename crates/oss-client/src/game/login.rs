@@ -152,6 +152,13 @@ pub struct Login {
     /// wrong -- changed in another client, say -- and kept, it would be offered
     /// again, one Enter from another wrong try.
     pub saved_in_box: bool,
+    /// The box holds the saved password for [`Login::recalled`]'s account,
+    /// untouched but cut to what a login carries: an older build kept up to 64
+    /// characters. This client can never send more of it than that, so a
+    /// wrong-password refusal of what it sent deletes it, as for
+    /// [`Login::saved_in_box`]; and the command line does not play it by
+    /// itself.
+    pub cut_in_box: bool,
     /// The account the form named when a key last went into the password box,
     /// Backspace included. While the form still names it, the box is the
     /// player's: the store never fills it, cleared or not, as SubSpace's box
@@ -195,6 +202,7 @@ impl fmt::Debug for Login {
             .field("closed", &self.closed)
             .field("remember_for", &self.remember_for)
             .field("saved_in_box", &self.saved_in_box)
+            .field("cut_in_box", &self.cut_in_box)
             .field("typed_for", &self.typed_for)
             .field("vault", &self.vault)
             .field("forget", &self.forget)
@@ -225,6 +233,7 @@ impl Default for Login {
             closed: Vec::new(),
             remember_for: None,
             saved_in_box: false,
+            cut_in_box: false,
             typed_for: None,
             vault: false,
             forget: None,
@@ -499,8 +508,8 @@ impl Login {
     /// * `typed` -- a key has gone into the box for this name and zone, or
     ///   it was typed before they were filled in.
     /// * `saved, shortened to fit the box` -- the saved one, longer than a
-    ///   login can carry (from an older build), so cut; not deleted on a
-    ///   refusal, since what was refused is not what was saved.
+    ///   login can carry (from an older build), so cut; deleted on a refusal
+    ///   like an untouched one.
     /// * `from the command line` -- given with `--password`, untouched.
     pub fn password_source(&self) -> &'static str {
         let who = self.account();
@@ -508,7 +517,7 @@ impl Login {
             "saved, untouched"
         } else if who.is_some() && self.typed_for == who {
             "typed"
-        } else if who.is_some() && self.recalled == who && self.offered == who {
+        } else if self.cut_in_box {
             "saved, shortened to fit the box"
         } else if who.is_some() && self.recalled == who {
             "from the command line"
@@ -542,7 +551,9 @@ impl Login {
     pub fn came_back(&mut self, wrong_password: bool, picked_zone: bool) {
         let who = self.account();
         if wrong_password {
-            let saved_in_box = std::mem::take(&mut self.saved_in_box);
+            // The saved password, untouched -- whole, or cut to fit the box.
+            let saved_in_box =
+                std::mem::take(&mut self.saved_in_box) | std::mem::take(&mut self.cut_in_box);
             if let Some(who) = &who {
                 if !self.closed.contains(who) {
                     self.closed.push(who.clone());
@@ -630,6 +641,7 @@ impl Login {
             if editing {
                 self.typed_for = self.account();
                 self.saved_in_box = false;
+                self.cut_in_box = false;
                 if self.recalled.take().is_some() {
                     self.password.clear();
                     if stroke.key == Some(KeyCode::Backspace) {
