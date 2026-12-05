@@ -48,8 +48,11 @@ Play online:
   --follow <name>           Spectate, following this player
   --attach <name>           Attach to this teammate as a turret once in play
   --record <file.ossr>      Record the visit to a replay file. The login's
-                            password is replaced with a marker, so a recording
-                            is safe to attach to a bug report
+                            password, the words after a chat command that can
+                            carry one (?password=, ?squadjoin=, ?passwd and
+                            the like) and the registration form are replaced
+                            with a marker. Chat and player names are kept, so
+                            read a recording before sharing it
 
 Watch a replay:
   --replay <file.ossr>      Play a recording back (spectating, following its player)
