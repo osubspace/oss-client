@@ -84,9 +84,10 @@ offer off entirely.
 
 The start-up screen has a **Remember** line under the password. It starts unticked. Tick it,
 and once the zone has accepted the password it is kept in your operating system's own
-password store: **Windows Credential Manager** on Windows, the **Keychain** on macOS. Each
-entry is filed under `Open SubSpace` as `name@zone:port`, so you can see it and delete it there
-with the tools you already have. Next time, the same name and zone fill the password in for
+password store: **Windows Credential Manager** on Windows, the **Keychain** on macOS. There is
+one entry for each name in each zone: Credential Manager lists it as
+`name@zone:port.Open SubSpace`, and the Keychain as `Open SubSpace` with the account
+`name@zone:port`, so you can see it and delete it there with the tools you already have. Next time, the same name and zone fill the password in for
 you. Untick the line to delete the saved password straight away. The password is never written
 to the settings file, `login.ini` or any file of the client's own, and never to a log.
 

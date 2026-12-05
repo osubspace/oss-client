@@ -6,7 +6,9 @@
 //! `login.ini`, not a file of our own -- and on a machine with none of those it
 //! is not stored at all, and the client offers no tickbox. Using the system's
 //! own vault means a player can always see and delete the entry with tools they
-//! already have: it is listed under the name [`SERVICE`].
+//! already have. There is one entry for each name in each zone ([`account`]):
+//! Windows Credential Manager lists it as `name@host:port.Open SubSpace`, and
+//! the macOS Keychain under [`SERVICE`], with `name@host:port` as its account.
 //!
 //! **What never happens:** a password is never logged, printed or put in an
 //! error message. Every type here that could hold one writes its own `Debug`.
@@ -21,8 +23,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-/// The name every entry is filed under in the system's vault, which is what a
-/// player looks for to find or delete it.
+/// The service every entry is filed under in the system's vault, which is what
+/// a player looks for to find or delete it. On Windows it ends the entry's
+/// name, `name@host:port.Open SubSpace`; in the macOS Keychain it is the
+/// entry's name, with `name@host:port` as its account.
 pub const SERVICE: &str = "Open SubSpace";
 
 /// Modules whose logging the client switches off, whatever the log level asks
