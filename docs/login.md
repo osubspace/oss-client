@@ -20,7 +20,8 @@ The client is built not to add wrong tries of its own:
   `--password` is refused. A zone counts an empty password as a wrong try.
 - It never sends a password the zone refused as wrong a second time by itself. The password
   box empties, and only what you type next is sent.
-- A saved password the zone refused as wrong is deleted, so it is not offered again.
+- A saved password the zone refused as wrong is deleted, so it is not offered again, at that
+  zone or any other.
 - After the form comes back from a refusal, Enter and a click on Play are ignored for a
   moment, so an Enter still held down, or pressed twice, does not send the same login again.
 
@@ -33,13 +34,13 @@ the connection on to.
 
 - **Typed in the box**: what you typed is sent.
 - **Saved**: with a name and a zone filled in and the password box empty, the client looks for
-  a password saved for that name and zone and puts it in the box, unless you have typed or
-  deleted in the box for that name and zone (below). Play pressed before it has been found
+  the password saved for that name and puts it in the box, unless you have typed or deleted
+  in the box for that name (below). Play pressed before it has been found
   waits for it, for a second or so, rather than sending nothing. If it cannot be read, the
   form says so and waits for you to type it.
 - **On the command line**: `--server` with `--password` goes straight in with that password.
-  `--server` with no `--password` uses the saved password for that name and zone, if there is
-  one, and plays by itself once it is found. With none saved, the start-up screen opens
+  `--server` with no `--password` uses the saved password for that name, if there is one,
+  and plays by itself once it is found, whichever zone it was saved at. With none saved, the start-up screen opens
   filled in and waits for you to type the password.
 
 The box holds at most **31 characters**, the most a login can carry: one byte for each
@@ -54,27 +55,41 @@ Only if you tick **Remember** under the password box, and only once the zone has
 login in. A mistyped password is never kept. A zone that lets you in without checking the
 password (one that keeps no scores, say) saves nothing.
 
-There is one saved password for each name in each zone. It is kept in your operating
+There is one saved password for each name, used for whichever zone you pick, as the original
+clients keep one. Names are matched without regard to capitals. It is kept in your operating
 system's own password store and nowhere else: never in the settings file, `login.ini` or a
 log. A machine with no password store has no Remember line.
+
+Zones on different account servers can know the same name with different passwords. The
+saved one is then sent to a zone that may not know it, which that zone counts as a wrong
+try. It costs only that one try: when the zone you picked refuses it as wrong, it is deleted
+(below), and it is not sent again until you type it.
+
+Older versions kept one saved password for each name in each zone. At each start, once the
+password store is found, the client makes those one: if every password an older version
+kept for a name is the same, that password becomes the name's saved password, and the older
+ones are deleted. If they differ, none is used, and the box is empty for that name until you
+type the password and get in with Remember ticked; the older ones are deleted at the next
+start after that. A name that already has its own saved password keeps it, and its older
+ones are deleted.
 
 Leaving Remember unticked deletes nothing. Only unticking it does.
 
 ## When a saved password is offered
 
-When the name and zone on the form have a saved password, it goes in the box, shown as
-stars, and Remember is ticked. The first key you type replaces it rather than adding to it,
-and Backspace clears it. If you change the name or the zone while it is still there
-untouched, it is taken out, and the saved password for the new name and zone is offered
-instead.
+When the name on the form has a saved password and a zone is picked, it goes in the box,
+shown as stars, and Remember is ticked. The first key you type replaces it rather than adding
+to it, and Backspace clears it. If you change the name or the zone while it is still there
+untouched, it is taken out, and the saved password for the name now on the form is offered
+instead: the same one again, if only the zone changed.
 
-Once you have typed or deleted in the box for a name and zone, the box is yours for that name
-and zone: the saved password is not put back in it, however long it stays empty, and not when
-you pick another name or zone and come back. A key that replaces a saved password counts for
-the name and zone it was saved for. Another name or zone you have not typed for is still
-offered its own saved password.
+Once you have typed or deleted in the box for a name, the box is yours for that name, in
+every zone: the saved password is not put back in it, however long it stays empty, and not
+when you pick another name or zone and come back. A key that replaces a saved password counts
+for the name it was saved for. Another name you have not typed for is still offered its own
+saved password.
 
-A saved password comes back for that name and zone in only two cases:
+A saved password comes back for that name in only two cases:
 
 - **A login to it gets in with Remember ticked, and the password is saved.** What is offered
   then is the password that just got in. A login that gets in with Remember unticked, or that
@@ -87,8 +102,9 @@ form says that only its first 31 characters will be sent.
 ## What each refusal does
 
 **Wrong password.** The box empties and the form says "Wrong password". The saved password
-for that name and zone is not offered again on this form. If the password refused was the
-saved one, the saved one is deleted. If it was typed, the saved one is deleted only when it
+for that name is not offered again on this form, at any zone. If the password refused was the
+saved one, the saved one is deleted, for every zone, with any an older version kept for that
+name. If it was typed, the saved one is deleted only when it
 is the same password. The same happens to a `--password` start that the zone refuses as
 wrong: the client ends, and a saved password that is the same one is deleted.
 
@@ -100,7 +116,7 @@ picked can say its saved password is wrong.
 that times out, is cancelled or loses its connection, says nothing about the password. What
 was sent comes back in the box, like a saved password: the first key replaces it, and it
 goes if the name or zone changes. The saved password is still offered, unless you have
-typed or deleted in the box for that name and zone (above). Each refusal says in its own
+typed or deleted in the box for that name (above). Each refusal says in its own
 words whether trying again can help.
 
 **A name the zone does not know.** The client asks whether to create it, as the original
@@ -108,11 +124,12 @@ clients do. Nothing more is sent until you answer.
 
 ## When a password is cleared or deleted
 
-- **You untick Remember**: the saved password for that name and zone is deleted at once.
+- **You untick Remember**: the saved password for that name is deleted at once, with any an
+  older version kept for that name in each zone.
 - **The zone refuses it as wrong**: as above.
 - **You change your password in the game** with `?password=new` (or `?passwd new` or
-  `?local_password new` on a zone that keeps its own): the saved password for that name and
-  zone is deleted, and the box empties. Next time, type the new password, and tick Remember
+  `?local_password new` on a zone that keeps its own): the saved password for that name is
+  deleted, and the box empties. Next time, type the new password, and tick Remember
   to keep it.
 
 If the password store refuses to save or delete, the client says so: in the game if you are
@@ -130,8 +147,8 @@ login is replaced by a marker, and a chat command that can carry a password keep
 with the words after it blanked: your own (`?password`, `?passwd`, `?local_password`), a
 squad's (`?squadcreate`, `?squadjoin`, `?squadpassword`) and a staff group's (`?grplogin`).
 Anything else you type is kept as typed, so a password sent as ordinary chat by mistake is
-in the recording: check one before you share it. Log lines name the entry
-(`name@zone:port`), never the password.
+in the recording: check one before you share it. Log lines name the entry (the player
+name), never the password.
 
 ## Encryption
 
