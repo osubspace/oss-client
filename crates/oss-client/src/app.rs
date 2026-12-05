@@ -4041,6 +4041,50 @@ mod saved_password_on_the_form {
         assert_eq!(f.play(&[enter()]), (A.into(), "typed".into()));
     }
 
+    /// A password the command line put on the form with no name anywhere --
+    /// a first run, or a fresh settings folder: the first key typed into the
+    /// box replaces it, as when a name was known, rather than being added to
+    /// it. And it is the command line's zone's: picking another zone takes it
+    /// out, so it never goes to a zone it was not given for.
+    #[test]
+    fn a_command_line_password_with_no_name_is_replaced_and_stays_with_its_zone() {
+        let given = || {
+            let mut base = Login::default().into_base();
+            base.password = "FromCli1".into();
+            base.server = A.into();
+            let mut login = Login::load(None, None, Box::new(base));
+            assert!(login.name.is_empty(), "no name anywhere");
+            login.set_vault(true);
+            login.focus_on(Field::Name);
+            let mut f = Form::new(Arc::new(MemoryStore::default()));
+            f.login = login;
+            f
+        };
+
+        let mut f = given();
+        f.type_text("Pilot");
+        assert_eq!(f.login.password_source(), "from the command line");
+        f.frame(&[tab()]);
+        assert_eq!(f.login.focused(), Field::Password);
+        f.type_text("typed");
+        assert_eq!(f.play(&[enter()]), (A.into(), "typed".into()), "replaced");
+
+        // Untouched, it goes to the zone it was given with.
+        let mut f = given();
+        f.type_text("Pilot");
+        assert_eq!(f.play(&[enter()]), (A.into(), "FromCli1".into()));
+
+        // Another zone picked: it leaves the box, and nothing goes.
+        let mut f = given();
+        f.type_text("Pilot");
+        f.walk_to_zone_b();
+        f.frame(&[]);
+        assert!(f.login.password.is_empty(), "not for zone B");
+        assert!(f.frame(&[enter()]).is_none(), "nothing sent");
+        f.wait_frames(30);
+        assert!(f.hold.is_none());
+    }
+
     /// After a connect that could not start, the password is replaced by the
     /// first key, as after any login that came back.
     #[test]

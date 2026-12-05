@@ -383,12 +383,25 @@ impl Recall {
             login.remember = false;
             login.remember_for = None;
         }
+        // The command line's password, given with no name, belongs to the
+        // zone it was given with.
+        if login
+            .given_for_zone
+            .as_ref()
+            .is_some_and(|zone| *zone != login.server)
+        {
+            login.password.clear();
+            login.given_for_zone = None;
+            login.recalled = None;
+            return true;
+        }
         match &login.recalled {
             Some(filled) if who.as_ref() != Some(filled) => {
                 login.password.clear();
                 login.recalled = None;
                 login.saved_in_box = false;
                 login.cut_in_box = false;
+                login.given_for_zone = None;
                 true
             }
             _ => false,

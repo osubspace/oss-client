@@ -168,6 +168,15 @@ pub struct Login {
     ///
     /// [`Recall::follow`]: super::remember::Recall::follow
     pub typed_for: Option<String>,
+    /// The zone a password the command line put in the box was given with,
+    /// while it is there untouched. With a name known it is also
+    /// [`Login::recalled`]; with none -- a first run, say -- this is all that
+    /// marks it as not typed: the first key replaces it, and picking another
+    /// zone takes it out ([`Recall::follow`]), so it never goes to a zone it
+    /// was not given for.
+    ///
+    /// [`Recall::follow`]: super::remember::Recall::follow
+    pub given_for_zone: Option<String>,
     /// This machine has a password store, so the Remember line is on the form.
     vault: bool,
     /// The account whose saved password the player has just unticked, for the
@@ -211,6 +220,7 @@ impl fmt::Debug for Login {
             .field("saved_in_box", &self.saved_in_box)
             .field("cut_in_box", &self.cut_in_box)
             .field("typed_for", &self.typed_for)
+            .field("given_for_zone", &self.given_for_zone)
             .field("vault", &self.vault)
             .field("forget", &self.forget)
             .field("forget_if", &self.forget_if.as_ref().map(|(who, _)| who))
@@ -243,6 +253,7 @@ impl Default for Login {
             saved_in_box: false,
             cut_in_box: false,
             typed_for: None,
+            given_for_zone: None,
             vault: false,
             forget: None,
             forget_if: None,
@@ -318,6 +329,7 @@ impl Login {
         // saved one: the first key typed replaces it rather than adding to it.
         if !l.password.is_empty() {
             l.recalled = l.account();
+            l.given_for_zone = Some(l.server.clone());
         }
         // Start where there's something to type.
         l.focus = usize::from(!l.name.is_empty());
@@ -528,7 +540,7 @@ impl Login {
             "typed"
         } else if self.cut_in_box {
             "saved, shortened to fit the box"
-        } else if who.is_some() && self.recalled == who {
+        } else if (who.is_some() && self.recalled == who) || self.given_for_zone.is_some() {
             "from the command line"
         } else {
             "typed"
@@ -560,6 +572,8 @@ impl Login {
     /// refusal says nothing about the zone the player picked.
     pub fn came_back(&mut self, wrong_password: bool, picked_zone: bool) {
         let who = self.account();
+        // What was sent is now tied to the account it went to, below.
+        self.given_for_zone = None;
         if wrong_password {
             // The saved password, untouched -- whole, or cut to fit the box.
             let saved_in_box =
@@ -660,7 +674,8 @@ impl Login {
                 self.typed_for = self.account();
                 self.saved_in_box = false;
                 self.cut_in_box = false;
-                if self.recalled.take().is_some() {
+                let given = self.given_for_zone.take().is_some();
+                if self.recalled.take().is_some() || given {
                     self.password.clear();
                     if stroke.key == Some(KeyCode::Backspace) {
                         continue;
