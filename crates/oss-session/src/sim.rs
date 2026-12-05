@@ -485,11 +485,27 @@ pub fn arena_world(
     settings: &ClientSettings,
     green_seed: u32,
 ) -> (World, Vec<MapObject>) {
-    let (map, objects) = match oss_formats::Level::parse(map_lvl) {
-        Ok(level) => TileMap::from_entries(level_entries(&level)),
-        // The session never hands on a map that does not read as one (it ends
-        // the visit instead), so this is only an offline caller's own bytes.
-        Err(_) => (TileMap::empty(), Vec::new()),
+    // The session never hands on a map that does not read as one (it ends the
+    // visit instead), so a map that does not read is only an offline caller's
+    // own bytes.
+    arena_world_of(
+        oss_formats::Level::parse(map_lvl).ok().as_ref(),
+        settings,
+        green_seed,
+    )
+}
+
+/// [`arena_world`] for a map the caller has already read, so a caller that also
+/// wants something else from the file (its tileset) reads it once. No map gives an
+/// empty one.
+pub fn arena_world_of(
+    level: Option<&oss_formats::Level>,
+    settings: &ClientSettings,
+    green_seed: u32,
+) -> (World, Vec<MapObject>) {
+    let (map, objects) = match level {
+        Some(level) => TileMap::from_entries(level_entries(level)),
+        None => (TileMap::empty(), Vec::new()),
     };
     let mut world = World::new(
         map,

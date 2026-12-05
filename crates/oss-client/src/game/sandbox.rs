@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use oss_assets::AssetDirs;
 use oss_proto::objects::layer;
 use oss_session::sim::{
-    ClockStep, DrawnShip, apply_clock_step, arena_world, catch_up_continues, clock_slew,
+    ClockStep, DrawnShip, apply_clock_step, arena_world_of, catch_up_continues, clock_slew,
     clock_step, drawn_apart, drawn_step, own_position, placed_anew, remote_age, remote_state,
     remote_weapon, report_tick, ticks_pending,
 };
@@ -401,7 +401,8 @@ impl Sandbox {
         let (_, map_bytes) = net.map.clone().ok_or("no map")?;
         let settings = net.session.settings().cloned().ok_or("no settings")?;
         let green_seed = net.seeds.map_or(0, |s| s.0);
-        let (mut world, objects) = arena_world(&map_bytes, &settings, green_seed);
+        let level = oss_formats::Level::parse(&map_bytes).ok();
+        let (mut world, objects) = arena_world_of(level.as_ref(), &settings, green_seed);
         // Online the world counts the server's ticks, so doors and greens line up with
         // everyone else's.
         world.set_tick(net.session.server_ticks(net.now_ms()));
@@ -425,7 +426,6 @@ impl Sandbox {
         }
         let own_ship = if replay { SPECTATOR } else { me.ship };
         add_own_ship(&mut world, me_id, own_ship, me.freq as u16);
-        let level = oss_formats::Level::parse(&map_bytes).ok();
         let tileset = level
             .as_ref()
             .and_then(|l| l.tileset.as_ref())
@@ -2405,7 +2405,8 @@ impl Sandbox {
             return;
         };
         let green_seed = net.seeds.map_or(0, |s| s.0);
-        let (mut world, objects) = arena_world(&map_bytes, &settings, green_seed);
+        let level = oss_formats::Level::parse(&map_bytes).ok();
+        let (mut world, objects) = arena_world_of(level.as_ref(), &settings, green_seed);
         world.set_tick(net.session.server_ticks(net.now_ms()));
         world.player_count = Some(net.session.players().count() as u32);
         if let Some((_, door_seed, timestamp)) = net.seeds {
@@ -2428,7 +2429,6 @@ impl Sandbox {
             _ => SPECTATOR,
         };
         add_own_ship(&mut world, self.me_id, own_ship, freq);
-        let level = oss_formats::Level::parse(&map_bytes).ok();
         let tileset = level
             .as_ref()
             .and_then(|l| l.tileset.as_ref())
