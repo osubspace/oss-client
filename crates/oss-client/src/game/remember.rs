@@ -501,10 +501,11 @@ pub fn retry_owed(
 ///
 /// The check was noted as owed before it was asked for, as a delete is
 /// ([`forget`]). One the store cannot make -- it cannot read the saved
-/// password, or an older entry holding the refused one will not go -- stays
-/// owed: the next start deletes the name's saved password rather than offer
-/// one that may be the refused one, a second wrong try. If it was the right
-/// one, it is typed once more.
+/// password, or the name has none and an older entry holding the refused one
+/// will not go -- stays owed: the next start deletes the name's saved password
+/// rather than offer one that may be the refused one, a second wrong try. If
+/// it was the right one, it is typed once more. A saved password that is
+/// another one is never owed: an older entry cannot be adopted over it.
 pub fn forget_if_refused(
     store: &Arc<dyn PasswordStore>,
     who: String,
@@ -541,14 +542,20 @@ pub fn forget_if_refused(
         },
         // The name's own saved password is another, or there is none: an
         // entry an older version kept for the name in a zone may still hold
-        // the refused one, and a later start would adopt it.
-        Ok(_) => {
+        // the refused one. With none of its own a later start would adopt it,
+        // so one that will not go is owed. With one of its own it never can
+        // be, and the right password is not deleted for a mistyped one.
+        Ok(own) => {
             let settled = match oss_credstore::forget_older_holding(s, &who, &is_refused) {
                 Ok(()) => Settled::Clean,
                 Err(e) => {
                     log::warn!("couldn't forget an older saved password for {who}: {e}");
                     refused_delete(e);
-                    Settled::Failed
+                    if own.is_some() {
+                        Settled::Clean
+                    } else {
+                        Settled::Failed
+                    }
                 }
             };
             owe(&news_owed, &note, &who, settled);

@@ -6494,6 +6494,33 @@ mod saved_password_on_the_form {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A typed password the zone refuses, where the name's saved password is
+    /// another one: nothing is owed, even when the store cannot look at the
+    /// older entries, and the next start offers the saved one. An older entry
+    /// can never be adopted over the name's own, so a mistyped password does
+    /// not cost the right one.
+    #[test]
+    fn a_mistyped_password_does_not_cost_the_saved_one() {
+        let pilot = account("Pilot").expect("a name");
+        let (dir, ini) = ini_for("mistyped");
+        let store = Arc::new(WillNotList::default());
+        store.inner.save(&pilot, SAVED).expect("saved");
+        let mut f = form_from_file(store.clone(), &ini);
+        f.filled();
+        f.login.focus_on(Field::Password);
+        f.type_text("Typo99");
+        assert_eq!(f.play(&[enter()]), (A.into(), "Typo99".into()));
+        f.back(WRONG);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(5);
+        assert!(f.login.delete_owed.is_empty(), "not owed");
+        let file = std::fs::read_to_string(&ini).unwrap_or_default();
+        assert!(!file.contains("delete owed"), "{file:?}");
+        let mut f = form_from_file(store.clone(), &ini);
+        f.filled();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A delete owed before a check, and the check finding nothing to delete:
     /// the saved password is refused untouched and the store will not delete
     /// it, so it is owed; then a mistyped password is refused, and its check

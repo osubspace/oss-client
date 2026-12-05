@@ -45,7 +45,8 @@
 //!   what a login carries -- by the zone picked is deleted, once the store has
 //!   it; a typed one the same as the one saved may be. A delete the store
 //!   refuses is owed, and so is a typed one's check the store cannot make
-//!   (it cannot read, list or delete, or there is no store), and so is one the
+//!   (it cannot read, or the name has no saved password and an older entry
+//!   will not list, read or go, or there is no store), and so is one the
 //!   store never answers before the program ends: the name's box is never
 //!   filled while it is, and the next start's first form with a store asks
 //!   again (**I4/owed**), unless a password has been saved for the name
@@ -773,6 +774,10 @@ struct Check {
     /// check was handed over.
     failed: bool,
     read: bool,
+    /// The read found a saved password of the name's own: an older entry
+    /// that will not list, read or go cannot be adopted over it, so the
+    /// check is not owed for one.
+    own: bool,
 }
 
 /// Whether `login.ini` notes a delete owed for `who`.
@@ -1533,8 +1538,9 @@ impl World {
                         .position(|c| c.name == who && !c.failed && !c.read)
                         .or_else(|| self.m.checks_out.iter().rposition(|c| c.name == who));
                     if let Some(c) = at.map(|i| &mut self.m.checks_out[i]) {
-                        if got.is_ok() {
+                        if let Ok(own) = &got {
                             c.read = true;
+                            c.own = own.is_some();
                             self.m.older_check = Some(c.clone());
                         } else {
                             c.failed = true;
@@ -1550,7 +1556,12 @@ impl World {
                         // that cannot read one is owed.
                         Err(()) => {
                             if let Some(n) = older_name(&who) {
-                                if self.m.older_check.as_ref().is_some_and(|c| c.name == n) {
+                                if self
+                                    .m
+                                    .older_check
+                                    .as_ref()
+                                    .is_some_and(|c| c.name == n && !c.own)
+                                {
                                     self.m.delete_owed.insert(n.clone());
                                 }
                                 self.m.older_stay(&n);
@@ -1572,6 +1583,7 @@ impl World {
                         && deleting.is_none()
                         && !adopting
                         && let Some(c) = &self.m.older_check
+                        && !c.own
                     {
                         self.m.delete_owed.insert(c.name.clone());
                     }
@@ -1644,7 +1656,13 @@ impl World {
                         if !ok && let Some(job) = &mut self.m.forget_job {
                             job.failed = true;
                         }
-                        if !ok && self.m.older_check.as_ref().is_some_and(|c| c.name == n) {
+                        if !ok
+                            && self
+                                .m
+                                .older_check
+                                .as_ref()
+                                .is_some_and(|c| c.name == n && !c.own)
+                        {
                             self.m.delete_owed.insert(n);
                         }
                         if !self.m.older_goes.remove(&who) && !self.m.older_may_go.remove(&who) {
@@ -2255,6 +2273,7 @@ impl World {
                                 password: self.m.pw.clone(),
                                 failed: false,
                                 read: false,
+                                own: false,
                             });
                         }
                         if saved_untouched || refused_is_saved {

@@ -161,8 +161,10 @@ meanwhile. So a delete stays owed when:
 
 A typed password refused as wrong is owed in the same way while the store checks it against
 the saved one, and stays owed when the check cannot be made: the store cannot read the saved
-password, or an older version's entry holding the refused one will not go, or any of the
-three cases above.
+password, or the name has no saved password and an older version's entry holding the
+refused one will not go, or any of the three cases above. A check that finds the name's
+saved password is another one ends it, even when the older entries could not be looked at:
+those can never be used over the name's own.
 
 The next start that shows the start-up screen, or gets into a zone, asks the store again for
 each delete owed, before anything is looked up. For a check that could not be made, that
