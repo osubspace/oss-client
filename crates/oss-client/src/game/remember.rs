@@ -41,7 +41,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use oss_credstore::{OsStore, PasswordStore};
+use oss_credstore::{OpensWhenUsed, OsStore, PasswordStore, StoreError};
 
 use super::input::Stroke;
 use super::login::Login;
@@ -69,19 +69,7 @@ impl Vault {
         let spawned = std::thread::Builder::new()
             .name("password-store".into())
             .spawn(move || {
-                // A store that opens is offered even if it turns out to be
-                // locked when a password is read or saved: the store asks the
-                // player then, and saying no is their choice, not a missing
-                // feature. One that will not even open is not offered.
-                let store: Option<Arc<dyn PasswordStore>> = match OsStore::open() {
-                    Ok(Some(s)) => Some(Arc::new(s)),
-                    Ok(None) => None,
-                    Err(e) => {
-                        log::info!("password store: {e}");
-                        None
-                    }
-                };
-                let _ = tx.send(store);
+                let _ = tx.send(offered(OsStore::open()));
             });
         match spawned {
             Ok(_) => Vault::Asking(rx, Instant::now()),
@@ -115,6 +103,31 @@ impl Vault {
         match self {
             Vault::Ready(s) => Some(Arc::clone(s)),
             _ => None,
+        }
+    }
+}
+
+/// The store to offer, from how this machine's vault opened at start.
+///
+/// A vault that opens is offered, and so is one that would not open because it
+/// is locked or the player said no to its prompt: saying no is their choice,
+/// not a missing feature. That one is opened when first used, when the vault
+/// asks the player again ([`OpensWhenUsed`]); until it opens, each use fails
+/// as a locked vault does, and the form says so. A machine with no vault is
+/// offered nothing, and the form has no Remember line.
+fn offered<S: PasswordStore + 'static>(
+    opened: Result<Option<S>, StoreError>,
+) -> Option<Arc<dyn PasswordStore>> {
+    match opened {
+        Ok(Some(s)) => Some(Arc::new(s)),
+        Ok(None) => None,
+        Err(e) if e.is_locked() => {
+            log::info!("password store: {e}; offered, and opened when used");
+            Some(Arc::new(OpensWhenUsed::os()))
+        }
+        Err(e) => {
+            log::info!("password store: {e}");
+            None
         }
     }
 }
@@ -658,6 +671,22 @@ impl Hold {
 mod tests {
     use super::*;
     use oss_credstore::{MemoryStore, account};
+
+    /// A vault that will not open at start because it is locked, or the
+    /// player said no to its prompt, is still offered: the tickbox stays, and
+    /// it is opened when used. One that is not there is not offered.
+    #[test]
+    fn a_locked_vault_is_offered_and_a_missing_one_is_not() {
+        let locked = {
+            let m = MemoryStore::default();
+            m.lock(true);
+            m.load("x").expect_err("locked")
+        };
+        assert!(locked.is_locked());
+        assert!(offered::<MemoryStore>(Err(locked)).is_some(), "locked");
+        assert!(offered::<MemoryStore>(Ok(None)).is_none(), "none");
+        assert!(offered(Ok(Some(MemoryStore::default()))).is_some(), "open");
+    }
 
     const SECRET: &str = "s3cret-for-tests";
 

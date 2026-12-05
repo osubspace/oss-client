@@ -230,6 +230,70 @@ fn own_uid() -> Option<u32> {
         .ok()
 }
 
+/// Opens a vault: the vault, `None` when there is none, or why it would not open.
+type Opener = dyn Fn() -> Result<Option<Arc<dyn PasswordStore>>, StoreError> + Send + Sync;
+
+/// A vault that would not open when the client started because it was locked,
+/// or the player said no to its prompt. It is still a vault, so the client
+/// offers the tickbox, and it is opened when first used -- the vault asks the
+/// player then -- and again at each use until it opens. Each use while it will
+/// not open fails as a locked vault does.
+pub struct OpensWhenUsed {
+    open: Box<Opener>,
+    opened: Mutex<Option<Arc<dyn PasswordStore>>>,
+}
+
+impl fmt::Debug for OpensWhenUsed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OpensWhenUsed")
+    }
+}
+
+impl OpensWhenUsed {
+    /// A vault that `open` opens.
+    pub fn new(
+        open: impl Fn() -> Result<Option<Arc<dyn PasswordStore>>, StoreError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            open: Box::new(open),
+            opened: Mutex::new(None),
+        }
+    }
+
+    /// This machine's vault, opened at first use ([`OsStore::open`]).
+    pub fn os() -> Self {
+        Self::new(|| Ok(OsStore::open()?.map(|s| Arc::new(s) as Arc<dyn PasswordStore>)))
+    }
+
+    fn store(&self) -> Result<Arc<dyn PasswordStore>, StoreError> {
+        let mut opened = self
+            .opened
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(store) = opened.as_ref() {
+            return Ok(Arc::clone(store));
+        }
+        let store =
+            (self.open)()?.ok_or_else(|| StoreError("there is no password store".to_string()))?;
+        *opened = Some(Arc::clone(&store));
+        Ok(store)
+    }
+}
+
+impl PasswordStore for OpensWhenUsed {
+    fn save(&self, account: &str, password: &str) -> Result<(), StoreError> {
+        self.store()?.save(account, password)
+    }
+
+    fn load(&self, account: &str) -> Result<Option<String>, StoreError> {
+        self.store()?.load(account)
+    }
+
+    fn forget(&self, account: &str) -> Result<(), StoreError> {
+        self.store()?.forget(account)
+    }
+}
+
 /// A store that keeps passwords in memory, for tests. It can be told to behave
 /// as a locked vault.
 #[derive(Default)]
@@ -319,6 +383,38 @@ mod tests {
         assert_eq!(s.load("a@z:1"), Ok(None));
         s.lock(true);
         assert!(s.load("a@z:1").expect_err("locked").is_locked());
+    }
+
+    /// A vault locked at start is opened when first used, and at each use
+    /// until it opens: each use it stays locked fails as a locked vault does,
+    /// and once open it is not opened again.
+    #[test]
+    fn a_vault_locked_at_start_opens_when_used() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let inner = Arc::new(MemoryStore::default());
+        let tries = Arc::new(AtomicUsize::new(0));
+        let store = {
+            let (inner, tries) = (Arc::clone(&inner), Arc::clone(&tries));
+            OpensWhenUsed::new(move || {
+                // Locked for the first two tries, as if the player said no.
+                if tries.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err(StoreError(LOCKED.to_string()))
+                } else {
+                    Ok(Some(Arc::clone(&inner) as Arc<dyn PasswordStore>))
+                }
+            })
+        };
+        assert!(store.save("a@z:1", SECRET).expect_err("locked").is_locked());
+        assert!(store.load("a@z:1").expect_err("locked").is_locked());
+        store.save("a@z:1", SECRET).expect("opened and saved");
+        assert_eq!(store.load("a@z:1").expect("read").as_deref(), Some(SECRET));
+        store.forget("a@z:1").expect("forgot");
+        assert_eq!(inner.load("a@z:1"), Ok(None));
+        assert_eq!(tries.load(Ordering::SeqCst), 3, "opened once");
+        // One that turns out to be no vault at all says so, and is not locked.
+        let none = OpensWhenUsed::new(|| Ok(None));
+        assert!(!none.load("a@z:1").expect_err("none").is_locked());
+        assert!(!format!("{:?}", OpensWhenUsed::new(|| Ok(None))).is_empty());
     }
 
     /// Nothing here prints the password: not the stores, and not the error made
