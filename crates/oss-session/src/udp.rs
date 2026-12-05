@@ -12,9 +12,18 @@ const MAX_DATAGRAM: usize = 2048;
 /// A UDP socket connected to one server, plus a millisecond clock.
 pub struct UdpDriver {
     socket: UdpSocket,
+    /// The port `socket` is bound to, read once when it is opened: a bound
+    /// socket keeps its port, and asking the system for it was a call every
+    /// frame. Zero if the socket could not say.
+    port: u16,
     server: SocketAddr,
     start: Instant,
     buf: Vec<u8>,
+}
+
+/// The port `socket` is bound to, or zero if it cannot say.
+fn port_of(socket: &UdpSocket) -> u16 {
+    socket.local_addr().map(|a| a.port()).unwrap_or(0)
 }
 
 /// A non-blocking socket on any local port, connected to `server`.
@@ -39,6 +48,7 @@ impl UdpDriver {
         })?;
         let socket = open_socket(server)?;
         Ok(Self {
+            port: port_of(&socket),
             socket,
             server,
             start: Instant::now(),
@@ -53,7 +63,7 @@ impl UdpDriver {
     /// The port the socket was bound to, which the login reports. Zero if the
     /// socket cannot say.
     pub fn bound_port(&self) -> u16 {
-        self.socket.local_addr().map(|a| a.port()).unwrap_or(0)
+        self.port
     }
 
     /// The server's IPv4 address as a host-order `u32`, which is how the login
@@ -124,6 +134,7 @@ impl UdpDriver {
         if session.take_fresh_endpoint() {
             let old = self.bound_port();
             self.socket = open_socket(self.server)?;
+            self.port = port_of(&self.socket);
             session.set_local_endpoint(self.server_ip(), self.bound_port());
             log::info!(
                 "security: stepping down to the next mechanism from a new local port ({old} -> {})",
@@ -166,6 +177,11 @@ mod tests {
     fn a_driver_tells_the_session_its_endpoint() {
         let d = UdpDriver::connect("127.0.0.1:5000").expect("connect");
         assert_ne!(d.bound_port(), 0, "the OS gave us an ephemeral port");
+        assert_eq!(
+            d.bound_port(),
+            port_of(&d.socket),
+            "the port kept is the socket's"
+        );
         assert_eq!(d.server_ip(), 0x7F00_0001);
     }
 }
