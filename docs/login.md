@@ -33,9 +33,10 @@ the connection on to.
 
 - **Typed in the box**: what you typed is sent.
 - **Saved**: with a name and a zone filled in and the password box empty, the client looks for
-  a password saved for that name and zone and puts it in the box. Play pressed before it has
-  been found waits for it, for a second or so, rather than sending nothing. If it cannot be
-  read, the form says so and waits for you to type it.
+  a password saved for that name and zone and puts it in the box, unless you have typed or
+  deleted in the box for that name and zone (below). Play pressed before it has been found
+  waits for it, for a second or so, rather than sending nothing. If it cannot be read, the
+  form says so and waits for you to type it.
 - **On the command line**: `--server` with `--password` goes straight in with that password.
   `--server` with no `--password` uses the saved password for that name and zone, if there is
   one, and plays by itself once it is found. With none saved, the start-up screen opens
@@ -69,9 +70,16 @@ instead.
 
 Once you have typed or deleted in the box for a name and zone, the box is yours for that name
 and zone: the saved password is not put back in it, however long it stays empty, and not when
-you pick another name or zone and come back. Only a login to that name and zone that gets in
-has it offered again; so does starting the client again. Another name or zone you have not
-typed for is still offered its own saved password.
+you pick another name or zone and come back. A key that replaces a saved password counts for
+the name and zone it was saved for. Another name or zone you have not typed for is still
+offered its own saved password.
+
+A saved password comes back for that name and zone in only two cases:
+
+- **A login to it gets in with Remember ticked, and the password is saved.** What is offered
+  then is the password that just got in. A login that gets in with Remember unticked, or that
+  a zone lets in without checking the password, saves nothing, so the box stays yours.
+- **You start the client again.** As at every start, the saved password is offered.
 
 A saved password longer than 31 characters, kept by an older version, is cut to fit, and the
 form says that only its first 31 characters will be sent.
