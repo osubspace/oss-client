@@ -775,6 +775,10 @@ struct MapInfo {
     /// objects expanded over their area. Set only from a map whose CRC matched
     /// `checksum` and which read as a map.
     tiles: Option<Vec<u8>>,
+    /// [`checksum::map_crc32`] of `tiles`, worked out once when they are set:
+    /// it depends on the map alone, and is a read of a million tiles that every
+    /// security check used to repeat.
+    tiles_crc32: Option<u32>,
     /// Downloads of this map that arrived damaged (a checksum that is not the
     /// zone's, or data that would not decompress).
     bad_downloads: u8,
@@ -1596,6 +1600,7 @@ impl Session {
                     name: name.clone(),
                     checksum,
                     tiles: None,
+                    tiles_crc32: None,
                     bad_downloads: 0,
                 });
                 if self.state == State::EnteringArena || self.state == State::Playing {
@@ -2473,6 +2478,7 @@ impl Session {
             }
         };
         if let Some(info) = self.map.as_mut() {
+            info.tiles_crc32 = Some(checksum::map_crc32(&tiles));
             info.tiles = Some(tiles);
         }
         if let Some(r) = self.recorder.as_mut() {
@@ -2614,7 +2620,7 @@ impl Session {
         // above and below it is the same for either client.
         let answer = self.cfg.client.security(SecurityChallenge {
             key,
-            map_crc32: tiles.map(|t| checksum::map_crc32(t)),
+            map_crc32: self.map.as_ref().and_then(|m| m.tiles_crc32),
         });
         // One line for every challenge, whichever profile answers it, so that a
         // live run says what the zone asked. A profile that answers in the
