@@ -630,6 +630,18 @@ fn entry(name: &str, server: &str) -> String {
     format!("{}@{}", name.trim().to_lowercase(), server.trim())
 }
 
+/// The store's entry for a name: one saved password for each name, offered
+/// in every zone. Never one with a `:`, which no name a zone takes has.
+fn key(name: &str) -> Option<String> {
+    let name = name.trim().to_lowercase();
+    (!name.is_empty() && !name.contains(':')).then_some(name)
+}
+
+/// The store's entry for the name in a name and zone.
+fn key_of(place: &str) -> Option<String> {
+    place.rsplit_once('@').and_then(|(name, _)| key(name))
+}
+
 fn push(s: &mut String, c: char, max: usize) {
     if !c.is_control() && s.chars().count() < max {
         s.push(c);
@@ -676,8 +688,18 @@ struct Seen<'a> {
 }
 
 impl Model {
+    /// The name and zone: what a password in the box belongs to.
     fn acct(&self) -> Option<String> {
         acct(&self.name, &self.server)
+    }
+
+    /// The store's entry for the name on the form, once a zone is picked: what
+    /// the store, a cleared box, a refusal and the tick are kept by.
+    fn key(&self) -> Option<String> {
+        if !self.server.contains(':') {
+            return None;
+        }
+        key(&self.name)
     }
 
     /// The name or zone may have changed: an untouched password for another
@@ -694,7 +716,7 @@ impl Model {
 
     /// The saved password the store may put in the box now, if any.
     fn may_fill(&self, vault: bool) -> Option<String> {
-        let a = self.acct()?;
+        let a = self.key()?;
         if !vault || !self.pw.is_empty() || self.typed_in.contains(&a) || self.closed.contains(&a) {
             return None;
         }
@@ -722,18 +744,18 @@ impl Model {
     fn password_key(&mut self, c: Option<char>) {
         // What the player types after a refusal is a new try and theirs to
         // make, the same password again included.
-        if let Some(a) = self.acct() {
+        if let Some(a) = self.key() {
             self.refused.retain(|r| r.acct != a);
             self.typed_in_for(a);
         }
         // An untouched password wiped by this key is the player's for its
-        // own name and zone too, which may no longer be the one named.
+        // own name too, which may no longer be the one named.
         let untouched = match &self.kind {
             Kind::Saved { acct, .. } | Kind::Returned { acct } => Some(acct.clone()),
             Kind::Fresh | Kind::Player => None,
         };
-        if let Some(a) = &untouched {
-            self.typed_in_for(a.clone());
+        if let Some(a) = untouched.as_deref().and_then(key_of) {
+            self.typed_in_for(a);
         }
         let untouched = untouched.is_some();
         self.kind = Kind::Player;
@@ -775,8 +797,8 @@ impl Model {
         if v.remember {
             return;
         }
-        if !self.name.trim().is_empty() {
-            self.allowed_forgets.push(entry(&self.name, &self.server));
+        if let Some(a) = key(&self.name) {
+            self.allowed_forgets.push(a);
         }
         // Unticking deletes the saved password, so what the box holds is no
         // longer it: still untouched, but a later refusal of it has nothing
@@ -904,7 +926,10 @@ fn viol<T>(class: impl Into<String>, msg: impl Into<String>) -> Result<T, Viol> 
 #[derive(Clone, Debug)]
 struct Sent {
     opts: ServerOptions,
+    /// The name and zone it went to.
     acct: String,
+    /// The store's entry for its name.
+    key: Option<String>,
 }
 
 struct Conn {
@@ -1205,8 +1230,11 @@ impl World {
                     // sent, not the saved password.
                     if self.m.unconfirmed_save.as_ref() == Some(&who) {
                         self.m.unconfirmed_save = None;
-                        if !ok && matches!(&self.m.kind, Kind::Saved { acct, .. } if *acct == who) {
-                            self.m.kind = Kind::Returned { acct: who.clone() };
+                        if !ok
+                            && let Kind::Saved { acct, .. } = &self.m.kind
+                            && key_of(acct).as_ref() == Some(&who)
+                        {
+                            self.m.kind = Kind::Returned { acct: acct.clone() };
                         }
                     }
                     match self.m.expect_save.pop_front() {
@@ -1569,12 +1597,15 @@ impl World {
                 format!("a password put in the box for {acct} goes to {a}"),
             );
         }
+        // Refusals are kept by name: a password refused as wrong at one zone
+        // is not sent again unasked at any other.
+        let k = key(&o.name).unwrap_or_default();
         if self.m.kind != Kind::Player
             && let Some(r) = self
                 .m
                 .refused
                 .iter()
-                .find(|r| r.acct == a && r.password == o.password)
+                .find(|r| r.acct == k && r.password == o.password)
         {
             return viol(
                 format!(
@@ -1587,8 +1618,8 @@ impl World {
                     if r.redirected { "/redirected" } else { "" }
                 ),
                 format!(
-                    "{:?} was refused as wrong for {a} and is sent again without the player \
-                     typing it ({:?})",
+                    "{:?} was refused as wrong for {k} and is sent again to {a} without the \
+                     player typing it ({:?})",
                     o.password, self.m.kind
                 ),
             );
@@ -1596,7 +1627,7 @@ impl World {
         // A password the player typed, sent where it was refused, is their own
         // new try: it may come back with the form and be sent again.
         if self.m.kind == Kind::Player {
-            self.m.refused.retain(|r| r.acct != a);
+            self.m.refused.retain(|r| r.acct != k);
         }
         Ok(())
     }
@@ -1635,7 +1666,11 @@ impl World {
         match net {
             Ok(net) => {
                 self.scr = Scr::Connecting(Box::new(Conn {
-                    sent: Some(Sent { opts: o, acct: a }),
+                    sent: Some(Sent {
+                        key: key(&o.name),
+                        opts: o,
+                        acct: a,
+                    }),
                     prompt: None,
                     prompt_seen: None,
                     guard: EnterGuard::default(),
@@ -1664,7 +1699,7 @@ impl World {
         // can run before the rules below look.
         let kept_before: Option<String> = self
             .m
-            .acct()
+            .key()
             .and_then(|a| self.store.st().kept.get(&a).cloned());
         self.recall = back_on_the_form(&mut self.login, ended, &self.vault);
         self.hold = None;
@@ -1678,13 +1713,15 @@ impl World {
         self.scr = Scr::Form;
 
         let a = self.m.acct();
+        let k = self.m.key();
         if ended.refused == Some(WRONG) {
             self.stats.refused_wrong += 1;
-            if let Some(a) = &a {
+            if let (Some(place), Some(a)) = (&a, &k) {
                 self.m.closed.insert(a.clone());
                 // The saved password, untouched: whole, or cut to what a
                 // login carries.
-                let saved_untouched = matches!(&self.m.kind, Kind::Saved { acct, .. } if acct == a);
+                let saved_untouched =
+                    matches!(&self.m.kind, Kind::Saved { acct, .. } if acct == place);
                 self.m.refused.insert(Refusal {
                     acct: a.clone(),
                     password: self.m.pw.clone(),
@@ -1921,22 +1958,23 @@ impl World {
                 let checked = code != NO_SCORES && !caret;
                 let ticked = self.login.remember;
                 entered(&mut self.login, store.as_ref(), Some(code), Some(&shown));
-                self.m.closed.remove(&sent.acct);
+                let k = sent.key.clone().unwrap_or_default();
+                self.m.closed.remove(&k);
                 if checked {
                     self.m
                         .refused
-                        .retain(|r| !(r.acct == sent.acct && r.password == sent.opts.password));
+                        .retain(|r| !(r.acct == k && r.password == sent.opts.password));
                 }
-                if vault && checked && ticked {
+                if vault && checked && ticked && sent.key.is_some() {
                     self.m
                         .expect_save
-                        .push_back((sent.acct.clone(), sent.opts.password.clone()));
+                        .push_back((k.clone(), sent.opts.password.clone()));
                     self.m.kind = Kind::Saved {
                         acct: sent.acct.clone(),
                         exact: true,
                     };
-                    self.m.unconfirmed_save = Some(sent.acct.clone());
-                    self.m.reopen_on_save = Some(sent.acct.clone());
+                    self.m.unconfirmed_save = Some(k.clone());
+                    self.m.reopen_on_save = Some(k);
                 }
                 self.scr = Scr::Game { straight: None };
                 self.absorb()
@@ -1963,7 +2001,7 @@ impl World {
             self.login = Login::load(Some(&self.file), None, Box::new(z));
             self.sync_model_to_form();
             // Given on the command line for this run: the player's own try.
-            if let Some(a) = self.m.acct() {
+            if let Some(a) = self.m.key() {
                 self.m.refused.retain(|r| r.acct != a);
             }
         }
@@ -2102,8 +2140,8 @@ const REFUSALS: [u8; 9] = [0x02, 0x02, 0x02, 0x02, 0x0E, 0x04, 0x03, 0x0B, 0x13]
 fn gen_setup(rng: &mut Rng, zones: &[String], wire: bool) -> Setup {
     let mut kept = Vec::new();
     for name in ["a", "ab", "b"] {
-        for zone in zones {
-            if !rng.chance(55) {
+        {
+            if !rng.chance(70) {
                 continue;
             }
             let i = kept.len();
@@ -2123,7 +2161,7 @@ fn gen_setup(rng: &mut Rng, zones: &[String], wire: bool) -> Setup {
                 17 => "mid\0nul".to_string(),
                 _ => format!("Saved{i}"),
             };
-            kept.push((entry(name, zone), saved));
+            kept.push((name.to_string(), saved));
         }
     }
     let vault = match rng.below(10) {
@@ -2148,11 +2186,12 @@ fn gen_setup(rng: &mut Rng, zones: &[String], wire: bool) -> Setup {
     });
     // More often than not the name and zone the form opens on have a saved
     // password, as a returning player's do.
-    if let Some((zone, name)) = &file
+    if let Some((_, name)) = &file
         && rng.chance(60)
-        && !kept.iter().any(|(who, _)| *who == entry(name, zone))
+        && let Some(k) = key(name)
+        && !kept.iter().any(|(who, _)| *who == k)
     {
-        kept.push((entry(name, zone), format!("Saved{}", kept.len())));
+        kept.push((k, format!("Saved{}", kept.len())));
     }
     Setup {
         kept,

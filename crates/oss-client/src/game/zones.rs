@@ -431,7 +431,7 @@ mod tests {
             zone("Mine", "127.0.0.1:5000", 3),
         ]);
         let mem = Arc::new(MemoryStore::default());
-        mem.save(&account("Pilot", "127.0.0.1:5000"), "saved-for-tests")
+        mem.save(&account("Pilot").expect("a name"), "saved-for-tests")
             .expect("saved");
         let store: Arc<dyn PasswordStore> = mem;
         let mut l = Login::default();

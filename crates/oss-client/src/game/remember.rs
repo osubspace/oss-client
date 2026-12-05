@@ -9,24 +9,27 @@
 //!
 //! * **At start**, [`Vault::probe`] asks whether this machine has a store. Until
 //!   it answers, and for good if it says no, the form has no Remember line.
+//! * **One saved password for each name**, used for whichever zone is
+//!   picked, as the original clients keep one ([`Login::account`]).
 //! * **With a name and a zone filled in and the password box empty**,
-//!   [`Recall`] asks the store for a saved password, and puts it in the box and
-//!   ticks Remember if there is one. It never writes over anything typed.
-//!   The box shows only stars, so a player may not see it was filled: the
-//!   first key typed into a password put there this way replaces it rather
-//!   than adding to it, and Backspace clears it. If the name or zone changes
-//!   while it is still there untouched, it is taken out again.
+//!   [`Recall`] asks the store for the name's saved password, and puts it in
+//!   the box and ticks Remember if there is one. It never writes over
+//!   anything typed. The box shows only stars, so a player may not see it was
+//!   filled: the first key typed into a password put there this way replaces
+//!   it rather than adding to it, and Backspace clears it. If the name or
+//!   zone changes while it is still there untouched, it is taken out again,
+//!   and the name's saved password offered for the name and zone now named.
 //! * **Once the player has typed or deleted in the box**, it is theirs for that
-//!   name and zone ([`Login::typed_in`]): the store never fills it again for
-//!   them on this form, however long it stands empty and however often the
-//!   name or zone changes and changes back, as SubSpace put its saved
-//!   password in the box once, at start, and never again. Only a login to
-//!   that name and zone that gets in, with Remember ticked, opens it again,
-//!   once the store has saved the password it got in with: that is the one
-//!   offered then. Another name or zone the player has not typed for is
-//!   offered its own saved password.
+//!   name ([`Login::typed_in`]), in every zone: the store never fills it again
+//!   for that name on this form, however long it stands empty and however
+//!   often the name or zone changes and changes back, as SubSpace put its
+//!   saved password in the box once, at start, and never again. Only a login
+//!   with that name that gets in, with Remember ticked, opens it again, once
+//!   the store has saved the password it got in with: that is the one
+//!   offered then. Another name the player has not typed for is offered its
+//!   own saved password.
 //! * **After a login that did not get in**, made after the saved password was
-//!   offered, the form no longer offers it for that name and zone
+//!   offered, the form no longer offers it for that name in any zone
 //!   ([`Login::came_back`]): a player who clears the box to try again gets an
 //!   empty box, not the saved password back.
 //! * **When the zone accepts the login** -- not before, so a mistyped password
@@ -284,7 +287,7 @@ pub fn refusals_for_the_game(store: &Arc<dyn PasswordStore>) -> Vec<String> {
 /// Brings the form up to date with what `store`'s jobs have done since it last
 /// looked: a refused save or delete goes on the form's error line, and a
 /// password saved is marked as the saved one if the box still holds it for
-/// the same name and zone. Until then it is not: a wrong-password refusal of
+/// the same name. Until then it is not: a wrong-password refusal of
 /// it deletes the saved one only if it is the same ([`forget_if_refused`]).
 /// A save is also what opens a box the player cleared to the store again
 /// ([`Login::saved`]).
@@ -416,7 +419,7 @@ type Answer = Result<Option<String>, ()>;
 /// when, for the screen it belongs to.
 #[derive(Default)]
 pub struct Recall {
-    /// The account the name and zone add up to now, and since when.
+    /// The store's entry for the name on the form now, and since when.
     watching: Option<(String, Instant)>,
     /// The account last asked about, so it is asked once.
     asked: Option<String>,
@@ -462,7 +465,7 @@ impl Recall {
                 return;
             }
         };
-        // A box the player has typed or deleted in, for the name and zone the
+        // A box the player has typed or deleted in, for the name the
         // form names now, is theirs: never filled, however long it stands
         // empty, nor when the name or zone changes and changes back, until the
         // store has saved a password a login to them got in with. A player who
@@ -471,7 +474,7 @@ impl Recall {
         if now.duration_since(since) < SETTLE
             || !login.password.is_empty()
             || login.closed.contains(&who)
-            || login.typed_for.as_ref() == Some(&who)
+            || (login.typed_for.is_some() && login.typed_for == login.place())
             || login.typed_in.contains(&who)
         {
             return;
@@ -488,7 +491,7 @@ impl Recall {
                 let cut = password.chars().count() > max;
                 login.password = password.chars().take(max).collect();
                 login.remember = true;
-                login.recalled = Some(who.clone());
+                login.recalled = login.place();
                 login.saved_in_box = !cut;
                 login.cut_in_box = cut;
                 if cut {
@@ -548,7 +551,8 @@ impl Recall {
     /// zone, whatever is named in between ([`Login::typed_in`]).
     pub fn follow(&mut self, login: &mut Login) -> bool {
         let who = login.account();
-        if login.typed_for.is_some() && login.typed_for != who {
+        let here = login.place();
+        if login.typed_for.is_some() && login.typed_for != here {
             login.typed_for = None;
         }
         if let Some(set_for) = &login.remember_for
@@ -570,7 +574,7 @@ impl Recall {
             return true;
         }
         match &login.recalled {
-            Some(filled) if who.as_ref() != Some(filled) => {
+            Some(filled) if here.as_ref() != Some(filled) => {
                 login.password.clear();
                 login.recalled = None;
                 login.saved_in_box = false;
@@ -591,11 +595,12 @@ impl Recall {
     /// at once.
     pub fn answer_for(&self, login: &Login) -> Option<bool> {
         let who = login.account()?;
-        if login.recalled.as_ref() == Some(&who) {
+        let here = login.place();
+        if here.is_some() && login.recalled == here {
             return Some(true);
         }
         if login.closed.contains(&who)
-            || login.typed_for.as_ref() == Some(&who)
+            || (here.is_some() && login.typed_for == here)
             || login.typed_in.contains(&who)
         {
             return Some(false);
@@ -603,7 +608,10 @@ impl Recall {
         if let Some((answered, saved)) = &self.found
             && *answered == who
         {
-            return Some(saved.is_some());
+            // A saved password not in the box for this zone yet -- the zone
+            // has just changed, and it was taken out with the old one -- goes
+            // in at the store's next look, this frame or the next.
+            return if saved.is_some() { None } else { Some(false) };
         }
         let answering = self.pending.as_ref().is_some_and(|(w, _)| *w == who);
         (self.asked.as_ref() == Some(&who) && !answering).then_some(false)
@@ -634,7 +642,7 @@ impl Recall {
     }
 }
 
-/// The account the form's name and zone add up to, when they add up to one.
+/// The store's entry for the form's name, once a zone is picked too.
 fn account_of(login: &Login) -> Option<String> {
     login.account()
 }
@@ -666,9 +674,9 @@ pub enum IfNone {
 pub struct Hold {
     pub until: Instant,
     pub if_none: IfNone,
-    /// The name and zone the Play was made for. A Play waiting for one
-    /// account's saved password does not go to another: if they change, the
-    /// Play is dropped and the player presses it again.
+    /// The name and zone the Play was made for ([`Login::place`]). A Play
+    /// waiting for the saved password does not go to another zone or name:
+    /// if they change, the Play is dropped and the player presses it again.
     pub account: Option<String>,
 }
 
@@ -805,7 +813,7 @@ mod tests {
     fn the_zone_accepting_is_what_saves_it() {
         let mem = Arc::new(MemoryStore::default());
         let store: Arc<dyn PasswordStore> = mem.clone();
-        let who = account("Pilot", "zone.example:5000");
+        let who = account("Pilot").expect("a name");
 
         let mut l = form(true);
         l.password = SECRET.into();
@@ -832,7 +840,7 @@ mod tests {
     fn unticking_forgets_at_once() {
         let mem = Arc::new(MemoryStore::default());
         let store: Arc<dyn PasswordStore> = mem.clone();
-        let who = account("Pilot", "zone.example:5000");
+        let who = account("Pilot").expect("a name");
         mem.save(&who, SECRET).expect("saved");
         let mut l = form(true);
         l.remember = true;
@@ -849,7 +857,7 @@ mod tests {
     fn a_saved_password_fills_an_empty_box_only() {
         let mem = Arc::new(MemoryStore::default());
         let store: Arc<dyn PasswordStore> = mem.clone();
-        mem.save(&account("Pilot", "zone.example:5000"), SECRET)
+        mem.save(&account("Pilot").expect("a name"), SECRET)
             .expect("saved");
 
         let mut l = form(true);
@@ -883,7 +891,7 @@ mod tests {
     fn play_waits_for_the_saved_password() {
         let mem = Arc::new(MemoryStore::default());
         let store: Arc<dyn PasswordStore> = mem.clone();
-        mem.save(&account("Pilot", "zone.example:5000"), SECRET)
+        mem.save(&account("Pilot").expect("a name"), SECRET)
             .expect("saved");
         let vault = Vault::Ready(Arc::clone(&store));
         let mut l = form(true);
@@ -1001,7 +1009,7 @@ mod tests {
     fn finishing_waits_for_queued_jobs() {
         let mem = Arc::new(MemoryStore::default());
         let store: Arc<dyn PasswordStore> = mem.clone();
-        let who = account("Pilot", "zone.example:5000");
+        let who = account("Pilot").expect("a name");
         let w = who.clone();
         in_background(&store, move |s| {
             std::thread::sleep(Duration::from_millis(100));

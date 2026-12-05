@@ -108,6 +108,13 @@ pub enum Choice {
     Quit,
 }
 
+/// The store's entry for the name in a [`Login::place`].
+fn account_of(place: &str) -> Option<String> {
+    place
+        .rsplit_once('@')
+        .and_then(|(name, _)| oss_credstore::account(name))
+}
+
 /// `Debug` is written out rather than derived so the password cannot be printed.
 #[derive(Clone, PartialEq)]
 pub struct Login {
@@ -124,15 +131,15 @@ pub struct Login {
     /// "Remember password" is ticked. Unticked to begin with: remembering a
     /// password is the player's choice.
     pub remember: bool,
-    /// The account whose password is in the box, put there by the store, or
-    /// brought back with the form after a login with it, and not touched since.
-    /// The first key typed into it replaces it, as a Windows password box
-    /// tabbed into does; and if the name or zone changes, it is taken out
-    /// again, since it belongs to that account only.
+    /// The name and zone ([`Login::place`]) the password in the box was put
+    /// there for, by the store, or brought back with the form after a login
+    /// with it, and not touched since. The first key typed into it replaces
+    /// it, as a Windows password box tabbed into does; and if the name or
+    /// zone changes, it is taken out again. A saved password, kept for the
+    /// name alone, is then offered again for the name on the form.
     ///
     /// Kept here rather than in the screen's `Recall`, so that it comes back
-    /// with the form after a login: a saved password must never go to a zone
-    /// it was not saved for.
+    /// with the form after a login: what came back goes only where it went.
     pub recalled: Option<String>,
     /// The account the store last put a saved password in the box for. Typing
     /// over it does not clear this: it is how a refused login knows the saved
@@ -159,24 +166,25 @@ pub struct Login {
     /// [`Login::saved_in_box`]; and the command line does not play it by
     /// itself.
     pub cut_in_box: bool,
-    /// The account the form named when a key last went into the password box,
-    /// Backspace included. While the form still names it, what is in the box
+    /// The name and zone ([`Login::place`]) the form named when a key last
+    /// went into the password box, Backspace included. While the form still
+    /// names them, what is in the box
     /// is the player's own ([`Login::password_source`]). A change of name or
     /// zone ends it ([`Recall::follow`]).
     ///
     /// [`Recall::follow`]: super::remember::Recall::follow
     pub typed_for: Option<String>,
-    /// Accounts the player has put a key in the password box for on this
-    /// form, Backspace included. The store never fills the box for one of
-    /// them again, however long it stands empty and however often the name
-    /// or zone changes and changes back, as SubSpace's box was never filled
-    /// again once its saved password had been put there at start. Only the
-    /// store saying it has saved the password a login to that name and zone
-    /// got in with opens it again ([`Login::reopens_when_saved`]): what it
-    /// offers then is that password. A login let in with Remember unticked,
-    /// or by a zone that checked no password, saves nothing and opens
-    /// nothing, so a saved password the player had cleared does not come
-    /// back.
+    /// Names ([`Login::account`]) the player has put a key in the password
+    /// box for on this form, Backspace included, in any zone. The store never
+    /// fills the box for one of them again, however long it stands empty and
+    /// however often the name or zone changes and changes back, as SubSpace's
+    /// box was never filled again once its saved password had been put there
+    /// at start. Only the store saying it has saved the password a login with
+    /// that name got in with opens it again ([`Login::reopens_when_saved`]):
+    /// what it offers then is that password. A login let in with Remember
+    /// unticked, or by a zone that checked no password, saves nothing and
+    /// opens nothing, so a saved password the player had cleared does not
+    /// come back.
     pub typed_in: Vec<String>,
     /// The account a login that got in is being saved for, with Remember
     /// ticked. When the store says it has saved it
@@ -348,7 +356,7 @@ impl Login {
         // A password the command line gave is in the box as stars, like a
         // saved one: the first key typed replaces it rather than adding to it.
         if !l.password.is_empty() {
-            l.recalled = l.account();
+            l.recalled = l.place();
             l.given_for_zone = Some(l.server.clone());
         }
         // Start where there's something to type.
@@ -535,16 +543,30 @@ impl Login {
             // password: a later refusal has nothing saved to delete.
             self.saved_in_box = false;
             self.cut_in_box = false;
-            if !self.name.trim().is_empty() {
-                self.forget = Some(oss_credstore::account(&self.name, &self.server));
+            if let Some(who) = oss_credstore::account(&self.name) {
+                self.forget = Some(who);
             }
         }
     }
 
-    /// The account the name and zone add up to, when they add up to one.
+    /// The store's entry for the name on the form, once a zone is picked
+    /// too: one saved password for each name, used for whichever zone is
+    /// picked, as the original clients keep one. What the form keeps for a
+    /// name -- a box the player cleared, a refusal, the Remember tick the
+    /// store set -- is kept by this.
     pub fn account(&self) -> Option<String> {
-        (!self.name.trim().is_empty() && self.server.contains(':'))
-            .then(|| oss_credstore::account(&self.name, &self.server))
+        if !self.server.contains(':') {
+            return None;
+        }
+        oss_credstore::account(&self.name)
+    }
+
+    /// The name and zone together, `name@host:port`: what a password put in
+    /// the box belongs to ([`Login::recalled`], [`Login::typed_for`]).
+    pub fn place(&self) -> Option<String> {
+        let name = self.name.trim().to_lowercase();
+        (!name.is_empty() && self.server.contains(':'))
+            .then(|| format!("{name}@{}", self.server.trim()))
     }
 
     /// Where the password in the box came from, for the log line at Play:
@@ -559,14 +581,14 @@ impl Login {
     ///   like an untouched one.
     /// * `from the command line` -- given with `--password`, untouched.
     pub fn password_source(&self) -> &'static str {
-        let who = self.account();
+        let here = self.place();
         if self.saved_in_box {
             "saved, untouched"
-        } else if who.is_some() && self.typed_for == who {
+        } else if here.is_some() && self.typed_for == here {
             "typed"
         } else if self.cut_in_box {
             "saved, shortened to fit the box"
-        } else if (who.is_some() && self.recalled == who) || self.given_for_zone.is_some() {
+        } else if (here.is_some() && self.recalled == here) || self.given_for_zone.is_some() {
             "from the command line"
         } else {
             "typed"
@@ -631,7 +653,7 @@ impl Login {
                 said
             });
         } else if !self.password.is_empty() {
-            self.recalled.clone_from(&who);
+            self.recalled = self.place();
         }
         self.remember_for = if self.remember { who } else { None };
     }
@@ -676,7 +698,7 @@ impl Login {
     }
 
     /// The player has given the zone a new password from the game: the one
-    /// in the box, and any saved for this name and zone, are no longer right.
+    /// in the box, and the one saved for this name, are no longer right.
     /// The box empties, and the saved one is to be deleted.
     pub fn password_changed(&mut self) {
         self.password.clear();
@@ -737,8 +759,8 @@ impl Login {
                 && (stroke.text.is_some_and(|c| !c.is_control())
                     || stroke.key == Some(KeyCode::Backspace));
             if editing {
-                self.typed_for = self.account();
-                if let Some(who) = self.typed_for.clone() {
+                self.typed_for = self.place();
+                if let Some(who) = self.account() {
                     self.typed_in_for(&who);
                 }
                 self.saved_in_box = false;
@@ -749,8 +771,8 @@ impl Login {
                 // bunched into one frame can change the name first. Wiped,
                 // it is the player's for that one too.
                 let wiped = self.recalled.take();
-                if let Some(who) = &wiped {
-                    self.typed_in_for(who);
+                if let Some(who) = wiped.as_deref().and_then(account_of) {
+                    self.typed_in_for(&who);
                 }
                 if wiped.is_some() || given {
                     self.password.clear();

@@ -658,7 +658,7 @@ impl ApplicationHandler for App {
                     crate::game::remember::Hold::new(
                         std::time::Instant::now(),
                         crate::game::remember::IfNone::Stay,
-                        login.account(),
+                        login.place(),
                     )
                 });
                 let held_for_command_line = hold.is_some();
@@ -2039,7 +2039,7 @@ fn form_frame(
     // anything else between frames, left on the form. A waiting Play is
     // checked against this as well as against the form after this frame's
     // keys, so a change that a later key walks back is still seen.
-    let named_at_start = login.account();
+    let named_at_start = login.place();
     login.set_vault(vault.store().is_some());
     // A password filled in or brought back for one name and zone leaves when
     // they change, whether or not this machine has a password store.
@@ -2141,17 +2141,16 @@ fn form_frame(
         *held_for_command_line = false;
         login.error = None;
     }
-    // A Play waiting for one name and zone's saved password does not go to
-    // another: a key the OS repeats can walk the zone list without taking the
-    // Play back, and the Play would otherwise go to the zone walked to, with
-    // that zone's password or with none. Nor does it survive the form naming
-    // anything else at any moment it waited: the wheel can move the zone
-    // between frames, the store fill that zone's password as the next frame
-    // begins, and a repeating key walk back before this check, so that the
-    // form names the right zone again with the wrong zone's password.
+    // A Play waiting for the saved password, made for one name and zone,
+    // does not go to another: a key the OS repeats can walk the zone list
+    // without taking the Play back, and the Play would otherwise go to the
+    // zone walked to, which the player never pressed Play for. Nor does it
+    // survive the form naming anything else at any moment it waited: the
+    // wheel can move the zone between frames, the store fill the box as the
+    // next frame begins, and a repeating key walk back before this check.
     if hold
         .as_ref()
-        .is_some_and(|h| h.account != login.account() || h.account != named_at_start)
+        .is_some_and(|h| h.account != login.place() || h.account != named_at_start)
     {
         log::info!("the name or zone changed while Play waited: Play is dropped");
         *hold = None;
@@ -2171,7 +2170,7 @@ fn form_frame(
         *hold = Some(remember::Hold::new(
             now,
             remember::IfNone::Play,
-            login.account(),
+            login.place(),
         ));
         *held_for_command_line = false;
         login.error = Some("Looking for a saved password...".into());
@@ -2805,7 +2804,6 @@ mod saved_password_on_the_form {
     const A: &str = "zone-a.example:5000";
     const B: &str = "zone-b.example:5000";
     const SAVED: &str = "Invented12";
-    const SAVED_B: &str = "InventedB9";
     /// The zone's refusal of a wrong password.
     const WRONG: Option<u8> = Some(oss_proto::s2c::login_code::BAD_PASSWORD);
 
@@ -2963,11 +2961,12 @@ mod saved_password_on_the_form {
             }
         }
 
-        /// A store holding `SAVED` for zone A and `SAVED_B` for zone B.
-        fn with_both() -> (Self, Arc<MemoryStore>) {
+        /// A store holding `SAVED` for Pilot: one password, offered for
+        /// zone A and zone B alike.
+        fn with_saved() -> (Self, Arc<MemoryStore>) {
             let mem = Arc::new(MemoryStore::default());
-            mem.save(&account("Pilot", A), SAVED).expect("saved");
-            mem.save(&account("Pilot", B), SAVED_B).expect("saved");
+            mem.save(&account("Pilot").expect("a name"), SAVED)
+                .expect("saved");
             (Self::new(mem.clone()), mem)
         }
 
@@ -3044,7 +3043,7 @@ mod saved_password_on_the_form {
             assert!(done(&self.login), "waited five seconds");
         }
 
-        /// Until the store has put zone A's saved password in the box.
+        /// Until the store has put Pilot's saved password in the box.
         fn filled(&mut self) {
             self.until(|l| l.recalled.is_some());
             assert_eq!(self.login.password, SAVED);
@@ -3124,7 +3123,7 @@ mod saved_password_on_the_form {
     /// another zone does not take it out, and Play sends it.
     #[test]
     fn a_typed_password_stays_when_the_zone_changes() {
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         f.type_text("abc");
         f.walk_to_zone_b();
@@ -3136,47 +3135,58 @@ mod saved_password_on_the_form {
 
     /// Walking to another zone and pressing Enter in one frame, which also
     /// runs the second look at Play: the typed password goes, never an empty
-    /// one; and an untouched saved one gives way to that zone's own.
+    /// one; and an untouched saved one, taken out with zone A, is the name's
+    /// one saved password, put back in for zone B.
     #[test]
     fn enter_on_another_zone_in_the_same_frame() {
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         f.type_text("abc");
         f.login.focus_zones();
         let walk_and_play = [Stroke::press(KeyCode::ArrowDown), enter()];
         assert_eq!(f.play(&walk_and_play), (B.into(), "abc".into()));
 
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         f.login.focus_zones();
         assert_eq!(
             f.play(&walk_and_play),
-            (B.into(), SAVED_B.into()),
-            "zone B's own saved password, not zone A's"
+            (B.into(), SAVED.into()),
+            "the name's one saved password, at zone B too"
         );
     }
 
-    /// The saved password, sent untouched, then the form back -- refused,
-    /// or after playing -- and another zone picked: zone A's password is taken
-    /// out and zone B's looked up.
+    /// The saved password is the name's, for every zone. Sent untouched and
+    /// back after a login that proved nothing about it, another zone picked
+    /// offers it again. Refused as wrong, it is deleted, and no other zone is
+    /// offered it: a wrong saved password costs one try, at one zone.
     #[test]
-    fn a_saved_password_never_follows_the_form_to_another_zone() {
-        for refused in [WRONG, None] {
-            let (mut f, _) = Form::with_both();
-            f.filled();
-            assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
-            f.back(refused);
-            if refused == WRONG {
-                assert!(f.login.password.is_empty(), "a wrong password goes");
-            } else {
-                assert_eq!(f.login.password, SAVED, "back with what was sent");
-            }
-            f.walk_to_zone_b();
-            f.frame(&[]);
-            assert_ne!(f.login.password, SAVED, "refused: {refused:?}");
-            f.until(|l| l.recalled.is_some());
-            assert_eq!(f.play(&[enter()]), (B.into(), SAVED_B.into()));
-        }
+    fn a_saved_password_goes_to_another_zone_only_until_one_refuses_it() {
+        let (mut f, mem) = Form::with_saved();
+        f.filled();
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.back(None);
+        assert_eq!(f.login.password, SAVED, "back with what was sent");
+        f.walk_to_zone_b();
+        f.frame(&[]);
+        f.until(|l| l.recalled.is_some());
+        assert_eq!(f.login.password_source(), "saved, untouched");
+        assert_eq!(f.play(&[enter()]), (B.into(), SAVED.into()));
+
+        f.back(WRONG);
+        assert!(f.login.password.is_empty(), "a wrong password goes");
+        f.frame(&[]);
+        assert!(
+            gone_from(&mem, &account("Pilot").expect("a name")),
+            "deleted"
+        );
+        f.login.focus_zones();
+        f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
+        assert_eq!(f.login.server, A);
+        f.idle(2000);
+        f.wait_frames(20);
+        assert!(f.login.password.is_empty(), "not offered at zone A");
+        assert!(f.frame(&[enter()]).is_none(), "and Enter sends nothing");
     }
 
     /// A login made with a password typed before the store had answered, that
@@ -3185,7 +3195,7 @@ mod saved_password_on_the_form {
     /// gave up waiting for it fills a box no key has gone into.
     #[test]
     fn the_saved_password_is_offered_when_the_store_had_not_answered() {
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.type_text("wrong");
         assert_eq!(f.play(&[enter()]), (A.into(), "wrong".into()));
         // Timed out: says nothing about the password. (Refused as wrong, the
@@ -3204,7 +3214,7 @@ mod saved_password_on_the_form {
         let _opens = OpensOnDrop(gated.clone());
         gated
             .inner
-            .save(&account("Pilot", A), SAVED)
+            .save(&account("Pilot").expect("a name"), SAVED)
             .expect("saved");
         let mut f = Form::new(gated.clone());
         f.idle(600);
@@ -3226,14 +3236,14 @@ mod saved_password_on_the_form {
     /// replaces it, one Backspace empties the box, and it stays empty.
     #[test]
     fn a_refused_saved_password_is_not_offered_again() {
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
         f.back(WRONG);
         f.type_text("x");
         assert_eq!(f.login.password, "x");
 
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
         f.back(WRONG);
@@ -3249,43 +3259,43 @@ mod saved_password_on_the_form {
     /// is not touched: the saved one was never tried.
     #[test]
     fn a_saved_password_refused_as_wrong_is_deleted_only_if_it_was_sent() {
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
         f.back(WRONG);
         f.frame(&[]);
         let start = Instant::now();
-        while mem.load(&account("Pilot", A)).expect("read").is_some()
+        while mem
+            .load(&account("Pilot").expect("a name"))
+            .expect("read")
+            .is_some()
             && start.elapsed() < Duration::from_secs(5)
         {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(
-            mem.load(&account("Pilot", A)).expect("read"),
+            mem.load(&account("Pilot").expect("a name")).expect("read"),
             None,
             "deleted"
         );
-        assert_eq!(
-            mem.load(&account("Pilot", B)).expect("read").as_deref(),
-            Some(SAVED_B),
-            "only that one"
-        );
 
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         f.type_text("Typed1");
         assert_eq!(f.play(&[enter()]), (A.into(), "Typed1".into()));
         f.back(WRONG);
         f.wait_frames(30);
         assert_eq!(
-            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            mem.load(&account("Pilot").expect("a name"))
+                .expect("read")
+                .as_deref(),
             Some(SAVED),
             "typed over: the saved one stays"
         );
 
         // Back from a timeout with it untouched, then refused as wrong on the
         // next try: still the saved password, still deleted.
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
         f.back(None);
@@ -3293,12 +3303,18 @@ mod saved_password_on_the_form {
         f.back(WRONG);
         f.frame(&[]);
         let start = Instant::now();
-        while mem.load(&account("Pilot", A)).expect("read").is_some()
+        while mem
+            .load(&account("Pilot").expect("a name"))
+            .expect("read")
+            .is_some()
             && start.elapsed() < Duration::from_secs(5)
         {
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(mem.load(&account("Pilot", A)).expect("read"), None);
+        assert_eq!(
+            mem.load(&account("Pilot").expect("a name")).expect("read"),
+            None
+        );
     }
 
     /// The password box stops at 31 characters, all the original client
@@ -3368,7 +3384,7 @@ mod saved_password_on_the_form {
             Some(login_code::LOCKED),
             Some(login_code::FULL),
         ] {
-            let (mut f, _) = Form::with_both();
+            let (mut f, _) = Form::with_saved();
             f.filled();
             assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
             f.back(refused);
@@ -3382,7 +3398,7 @@ mod saved_password_on_the_form {
 
         // A wrong-password refusal does: the box comes back empty, and the
         // zone picked again does not offer it.
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
         f.back(Some(login_code::BAD_PASSWORD));
@@ -3403,13 +3419,16 @@ mod saved_password_on_the_form {
         assert!(f.login.error.is_some(), "and the form says why");
     }
 
-    /// Walking to a zone with nothing saved and pressing Enter in one frame:
-    /// zone A's password leaves the box, and the empty box is not sent.
+    /// The password that came back with the form for zone A, typed, in the
+    /// box: walking to zone B and pressing Enter in one frame takes it out,
+    /// the saved one is not put in its place, and the empty box is not sent.
     #[test]
-    fn a_zone_with_nothing_saved_gets_no_empty_password() {
-        let (mut f, mem) = Form::with_both();
-        mem.forget(&account("Pilot", B)).expect("forgot");
+    fn a_returned_password_leaving_with_its_zone_sends_no_empty_one() {
+        let (mut f, _) = Form::with_saved();
         f.filled();
+        f.type_text("TypedForA");
+        assert_eq!(f.play(&[enter()]), (A.into(), "TypedForA".into()));
+        f.back(None);
         f.login.focus_zones();
         let walk_and_play = [Stroke::press(KeyCode::ArrowDown), enter()];
         assert!(f.frame(&walk_and_play).is_none());
@@ -3419,10 +3438,12 @@ mod saved_password_on_the_form {
 
     /// The same by clicks: a zone row, then Play.
     #[test]
-    fn clicking_a_zone_with_nothing_saved_then_play_sends_nothing() {
-        let (mut f, mem) = Form::with_both();
-        mem.forget(&account("Pilot", B)).expect("forgot");
+    fn clicking_a_zone_away_from_a_returned_password_then_play_sends_nothing() {
+        let (mut f, _) = Form::with_saved();
         f.filled();
+        f.type_text("TypedForA");
+        assert_eq!(f.play(&[enter()]), (A.into(), "TypedForA".into()));
+        f.back(None);
         assert!(f.click(Spot::Zone(1), &[]).is_none());
         assert!(f.click(Spot::Play, &[]).is_none());
         sends_nothing(&mut f);
@@ -3449,19 +3470,26 @@ mod saved_password_on_the_form {
         }
     }
 
-    /// A typed password the zone let in does not follow the form to another
-    /// zone or another name: it leaves, and that account's own saved password
-    /// is looked up.
+    /// A typed password that came back with the form does not follow it to
+    /// another zone or another name: it leaves. The name's saved password is
+    /// not put in its place, since the player typed for that name; another
+    /// name with nothing saved gets nothing either.
     #[test]
     fn a_returned_password_stays_with_its_own_name_and_zone() {
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         f.type_text("TypedForA");
         assert_eq!(f.play(&[enter()]), (A.into(), "TypedForA".into()));
         f.back(None);
         f.walk_to_zone_b();
-        f.until(|l| l.recalled.is_some());
-        assert_eq!(f.play(&[enter()]), (B.into(), SAVED_B.into()));
+        f.frame(&[]);
+        f.idle(1000);
+        assert!(f.login.password.is_empty(), "left with zone A");
+        assert!(f.frame(&[enter()]).is_none());
+        sends_nothing(&mut f);
+        f.login.focus_on(Field::Password);
+        f.type_text("TypedForB");
+        assert_eq!(f.play(&[enter()]), (B.into(), "TypedForB".into()));
         f.back(None);
         f.login.name = "Someone".into();
         f.idle(1000);
@@ -3474,7 +3502,7 @@ mod saved_password_on_the_form {
     /// click on its box or label, unticks, and unticking deletes.
     #[test]
     fn only_space_unticks_remember() {
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         // Well after the store ticked it: an untick meant as one.
         f.idle(800);
@@ -3484,7 +3512,9 @@ mod saved_password_on_the_form {
         f.wait_frames(20);
         assert!(f.login.remember, "still ticked");
         assert_eq!(
-            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            mem.load(&account("Pilot").expect("a name"))
+                .expect("read")
+                .as_deref(),
             Some(SAVED),
             "still saved"
         );
@@ -3528,7 +3558,7 @@ mod saved_password_on_the_form {
     #[test]
     fn a_wrong_password_never_goes_again_unchanged() {
         for keys in [vec![enter()], vec![backspace(), enter()]] {
-            let (mut f, _) = Form::with_both();
+            let (mut f, _) = Form::with_saved();
             f.filled();
             assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
             f.login.error = Some("The zone refused the login: Bad password.".into());
@@ -3554,7 +3584,8 @@ mod saved_password_on_the_form {
     #[test]
     fn an_unreadable_store_sends_nothing() {
         let mem = Arc::new(MemoryStore::default());
-        mem.save(&account("Pilot", A), SAVED).expect("saved");
+        mem.save(&account("Pilot").expect("a name"), SAVED)
+            .expect("saved");
         mem.lock(true);
         let mut f = Form::new(mem.clone());
         f.idle(600);
@@ -3580,7 +3611,7 @@ mod saved_password_on_the_form {
     /// it, though pings re-sorted the list before the click was read.
     #[test]
     fn a_click_picks_the_zone_that_was_drawn() {
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.drawn = Some(vec![(0, A.to_string()), (1, B.to_string())]);
         f.browser.zones.reverse();
         assert!(f.click(Spot::Zone(1), &[]).is_none());
@@ -3590,11 +3621,11 @@ mod saved_password_on_the_form {
 
     /// Pins the rule rather than guarding a code path: the save reads only the
     /// form, which a redirect never changes, so the password goes under the
-    /// zone the player picked -- the entry they will pick next time, on the
-    /// same billing network -- and never under the address redirected to.
+    /// name on the form, the one entry every zone is offered, whatever
+    /// server the connection was sent on to.
     #[test]
     fn a_redirected_login_is_saved_under_the_zone_picked() {
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         f.type_text("NewOne7");
         assert_eq!(f.play(&[enter()]), (A.into(), "NewOne7".into()));
@@ -3606,13 +3637,15 @@ mod saved_password_on_the_form {
             .recv_timeout(Duration::from_secs(5))
             .expect("saved");
         assert_eq!(
-            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            mem.load(&account("Pilot").expect("a name"))
+                .expect("read")
+                .as_deref(),
             Some("NewOne7")
         );
         assert_eq!(
-            mem.load(&account("Pilot", "redirected.example:5000"))
-                .expect("read"),
-            None
+            mem.load("pilot@redirected.example:5000").expect("read"),
+            None,
+            "nothing under the server redirected to"
         );
     }
 
@@ -3621,7 +3654,7 @@ mod saved_password_on_the_form {
     /// and Enter sends nothing.
     #[test]
     fn any_wrong_password_refusal_closes_the_saved_one() {
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.type_text(SAVED);
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
         f.back(WRONG);
@@ -3654,10 +3687,10 @@ mod saved_password_on_the_form {
     }
 
     /// Walking the list and clicking Remember's box in one frame unticks the
-    /// zone the tick was shown for: its saved password goes, the other stays.
+    /// name the tick was shown for: its one saved password goes.
     #[test]
-    fn an_untick_belongs_to_the_zone_it_was_shown_for() {
-        let (mut f, mem) = Form::with_both();
+    fn an_untick_belongs_to_the_name_it_was_shown_for() {
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         // Well after the store ticked it: an untick meant as one.
         f.idle(800);
@@ -3668,14 +3701,9 @@ mod saved_password_on_the_form {
         );
         f.wait_frames(30);
         assert_eq!(
-            mem.load(&account("Pilot", A)).expect("read"),
+            mem.load(&account("Pilot").expect("a name")).expect("read"),
             None,
             "A's went"
-        );
-        assert_eq!(
-            mem.load(&account("Pilot", B)).expect("read").as_deref(),
-            Some(SAVED_B),
-            "B's stays"
         );
     }
 
@@ -3714,7 +3742,7 @@ mod saved_password_on_the_form {
             _ => panic!("Play should connect"),
         }
 
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         f.login.focus_zones();
         let choice = f.click(
@@ -3750,7 +3778,8 @@ mod saved_password_on_the_form {
     fn a_saved_password_longer_than_a_login_sends() {
         let long = "x".repeat(40);
         let mem = Arc::new(MemoryStore::default());
-        mem.save(&account("Pilot", A), &long).expect("saved");
+        mem.save(&account("Pilot").expect("a name"), &long)
+            .expect("saved");
         let mut f = Form::new(mem.clone());
         f.until(|l| !l.password.is_empty());
         assert_eq!(f.login.password, "x".repeat(31), "as far as a login sends");
@@ -3761,11 +3790,15 @@ mod saved_password_on_the_form {
         assert_eq!(f.play(&[enter()]), (A.into(), "x".repeat(31)));
         f.back(WRONG);
         f.frame(&[]);
-        assert!(gone_from(&mem, &account("Pilot", A)), "deleted");
+        assert!(
+            gone_from(&mem, &account("Pilot").expect("a name")),
+            "deleted"
+        );
 
         // Typed over, it is the player's: refused, the saved one is not
         // what was tried, and stays.
-        mem.save(&account("Pilot", A), &long).expect("saved");
+        mem.save(&account("Pilot").expect("a name"), &long)
+            .expect("saved");
         let mut f = Form::new(mem.clone());
         f.until(|l| !l.password.is_empty());
         f.type_text("other1");
@@ -3774,7 +3807,9 @@ mod saved_password_on_the_form {
         f.back(WRONG);
         f.wait_frames(30);
         assert_eq!(
-            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            mem.load(&account("Pilot").expect("a name"))
+                .expect("read")
+                .as_deref(),
             Some(long.as_str()),
             "typed over: kept"
         );
@@ -3794,14 +3829,14 @@ mod saved_password_on_the_form {
     #[test]
     fn the_command_line_does_not_play_a_cut_saved_password_by_itself() {
         let mem = Arc::new(MemoryStore::default());
-        mem.save(&account("Pilot", A), &"x".repeat(40))
+        mem.save(&account("Pilot").expect("a name"), &"x".repeat(40))
             .expect("saved");
         let mut f = Form::new(mem.clone());
         f.login.focus_on(Field::Name);
         f.hold = Some(remember::Hold::new(
             f.now,
             remember::IfNone::Stay,
-            f.login.account(),
+            f.login.place(),
         ));
         f.held = true;
         f.wait_frames(60);
@@ -3814,11 +3849,11 @@ mod saved_password_on_the_form {
         assert_eq!(f.play(&[enter()]), (A.into(), "x".repeat(31)));
 
         // The control: a saved password that fits plays by itself.
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.hold = Some(remember::Hold::new(
             f.now,
             remember::IfNone::Stay,
-            f.login.account(),
+            f.login.place(),
         ));
         f.held = true;
         let mut sent = None;
@@ -3845,7 +3880,8 @@ mod saved_password_on_the_form {
             (long.clone(), long[..31].to_string()),
         ] {
             let mem = Arc::new(MemoryStore::default());
-            mem.save(&account("Pilot", A), &saved).expect("saved");
+            mem.save(&account("Pilot").expect("a name"), &saved)
+                .expect("saved");
             let mut f = Form::new(mem.clone());
             // Typed at once, before the store has been asked.
             f.type_text(&typed);
@@ -3853,21 +3889,26 @@ mod saved_password_on_the_form {
             assert_eq!(f.play(&[enter()]), (A.into(), typed.clone()));
             f.back(WRONG);
             f.frame(&[]);
-            assert!(gone_from(&mem, &account("Pilot", A)), "{typed:?}: deleted");
+            assert!(
+                gone_from(&mem, &account("Pilot").expect("a name")),
+                "{typed:?}: deleted"
+            );
         }
 
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.type_text("Different1");
         assert_eq!(f.play(&[enter()]), (A.into(), "Different1".into()));
         f.back(WRONG);
         f.wait_frames(30);
         assert_eq!(
-            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            mem.load(&account("Pilot").expect("a name"))
+                .expect("read")
+                .as_deref(),
             Some(SAVED),
             "a different one refused: kept"
         );
 
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.type_text(SAVED);
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
         f.recall = back_on_the_form(
@@ -3880,7 +3921,9 @@ mod saved_password_on_the_form {
         );
         f.wait_frames(30);
         assert_eq!(
-            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            mem.load(&account("Pilot").expect("a name"))
+                .expect("read")
+                .as_deref(),
             Some(SAVED),
             "refused by a redirect's server: kept"
         );
@@ -3895,7 +3938,7 @@ mod saved_password_on_the_form {
     #[test]
     fn a_refused_saved_password_is_deleted_even_if_the_window_closes_at_once() {
         for typed in [false, true] {
-            let (mut f, mem) = Form::with_both();
+            let (mut f, mem) = Form::with_saved();
             if typed {
                 f.login.password.clear();
                 f.type_text(SAVED);
@@ -3908,7 +3951,7 @@ mod saved_password_on_the_form {
             // for the store as it does at exit.
             remember::finish_pending(Duration::from_secs(2));
             assert_eq!(
-                mem.load(&account("Pilot", A)).expect("read"),
+                mem.load(&account("Pilot").expect("a name")).expect("read"),
                 None,
                 "typed: {typed}"
             );
@@ -3921,7 +3964,7 @@ mod saved_password_on_the_form {
     fn a_save_is_marked_only_once_made_and_a_refused_one_is_shown() {
         use oss_proto::s2c::login_code;
         for refuse in [false, true] {
-            let (mut f, mem) = Form::with_both();
+            let (mut f, mem) = Form::with_saved();
             f.filled();
             f.login.password.clear();
             f.type_text("Right9");
@@ -3944,7 +3987,7 @@ mod saved_password_on_the_form {
                 refuse,
                 "refused: {refuse}: {error:?}"
             );
-            let kept = mem.load(&account("Pilot", A)).expect("read");
+            let kept = mem.load(&account("Pilot").expect("a name")).expect("read");
             assert_eq!(kept.as_deref(), Some(if refuse { SAVED } else { "Right9" }));
         }
     }
@@ -3954,7 +3997,7 @@ mod saved_password_on_the_form {
     #[test]
     fn a_delete_the_store_refuses_is_shown() {
         // The zone refuses the saved password.
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
         mem.lock(true);
@@ -3969,7 +4012,7 @@ mod saved_password_on_the_form {
             "{error:?}"
         );
         // A typed password equal to the saved one, refused.
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         f.login.password.clear();
         f.type_text(SAVED);
@@ -3985,7 +4028,7 @@ mod saved_password_on_the_form {
             "{error:?}"
         );
         // Remember unticked.
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         mem.lock(true);
         f.login.toggle_remember();
@@ -4007,7 +4050,7 @@ mod saved_password_on_the_form {
     #[test]
     fn a_new_password_sent_from_the_game_deletes_the_saved_one() {
         use oss_proto::s2c::login_code;
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
         let store: Arc<dyn PasswordStore> = mem.clone();
@@ -4019,16 +4062,14 @@ mod saved_password_on_the_form {
         );
         // In the game: ?password=New
         a_new_password_was_sent(&mut f.login, &f.vault);
-        assert!(gone_from(&mem, &account("Pilot", A)), "deleted");
+        assert!(
+            gone_from(&mem, &account("Pilot").expect("a name")),
+            "deleted"
+        );
         f.back(None);
         f.wait_frames(20);
         assert_eq!(f.login.password, "", "the box is empty");
         assert!(f.frame(&[enter()]).is_none(), "Play sends nothing");
-        assert_eq!(
-            mem.load(&account("Pilot", B)).expect("read").as_deref(),
-            Some(SAVED_B),
-            "another zone's is kept"
-        );
     }
 
     /// A run that went straight into a zone from the command line has no form;
@@ -4037,7 +4078,7 @@ mod saved_password_on_the_form {
     /// not the old password the command line gave.
     #[test]
     fn a_new_password_sent_from_a_game_with_no_form_deletes_the_saved_one() {
-        let (f, mem) = Form::with_both();
+        let (f, mem) = Form::with_saved();
         let options = crate::cli::parse_args(
             ["--server", A, "--name", "Pilot", "--password", "Old1"]
                 .into_iter()
@@ -4051,15 +4092,13 @@ mod saved_password_on_the_form {
             front_end.get_or_insert_with(|| form_for_run(&options)),
             &f.vault,
         );
-        assert!(gone_from(&mem, &account("Pilot", A)), "deleted");
+        assert!(
+            gone_from(&mem, &account("Pilot").expect("a name")),
+            "deleted"
+        );
         let login = front_end.expect("a form");
         assert_eq!((login.name.as_str(), login.server.as_str()), ("Pilot", A));
         assert_eq!(login.password, "", "the box is empty");
-        assert_eq!(
-            mem.load(&account("Pilot", B)).expect("read").as_deref(),
-            Some(SAVED_B),
-            "another zone's is kept"
-        );
     }
 
     /// A `?password=` line typed in the game goes the whole way: the chat
@@ -4071,7 +4110,7 @@ mod saved_password_on_the_form {
     fn a_password_line_typed_in_the_game_reaches_the_delete() {
         use crate::game::chat::{self, ChatContext, Line};
         use crate::game::sandbox::send_chat_line;
-        let (f, mem) = Form::with_both();
+        let (f, mem) = Form::with_saved();
         let options = crate::cli::parse_args(
             ["--server", A, "--name", "Pilot", "--password", "Old1"]
                 .into_iter()
@@ -4112,7 +4151,9 @@ mod saved_password_on_the_form {
         password_changed_in_the_game(&mut changed, &mut front_end, &options, &f.vault);
         assert!(front_end.is_none(), "nothing to act on");
         assert_eq!(
-            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            mem.load(&account("Pilot").expect("a name"))
+                .expect("read")
+                .as_deref(),
             Some(SAVED),
             "kept"
         );
@@ -4121,15 +4162,13 @@ mod saved_password_on_the_form {
         assert!(changed, "the line says it changed the password");
         password_changed_in_the_game(&mut changed, &mut front_end, &options, &f.vault);
         assert!(!changed, "taken once");
-        assert!(gone_from(&mem, &account("Pilot", A)), "deleted");
+        assert!(
+            gone_from(&mem, &account("Pilot").expect("a name")),
+            "deleted"
+        );
         let login = front_end.expect("a form");
         assert_eq!((login.name.as_str(), login.server.as_str()), ("Pilot", A));
         assert_eq!(login.password, "", "the box is empty");
-        assert_eq!(
-            mem.load(&account("Pilot", B)).expect("read").as_deref(),
-            Some(SAVED_B),
-            "another zone's is kept"
-        );
     }
 
     /// A run that went straight into a zone with `--password` and was refused
@@ -4144,7 +4183,7 @@ mod saved_password_on_the_form {
             ("Other1", false, false),
             (SAVED, true, false),
         ] {
-            let (f, mem) = Form::with_both();
+            let (f, mem) = Form::with_saved();
             let options = crate::cli::parse_args(
                 ["--server", A, "--name", "Pilot", "--password", given]
                     .into_iter()
@@ -4166,16 +4205,13 @@ mod saved_password_on_the_form {
             remember::finish_pending(Duration::from_secs(2));
             let case = format!("{given:?}, redirected {redirected}");
             assert_eq!(
-                mem.load(&account("Pilot", A)).expect("read").is_none(),
+                mem.load(&account("Pilot").expect("a name"))
+                    .expect("read")
+                    .is_none(),
                 deleted,
                 "{case}"
             );
             assert!(front_end.is_some(), "kept with the run: {case}");
-            assert_eq!(
-                mem.load(&account("Pilot", B)).expect("read").as_deref(),
-                Some(SAVED_B),
-                "another zone's is kept: {case}"
-            );
         }
     }
 
@@ -4184,10 +4220,10 @@ mod saved_password_on_the_form {
     /// has seen it, and one who goes back to the form finds it there.
     #[test]
     fn a_store_refusal_is_said_in_the_game_and_kept_for_the_form() {
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         let store = f.vault.store().expect("a store");
         mem.lock(true);
-        let _ = remember::forget(&store, account("Pilot", A));
+        let _ = remember::forget(&store, account("Pilot").expect("a name"));
         remember::finish_pending(Duration::from_secs(2));
         mem.lock(false);
         let said = remember::refusals_for_the_game(&store);
@@ -4215,7 +4251,7 @@ mod saved_password_on_the_form {
     #[test]
     fn entering_reopens_the_account_and_saves_only_a_checked_password() {
         use oss_proto::s2c::login_code;
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         f.type_text("typo");
         assert_eq!(f.play(&[enter()]), (A.into(), "typo".into()));
@@ -4237,7 +4273,9 @@ mod saved_password_on_the_form {
         );
         f.wait_frames(10);
         assert_eq!(
-            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            mem.load(&account("Pilot").expect("a name"))
+                .expect("read")
+                .as_deref(),
             Some(SAVED),
             "unchecked: not saved"
         );
@@ -4251,7 +4289,9 @@ mod saved_password_on_the_form {
         .recv_timeout(Duration::from_secs(5))
         .expect("saved");
         assert_eq!(
-            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            mem.load(&account("Pilot").expect("a name"))
+                .expect("read")
+                .as_deref(),
             Some("Right9")
         );
         f.back(None);
@@ -4285,7 +4325,7 @@ mod saved_password_on_the_form {
     /// answers; with no store on the machine it is dropped.
     #[test]
     fn a_delete_asked_for_before_the_store_is_known_waits_for_it() {
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.login.remember = true;
         f.login.toggle_remember();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -4293,7 +4333,9 @@ mod saved_password_on_the_form {
         hand_deletes_to_the_store(&mut f.login, None, &vault);
         remember::finish_pending(Duration::from_secs(2));
         assert_eq!(
-            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            mem.load(&account("Pilot").expect("a name"))
+                .expect("read")
+                .as_deref(),
             Some(SAVED),
             "not yet: no store is known"
         );
@@ -4302,12 +4344,12 @@ mod saved_password_on_the_form {
         vault.wait(Duration::from_secs(2));
         hand_deletes_to_the_store(&mut f.login, None, &vault);
         assert!(
-            gone_from(&mem, &account("Pilot", A)),
+            gone_from(&mem, &account("Pilot").expect("a name")),
             "made once it is known"
         );
 
         // No store on the machine: the request goes with nothing to do.
-        let (mut f, _mem) = Form::with_both();
+        let (mut f, _mem) = Form::with_saved();
         f.login.remember = true;
         f.login.toggle_remember();
         hand_deletes_to_the_store(&mut f.login, None, &Vault::None);
@@ -4333,7 +4375,7 @@ mod saved_password_on_the_form {
                 let _opens = OpensOnDrop(gated.clone());
                 gated
                     .inner
-                    .save(&account("Pilot", A), SAVED)
+                    .save(&account("Pilot").expect("a name"), SAVED)
                     .expect("saved");
                 let mut f = Form::new(gated.clone());
                 if space {
@@ -4362,7 +4404,7 @@ mod saved_password_on_the_form {
                 assert_eq!(
                     gated
                         .inner
-                        .load(&account("Pilot", A))
+                        .load(&account("Pilot").expect("a name"))
                         .expect("read")
                         .as_deref(),
                     Some(SAVED),
@@ -4370,12 +4412,12 @@ mod saved_password_on_the_form {
                 );
             }
         }
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         f.idle(1000);
         f.click(Spot::Field(Field::Remember), &[]);
         assert!(!f.login.remember, "well after: unticked");
-        assert!(gone_from(&mem, &account("Pilot", A)));
+        assert!(gone_from(&mem, &account("Pilot").expect("a name")));
     }
 
     /// Enter straight after the form comes back -- refused for any reason, a
@@ -4389,7 +4431,7 @@ mod saved_password_on_the_form {
             Some(login_code::LOCKED),
             None,
         ] {
-            let (mut f, _) = Form::with_both();
+            let (mut f, _) = Form::with_saved();
             f.filled();
             assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
             f.back_at_once(refused);
@@ -4420,7 +4462,7 @@ mod saved_password_on_the_form {
     fn a_click_on_play_straight_after_the_form_comes_back_sends_nothing() {
         use oss_proto::s2c::login_code;
         for refused in [Some(login_code::SERVER_BUSY), None] {
-            let (mut f, _) = Form::with_both();
+            let (mut f, _) = Form::with_saved();
             f.filled();
             assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
             f.back_at_once(refused);
@@ -4434,7 +4476,7 @@ mod saved_password_on_the_form {
             }
         }
         // A letter typed in the frame of a held-back click is not lost.
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         f.type_text("ab");
         assert!(matches!(f.frame(&[enter()]), Some(Choice::Connect(_))));
@@ -4451,12 +4493,14 @@ mod saved_password_on_the_form {
     /// password is kept.
     #[test]
     fn a_stray_letter_then_enter_sends_the_letter() {
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         f.frame(&[key('x')]);
         assert_eq!(f.play(&[enter()]), (A.into(), "x".into()));
         assert_eq!(
-            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            mem.load(&account("Pilot").expect("a name"))
+                .expect("read")
+                .as_deref(),
             Some(SAVED)
         );
     }
@@ -4529,7 +4573,7 @@ mod saved_password_on_the_form {
     #[test]
     fn a_password_of_only_spaces_is_not_sent() {
         for spaces in [" ", "   "] {
-            let (mut f, _) = Form::with_both();
+            let (mut f, _) = Form::with_saved();
             f.filled();
             f.type_text(spaces);
             assert_eq!(f.login.password, spaces);
@@ -4537,7 +4581,7 @@ mod saved_password_on_the_form {
             assert_eq!(f.login.error.as_deref(), Some("Enter your password"));
             f.wait_frames(30);
         }
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         f.type_text("a b ");
         assert_eq!(f.play(&[enter()]), (A.into(), "a b ".into()));
@@ -4654,7 +4698,7 @@ mod saved_password_on_the_form {
         let store = Arc::new(Counting::default());
         store
             .inner
-            .save(&account("Pilot", address), SAVED)
+            .save(&account("Pilot").expect("a name"), SAVED)
             .expect("saved");
         let mut f = Form::new(store.clone());
         f.login.server = address.into();
@@ -4756,7 +4800,7 @@ mod saved_password_on_the_form {
         );
         assert_eq!(
             store
-                .load(&account("Pilot", &addr_a))
+                .load(&account("Pilot").expect("a name"))
                 .expect("read")
                 .as_deref(),
             Some(SAVED)
@@ -4772,7 +4816,7 @@ mod saved_password_on_the_form {
         // Another name on the same zone is its own account: offered.
         store
             .inner
-            .save(&account("Other", &addr_a), "OtherPw99")
+            .save(&account("Other").expect("a name"), "OtherPw99")
             .expect("saved");
         f.login.name = "Other".into();
         f.until(|l| l.recalled.is_some());
@@ -4825,9 +4869,14 @@ mod saved_password_on_the_form {
         remember::finish_pending(Duration::from_secs(2));
         assert_eq!(
             *store.forgets.lock().expect("f"),
-            vec![account("Pilot", &addr_a)]
+            vec![account("Pilot").expect("a name")]
         );
-        assert_eq!(store.load(&account("Pilot", &addr_a)).expect("read"), None);
+        assert_eq!(
+            store
+                .load(&account("Pilot").expect("a name"))
+                .expect("read"),
+            None
+        );
         assert!(f.login.password.is_empty());
     }
 
@@ -4904,7 +4953,7 @@ mod saved_password_on_the_form {
         assert!(store.forgets.lock().expect("f").is_empty());
         assert_eq!(
             store
-                .load(&account("Pilot", &addr_a))
+                .load(&account("Pilot").expect("a name"))
                 .expect("read")
                 .as_deref(),
             Some(SAVED)
@@ -4917,7 +4966,7 @@ mod saved_password_on_the_form {
     #[test]
     fn a_click_on_play_at_the_edges_of_the_moment() {
         use oss_proto::s2c::login_code;
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
         f.back_at_once(Some(login_code::SERVER_BUSY));
@@ -4935,7 +4984,7 @@ mod saved_password_on_the_form {
         );
         // No Enter was ever pressed, so `filter` never cleared the guard:
         // a click is still let through long after.
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
         f.back_at_once(None);
@@ -4943,17 +4992,17 @@ mod saved_password_on_the_form {
         f.idle(5000);
         assert!(matches!(f.click(Spot::Play, &[]), Some(Choice::Connect(_))));
         // The other buttons act at once (not logins).
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         f.back_at_once(None);
         assert!(matches!(f.click(Spot::Quit, &[]), Some(Choice::Quit)));
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         f.back_at_once(None);
         assert!(matches!(f.click(Spot::Sandbox, &[]), Some(Choice::Sandbox)));
         // Enter held from before the form came back, past 500 ms: Enter is
         // still held back, a click on Play is not.
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
         f.back_at_once(None);
@@ -4967,7 +5016,7 @@ mod saved_password_on_the_form {
     #[test]
     fn a_password_saved_this_run_then_refused_is_deleted() {
         use oss_proto::s2c::login_code;
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         f.type_text("NewOne7");
         assert!(matches!(f.frame(&[enter()]), Some(Choice::Connect(_))));
@@ -4985,7 +5034,7 @@ mod saved_password_on_the_form {
         assert_eq!(f.play(&[enter()]), (A.into(), "NewOne7".into()));
         f.back_at_once(WRONG);
         f.frame(&[]);
-        assert!(gone_from(&mem, &account("Pilot", A)));
+        assert!(gone_from(&mem, &account("Pilot").expect("a name")));
     }
 
     /// A name or password with a character outside plain English, refused as
@@ -5038,7 +5087,7 @@ mod saved_password_on_the_form {
     /// Then typing replaces it.
     #[test]
     fn keys_that_do_not_type_leave_the_saved_password() {
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         let around = f.login.fields().len();
         for _ in 0..around {
@@ -5049,7 +5098,7 @@ mod saved_password_on_the_form {
         assert_eq!(f.login.password, SAVED);
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
 
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         for _ in 0..around {
             f.frame(&[tab()]);
@@ -5156,11 +5205,7 @@ mod saved_password_on_the_form {
         let _opens = OpensOnDrop(gated.clone());
         gated
             .inner
-            .save(&account("Pilot", A), SAVED)
-            .expect("saved");
-        gated
-            .inner
-            .save(&account("Pilot", B), SAVED_B)
+            .save(&account("Pilot").expect("a name"), SAVED)
             .expect("saved");
         let mut f = Form::new(gated.clone());
         f.idle(600);
@@ -5176,7 +5221,7 @@ mod saved_password_on_the_form {
         f.wait_frames(60);
         assert_eq!(
             f.play(&[enter()]),
-            (B.into(), SAVED_B.into()),
+            (B.into(), SAVED.into()),
             "pressed again"
         );
     }
@@ -5184,30 +5229,31 @@ mod saved_password_on_the_form {
     /// A waiting Play, the zone moved under it by the mouse wheel between
     /// frames -- which is neither a key nor a click -- and walked back by a
     /// key the OS repeats in the next frame, after the store has filled the
-    /// other zone's saved password. The Play is dropped: zone B's password
-    /// never goes to zone A, nor anything else until Play is pressed again.
+    /// box for zone B. The Play is dropped: nothing goes to zone A until
+    /// Play is pressed again.
     #[test]
-    fn a_waiting_play_never_takes_another_zones_password_to_its_own() {
+    fn a_waiting_play_is_dropped_when_the_zone_moves_under_it() {
         let mem = Arc::new(MemoryStore::default());
-        mem.save(&account("Pilot", B), SAVED_B).expect("saved");
+        mem.save(&account("Pilot").expect("a name"), SAVED)
+            .expect("saved");
         let mut f = Form::new(mem);
         f.walk_to_zone_b();
         f.until(|l| l.recalled.is_some());
-        assert_eq!(f.login.password, SAVED_B);
+        assert_eq!(f.login.password, SAVED);
 
-        // Up to zone A and Enter in one frame: zone B's password leaves the
-        // box, and the Play waits for zone A's lookup.
+        // Up to zone A and Enter in one frame: the password put in for zone
+        // B leaves the box, and the Play waits for it to be put in again.
         let up = Stroke::press(KeyCode::ArrowUp);
         assert!(f.frame(&[up, enter()]).is_none());
         assert_eq!(f.login.server, A);
-        assert!(f.hold.is_some(), "Play waits for zone A's saved password");
+        assert!(f.hold.is_some(), "Play waits for the saved password");
 
         // The wheel, as the window's handler does it, between frames.
         f.browser.select(1);
         f.login.focus_zones();
         f.login.server = B.into();
 
-        // The next frame: the store fills zone B's password; the repeating
+        // The next frame: the store fills the box for zone B; the repeating
         // Up walks back to zone A.
         f.now += Duration::from_millis(400);
         let sent = f.frame(&[up.repeated(true)]);
@@ -5230,7 +5276,7 @@ mod saved_password_on_the_form {
         let _opens = OpensOnDrop(gated.clone());
         gated
             .inner
-            .save(&account("Pilot", A), SAVED)
+            .save(&account("Pilot").expect("a name"), SAVED)
             .expect("saved");
         let mut f = Form::new(gated.clone());
         f.login.remember = true;
@@ -5250,7 +5296,7 @@ mod saved_password_on_the_form {
     /// delete is queued first, the store is not asked, and nothing comes back.
     #[test]
     fn unticking_just_before_the_first_lookup_is_final() {
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.login.remember = true;
         f.idle(384);
         assert!(!f.recall.looking(), "not asked yet");
@@ -5260,14 +5306,17 @@ mod saved_password_on_the_form {
         f.wait_frames(60);
         assert!(f.login.password.is_empty(), "not filled");
         assert!(!f.login.remember, "not ticked again");
-        assert_eq!(mem.load(&account("Pilot", A)).expect("read"), None);
+        assert_eq!(
+            mem.load(&account("Pilot").expect("a name")).expect("read"),
+            None
+        );
     }
 
     /// Unticking and pressing Play in the same frame still deletes the saved
     /// password, though the screen does not run again once Play has gone.
     #[test]
     fn unticking_and_playing_in_one_frame_deletes() {
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         // Well after the store ticked it: an untick meant as one.
         f.idle(800);
@@ -5275,12 +5324,18 @@ mod saved_password_on_the_form {
         let choice = f.frame(&[Stroke::press(KeyCode::Space).typing(' '), enter()]);
         assert!(matches!(choice, Some(Choice::Connect(_))));
         let start = Instant::now();
-        while mem.load(&account("Pilot", A)).expect("read").is_some()
+        while mem
+            .load(&account("Pilot").expect("a name"))
+            .expect("read")
+            .is_some()
             && start.elapsed() < Duration::from_secs(5)
         {
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(mem.load(&account("Pilot", A)).expect("read"), None);
+        assert_eq!(
+            mem.load(&account("Pilot").expect("a name")).expect("read"),
+            None
+        );
     }
 
     /// A key the OS repeats that types a letter takes back a waiting Play, as
@@ -5291,7 +5346,7 @@ mod saved_password_on_the_form {
         let _opens = OpensOnDrop(gated.clone());
         gated
             .inner
-            .save(&account("Pilot", A), SAVED)
+            .save(&account("Pilot").expect("a name"), SAVED)
             .expect("saved");
         let mut f = Form::new(gated.clone());
         f.idle(600);
@@ -5313,7 +5368,7 @@ mod saved_password_on_the_form {
         f.hold = Some(remember::Hold::new(
             f.now,
             remember::IfNone::Stay,
-            f.login.account(),
+            f.login.place(),
         ));
         f.held = true;
         f.wait_frames(60);
@@ -5341,7 +5396,7 @@ mod saved_password_on_the_form {
             ("Backspace held", |f| f.hold_backspace(40)),
         ];
         for (how, clear) in ways {
-            let (mut f, _) = Form::with_both();
+            let (mut f, _) = Form::with_saved();
             f.filled();
             assert!(f.login.remember, "{how}: ticked with it");
             clear(&mut f);
@@ -5375,28 +5430,31 @@ mod saved_password_on_the_form {
         assert!(f.hold.is_none(), "{how}: nor waits for the store");
     }
 
-    /// A cleared box stays cleared for that name and zone on this form:
-    /// picking another zone and coming back, or changing the name and
-    /// changing it back, does not put the saved password back. Another zone
+    /// A cleared box stays cleared for that name on this form, in every zone:
+    /// picking another zone, and coming back, or changing the name and
+    /// changing it back, does not put the saved password back. Another name
     /// the player has not typed for is offered its own.
     #[test]
     fn a_cleared_box_stays_cleared_when_the_zone_or_name_changes_and_changes_back() {
-        let (mut f, _) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
+        mem.save(&account("Other").expect("a name"), "OtherPw9")
+            .expect("saved");
         f.filled();
         f.frame(&[backspace()]);
         f.idle(1000);
         assert!(f.login.password.is_empty());
 
         f.walk_to_zone_b();
-        f.until(|l| l.recalled.is_some());
-        assert_eq!(f.login.password, SAVED_B, "zone B's own");
+        f.idle(2000);
+        f.wait_frames(20);
+        assert!(f.login.password.is_empty(), "nor at zone B, the same name");
         f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
         stays_cleared(&mut f, "the zone changed and changed back");
 
         // And the same with the name: changed and changed back.
-        f.login.name = "Pilo".into();
-        f.frame(&[]);
-        f.idle(1000);
+        f.login.name = "Other".into();
+        f.until(|l| l.recalled.is_some());
+        assert_eq!(f.login.password, "OtherPw9", "another name's own");
         f.login.name = "Pilot".into();
         stays_cleared(&mut f, "the name changed and changed back");
 
@@ -5413,7 +5471,7 @@ mod saved_password_on_the_form {
     /// same: with the name put back, the saved password is not.
     #[test]
     fn a_saved_password_wiped_as_the_name_changed_stays_wiped() {
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         f.login.focus_on(Field::Name);
         f.frame(&[backspace(), Stroke::press(KeyCode::Tab), backspace()]);
@@ -5437,7 +5495,7 @@ mod saved_password_on_the_form {
             Some(login_code::BAD_PASSWORD),
         ] {
             let how = format!("refused: {refused:?}");
-            let (mut f, _) = Form::with_both();
+            let (mut f, _) = Form::with_saved();
             f.filled();
             f.frame(&[backspace()]);
             f.type_text("typed1");
@@ -5458,7 +5516,7 @@ mod saved_password_on_the_form {
     #[test]
     fn a_cleared_box_is_offered_the_saved_password_again_after_a_login_gets_in() {
         use oss_proto::s2c::login_code;
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         f.frame(&[backspace()]);
         f.type_text("typed1");
@@ -5530,7 +5588,9 @@ mod saved_password_on_the_form {
 
         let slow = Arc::new(SlowSave::default());
         let _opens = Opens(slow.clone());
-        slow.inner.save(&account("Pilot", A), SAVED).expect("saved");
+        slow.inner
+            .save(&account("Pilot").expect("a name"), SAVED)
+            .expect("saved");
         let mut f = Form::new(slow.clone());
         f.filled();
         f.frame(&[backspace()]);
@@ -5557,26 +5617,27 @@ mod saved_password_on_the_form {
         stays_cleared(&mut f, "cleared before the save landed");
     }
 
-    /// The saved password is out of date. The player clears it, looks at
-    /// zone B and comes back -- which takes off the Remember tick the store
-    /// set with zone B's password -- types the right one and gets in. With
+    /// The saved password is out of date. The player clears it, changes the
+    /// name and changes it back -- which takes off the Remember tick the
+    /// store set for the name -- types the right one and gets in. With
     /// Remember unticked nothing is saved, so the box stays the player's:
     /// back from the game, the zone changed and changed back does not offer
     /// the old password, one Enter from a wrong try.
     #[test]
     fn a_login_that_saved_nothing_does_not_bring_back_a_cleared_password() {
         use oss_proto::s2c::login_code;
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         assert!(f.login.remember, "ticked with it");
         f.frame(&[backspace()]);
         assert!(f.login.password.is_empty());
-        f.walk_to_zone_b();
-        f.until(|l| l.recalled.is_some());
-        f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
+        f.login.name = "Other".into();
+        f.frame(&[]);
+        f.idle(1000);
+        f.login.name = "Pilot".into();
         f.idle(1000);
         assert!(f.login.password.is_empty(), "stays cleared");
-        assert!(!f.login.remember, "the tick went with zone B's password");
+        assert!(!f.login.remember, "the tick went with the name");
 
         f.login.focus_on(Field::Password);
         f.type_text("Right9");
@@ -5598,7 +5659,9 @@ mod saved_password_on_the_form {
         f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
         stays_cleared(&mut f, "after a login that saved nothing");
         assert_eq!(
-            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            mem.load(&account("Pilot").expect("a name"))
+                .expect("read")
+                .as_deref(),
             Some(SAVED),
             "the old one is still saved, and not offered"
         );
@@ -5612,7 +5675,7 @@ mod saved_password_on_the_form {
         use oss_proto::s2c::login_code;
         for (code, shown) in [(login_code::NO_SCORES, "Pilot"), (login_code::OK, "^Pilot")] {
             let how = format!("code {code:#04x}, shown as {shown:?}");
-            let (mut f, mem) = Form::with_both();
+            let (mut f, mem) = Form::with_saved();
             f.filled();
             f.frame(&[backspace()]);
             f.type_text("anything1");
@@ -5628,7 +5691,9 @@ mod saved_password_on_the_form {
             f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
             stays_cleared(&mut f, &how);
             assert_eq!(
-                mem.load(&account("Pilot", A)).expect("read").as_deref(),
+                mem.load(&account("Pilot").expect("a name"))
+                    .expect("read")
+                    .as_deref(),
                 Some(SAVED),
                 "{how}"
             );
@@ -5640,7 +5705,7 @@ mod saved_password_on_the_form {
     /// with a password the player typed.
     #[test]
     fn a_box_cleared_after_the_form_comes_back_stays_cleared() {
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
         f.back(None);
@@ -5651,7 +5716,7 @@ mod saved_password_on_the_form {
         assert!(f.login.password.is_empty(), "stays cleared");
         assert!(f.frame(&[enter()]).is_none(), "and Enter sends nothing");
 
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         f.frame(&[backspace()]);
         f.type_text("typed1");
@@ -5674,7 +5739,7 @@ mod saved_password_on_the_form {
     /// with the form after a login that timed out.
     #[test]
     fn a_cleared_box_never_sends_the_saved_password_and_a_refused_one_is_deleted() {
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         f.frame(&[backspace()]);
         for wait in [0, 100, 500, 1000, 3000] {
@@ -5703,13 +5768,16 @@ mod saved_password_on_the_form {
             }),
         ];
         for (how, fill) in ways {
-            let (mut f, mem) = Form::with_both();
+            let (mut f, mem) = Form::with_saved();
             fill(&mut f);
             assert_eq!(f.login.password_source(), "saved, untouched", "{how}");
             assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()), "{how}");
             f.back(WRONG);
             f.frame(&[]);
-            assert!(gone_from(&mem, &account("Pilot", A)), "{how}: deleted");
+            assert!(
+                gone_from(&mem, &account("Pilot").expect("a name")),
+                "{how}: deleted"
+            );
         }
     }
 
@@ -5717,7 +5785,7 @@ mod saved_password_on_the_form {
     /// what it is.
     #[test]
     fn where_the_password_came_from() {
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         assert_eq!(f.login.password_source(), "saved, untouched");
         f.type_text("x");
@@ -5743,7 +5811,7 @@ mod saved_password_on_the_form {
 
         // Saved by an older build, longer than a login can carry.
         let mem = Arc::new(MemoryStore::default());
-        mem.save(&account("Pilot", A), &"x".repeat(40))
+        mem.save(&account("Pilot").expect("a name"), &"x".repeat(40))
             .expect("saved");
         let mut f = Form::new(mem);
         f.until(|l| l.recalled.is_some());
@@ -5758,7 +5826,7 @@ mod saved_password_on_the_form {
         let _opens = OpensOnDrop(gated.clone());
         gated
             .inner
-            .save(&account("Pilot", A), SAVED)
+            .save(&account("Pilot").expect("a name"), SAVED)
             .expect("saved");
         let mut f = Form::new(gated.clone());
         f.idle(600);
@@ -5770,11 +5838,11 @@ mod saved_password_on_the_form {
     }
 
     /// Clicks: a letter typed in the frame of a click on Play is sent with the
-    /// rest, and a zone clicked in the list gets its own saved password, not
-    /// the one in the box.
+    /// rest, and a zone clicked in the list is offered the name's saved
+    /// password again, for that zone.
     #[test]
     fn clicks_on_play_and_on_a_zone() {
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         f.type_text("ab");
         let choice = f.click(Spot::Play, &[key('c')]);
@@ -5783,7 +5851,7 @@ mod saved_password_on_the_form {
             _ => panic!("Play should connect"),
         }
 
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         assert!(f.click(Spot::Zone(1), &[]).is_none());
         assert_eq!(f.login.server, B);
@@ -5794,7 +5862,7 @@ mod saved_password_on_the_form {
         }
         match choice {
             Some(Choice::Connect(o)) => {
-                assert_eq!((o.server.as_str(), o.password.as_str()), (B, SAVED_B));
+                assert_eq!((o.server.as_str(), o.password.as_str()), (B, SAVED));
             }
             _ => panic!("Play should connect"),
         }
@@ -5809,7 +5877,7 @@ mod saved_password_on_the_form {
         let _opens = OpensOnDrop(gated.clone());
         gated
             .inner
-            .save(&account("Pilot", A), SAVED)
+            .save(&account("Pilot").expect("a name"), SAVED)
             .expect("saved");
         let mut f = Form::new(gated.clone());
         f.idle(600);
@@ -5829,7 +5897,7 @@ mod saved_password_on_the_form {
         assert_eq!(f.play(&[enter()]), (A.into(), "abc".into()));
 
         // A pause after clearing: the box stays as the player left it.
-        let (mut f, _) = Form::with_both();
+        let (mut f, _) = Form::with_saved();
         f.filled();
         f.type_text("x");
         f.frame(&[backspace()]);
@@ -5843,13 +5911,15 @@ mod saved_password_on_the_form {
     /// Typed over and refused: the old one is still kept.
     #[test]
     fn what_is_kept_after_typing_over() {
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         f.type_text("NewOne7");
         assert_eq!(f.play(&[enter()]), (A.into(), "NewOne7".into()));
         // Refused: nothing is saved, and only a login the zone let in is.
         assert_eq!(
-            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            mem.load(&account("Pilot").expect("a name"))
+                .expect("read")
+                .as_deref(),
             Some(SAVED),
             "refused: nothing saved"
         );
@@ -5859,7 +5929,9 @@ mod saved_password_on_the_form {
             .recv_timeout(Duration::from_secs(5))
             .expect("saved");
         assert_eq!(
-            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            mem.load(&account("Pilot").expect("a name"))
+                .expect("read")
+                .as_deref(),
             Some("NewOne7"),
             "let in: the new one"
         );
@@ -5869,7 +5941,7 @@ mod saved_password_on_the_form {
     /// had does not bring it back.
     #[test]
     fn unticking_is_final() {
-        let (mut f, mem) = Form::with_both();
+        let (mut f, mem) = Form::with_saved();
         f.filled();
         // Well after the store ticked it: an untick meant as one.
         f.idle(800);
@@ -5878,32 +5950,41 @@ mod saved_password_on_the_form {
         assert!(!f.login.remember);
         f.frame(&[]);
         let start = Instant::now();
-        while mem.load(&account("Pilot", A)).expect("read").is_some()
+        while mem
+            .load(&account("Pilot").expect("a name"))
+            .expect("read")
+            .is_some()
             && start.elapsed() < Duration::from_secs(5)
         {
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(mem.load(&account("Pilot", A)).expect("read"), None);
+        assert_eq!(
+            mem.load(&account("Pilot").expect("a name")).expect("read"),
+            None
+        );
         f.login.focus_on(Field::Password);
         f.frame(&[backspace()]);
         f.idle(2000);
         assert!(f.login.password.is_empty(), "not filled again");
     }
 
-    /// A Remember tick carried back with the form is for the zone it was
-    /// made for: it goes when another zone is picked, once, and a tick the
-    /// player then sets for the new zone stays.
+    /// A Remember tick carried back with the form is for the name it was
+    /// made for, whose one saved password serves every zone: another zone
+    /// keeps it, another name takes it off, once, and a tick the player then
+    /// sets for the new name stays.
     #[test]
-    fn a_carried_tick_stays_with_its_zone() {
-        let (mut f, mem) = Form::with_both();
-        mem.forget(&account("Pilot", B)).expect("forgot");
+    fn a_carried_tick_stays_with_its_name() {
+        let (mut f, _) = Form::with_saved();
         f.filled();
         assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
         f.back(WRONG);
         assert!(f.login.remember);
         f.walk_to_zone_b();
         f.frame(&[]);
-        assert!(!f.login.remember, "not carried to zone B");
+        assert!(f.login.remember, "the same name at zone B");
+        f.login.name = "Other".into();
+        f.frame(&[]);
+        assert!(!f.login.remember, "not carried to another name");
         f.login.focus_on(Field::Remember);
         f.frame(&[Stroke::press(KeyCode::Space).typing(' ')]);
         f.idle(1000);

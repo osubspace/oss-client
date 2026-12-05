@@ -6,9 +6,10 @@
 //! `login.ini`, not a file of our own -- and on a machine with none of those it
 //! is not stored at all, and the client offers no tickbox. Using the system's
 //! own vault means a player can always see and delete the entry with tools they
-//! already have. There is one entry for each name in each zone ([`account`]):
-//! Windows Credential Manager lists it as `name@host:port.Open SubSpace`, and
-//! the macOS Keychain under [`SERVICE`], with `name@host:port` as its account.
+//! already have. There is one entry for each player name, used for whichever
+//! zone is picked, as the original clients keep one password ([`account`]):
+//! Windows Credential Manager lists it as `name.Open SubSpace`, and the macOS
+//! Keychain under [`SERVICE`], with the name as its account.
 //!
 //! **What never happens:** a password is never logged, printed or put in an
 //! error message. Every type here that could hold one writes its own `Debug`.
@@ -25,8 +26,8 @@ use std::sync::{Arc, Mutex};
 
 /// The service every entry is filed under in the system's vault, which is what
 /// a player looks for to find or delete it. On Windows it ends the entry's
-/// name, `name@host:port.Open SubSpace`; in the macOS Keychain it is the
-/// entry's name, with `name@host:port` as its account.
+/// name, `name.Open SubSpace`; in the macOS Keychain it is the entry's name,
+/// with the player's name as its account.
 pub const SERVICE: &str = "Open SubSpace";
 
 /// Modules whose logging the client switches off, whatever the log level asks
@@ -41,10 +42,24 @@ pub const QUIET_MODULES: &[&str] = &[
     "zbus",
 ];
 
-/// The entry name for a player in a zone: `name@host:port`, the name in lower
-/// case because SubSpace names are not case-sensitive.
-pub fn account(name: &str, zone: &str) -> String {
-    format!("{}@{}", name.trim().to_lowercase(), zone.trim())
+/// The entry name for a player: the name in lower case, because SubSpace
+/// names are not case-sensitive. The same entry serves every zone.
+///
+/// `None` for a name with nothing in it, or with a `:` in it, which no zone
+/// can receive. That keeps these entries apart from the ones older builds
+/// kept for each name in each zone, `name@host:port`, whose names always
+/// hold a `:` ([`zone_entry_name`]).
+pub fn account(name: &str) -> Option<String> {
+    let name = name.trim().to_lowercase();
+    (!name.is_empty() && !name.contains(':')).then_some(name)
+}
+
+/// The player name an entry kept by an older build was filed under, when
+/// `entry` is one: those kept one password for each name in each zone, as
+/// `name@host:port`. `None` for an entry of this build's own ([`account`]).
+pub fn zone_entry_name(entry: &str) -> Option<&str> {
+    let (name, zone) = entry.rsplit_once('@')?;
+    (!name.is_empty() && zone.contains(':')).then_some(name)
 }
 
 /// Why a vault could not do what was asked. It carries a description and never
@@ -97,7 +112,7 @@ impl From<keyring_core::Error> for StoreError {
     }
 }
 
-/// Somewhere a password can be kept for a player in a zone.
+/// Somewhere a password can be kept for a player.
 pub trait PasswordStore: Send + Sync {
     /// Keeps `password` for `account`, replacing any already kept.
     fn save(&self, account: &str, password: &str) -> Result<(), StoreError>;
@@ -367,13 +382,24 @@ mod tests {
 
     const SECRET: &str = "hunter2-correct-horse";
 
+    /// One entry for each name, whatever the zone, and never one that could
+    /// be taken for an older build's entry for a name in a zone.
     #[test]
-    fn the_entry_name_is_the_name_and_the_zone() {
+    fn the_entry_name_is_the_name_alone() {
+        assert_eq!(account(" Pilot One ").as_deref(), Some("pilot one"));
+        assert_eq!(account("PILOT"), account("pilot"));
+        assert_eq!(account("  "), None);
+        assert_eq!(account("x@zone:1"), None, "a `:` is no name");
+        assert_eq!(account("a@b").as_deref(), Some("a@b"));
+
         assert_eq!(
-            account(" Pilot One ", "zone.example:5000"),
-            "pilot one@zone.example:5000"
+            zone_entry_name("pilot one@zone.example:5000"),
+            Some("pilot one")
         );
-        assert_eq!(account("PILOT", "z:1"), account("pilot", "z:1"));
+        assert_eq!(zone_entry_name("a@b@z:1"), Some("a@b"));
+        for own in ["pilot", "a@b", "a@b.example"] {
+            assert_eq!(zone_entry_name(own), None, "{own}");
+        }
     }
 
     #[test]
@@ -455,7 +481,7 @@ mod tests {
             eprintln!("no password store on this machine; nothing to test");
             return;
         };
-        let who = account("oss-credstore-selftest", "localhost:0");
+        let who = account("oss-credstore-selftest").expect("a name");
         store.save(&who, SECRET).expect("saved");
         assert_eq!(store.load(&who).expect("read").as_deref(), Some(SECRET));
         store.forget(&who).expect("deleted");
