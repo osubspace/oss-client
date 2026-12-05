@@ -2293,6 +2293,13 @@ impl World {
         if let Some(tx) = self.vault_answer.take() {
             let _ = tx.send(Some(self.dyn_store()));
         }
+        // A store found only now, at exit, adopts nothing: as `App` has it,
+        // the wait takes the answer without the adopting a store found while
+        // running starts with, which the next start does instead. A listing
+        // now is a refusal's, not the adopting's.
+        if matches!(self.vault, Vault::Asking(..)) {
+            self.m.adopt_next = false;
+        }
         self.vault.wait(Duration::from_secs(2));
         hand_deletes_to_the_store(&mut self.login, None, &self.vault);
         // `remember::finish_pending` at exit: here every job asked for is
