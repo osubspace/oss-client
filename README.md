@@ -176,6 +176,8 @@ played by a hundred people at once.
   `%` substitutions, macros, the zone browser, replays, the sandbox.
 - [docs/settings.md](docs/settings.md) — the settings file and where it lives, accessibility
   palettes and scaling, and the order graphics and sounds are looked up in.
+- [docs/login.md](docs/login.md) — when a password is sent, saved, offered and deleted, what
+  each refusal does, advice on lockouts, and what recordings keep.
 - [docs/encryption.md](docs/encryption.md) — OpenSec and VIE, key pinning, per-zone identity
   keys, and the Continuum policy in full.
 - [docs/testing.md](docs/testing.md) — `oss-bot`, a minimal local zone, a local directory

@@ -96,7 +96,8 @@ rather than sending an empty one. A zone named with `--server` and no `--passwor
 saved password for that name and zone; with none saved, the start-up screen opens filled in
 and waits for you to type it. An empty `--password ""` is refused: the client never sends an
 empty password, which a zone counts as a wrong try. For a zone that checks none, give a
-throwaway one such as `--password x`.
+throwaway one such as `--password x`. [login.md](login.md) says when a password is sent,
+saved, offered and deleted, and what each refusal does.
 
 **On Linux** the password goes to your desktop's own keyring through the Secret Service (GNOME
 Keyring, or KWallet), encrypted on its way there. A system with no such keyring, such as a
