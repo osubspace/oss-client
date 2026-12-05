@@ -224,6 +224,10 @@ pub struct Sandbox {
     /// so they pop off the end. They go through [`Sandbox::send_chat_line`], the same
     /// path a typed line takes, so a scripted `?go` is a real `?go`.
     pub scripted: Vec<(f32, String)>,
+    /// The fly-under tiles in view, as the tile pass meets them: their screen
+    /// position and id, drawn over the ships later in the frame. Kept here so
+    /// the list is not made afresh every frame.
+    pub(super) fly_under: std::cell::Cell<Vec<(f32, f32, u8)>>,
 }
 
 /// Sounds the game uses, loaded up front.
@@ -488,6 +492,7 @@ impl Sandbox {
             spec_xradar: false,
             aim_bot: false,
             scripted: Vec::new(),
+            fly_under: Default::default(),
         };
         if s.me().is_alive() {
             s.spawn_warp_effect();

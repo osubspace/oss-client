@@ -166,6 +166,17 @@ impl Canvas {
         r.quad(self.atlas, region, px, py, w, h, color);
     }
 
+    /// Draws `region` with its top-left at screen pixel (`px`, `py`), `w` by `h`
+    /// screen pixels: [`Canvas::world`] with the place and the size already
+    /// worked out, for the tile pass, which works them out once a row, a column
+    /// or a tile rather than once a tile drawn.
+    fn world_at(&self, r: &mut Renderer, region: Region, px: f32, py: f32, (w, h): (f32, f32)) {
+        if region.w == 0 {
+            return;
+        }
+        r.quad(self.atlas, region, px, py, w, h, [1.0; 4]);
+    }
+
     /// Draws `region` of `texture` with its top-left at world pixel (x, y).
     pub fn world_tex(&self, r: &mut Renderer, texture: TextureId, region: Region, x: f32, y: f32) {
         if region.w == 0 {
@@ -398,9 +409,30 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
         }
     };
     let door_frame = ((t / 0.4).fract() * 4.0) as u8 % 4;
+    // One pass over the tiles in view. Every tile in a column has the same
+    // screen x, every tile in a row the same screen y, and a tile id the same
+    // region and size wherever it is, so each is worked out once rather than
+    // once a tile; the fly-under tiles met on the way are kept, in the order
+    // met, and drawn over the ships further down.
+    let (x0, x1) = (tx0.max(-1), tx1.min(1024));
+    let mut columns = [0.0f32; 1026];
+    for tx in x0..=x1 {
+        columns[(tx - x0) as usize] = c.to_screen((tx * 16) as f32, 0.0).0;
+    }
+    let mut sized: [Option<(Region, (f32, f32))>; 256] = [None; 256];
+    let mut sized_tile = |id: u8| {
+        *sized[usize::from(id)].get_or_insert_with(|| {
+            let region = a.tile(id);
+            (region, c.size_px(region))
+        })
+    };
+    let mut fly_under = s.fly_under.take();
+    fly_under.clear();
     for ty in ty0.max(-1)..=ty1.min(1024) {
-        for tx in tx0.max(-1)..=tx1.min(1024) {
+        let py = c.to_screen(0.0, (ty * 16) as f32).1;
+        for tx in x0..=x1 {
             let id = tile_at(tx, ty);
+            let px = columns[(tx - x0) as usize];
             if base_layer_tile(id) {
                 let shown = if (tile::FIRST_DOOR..=tile::LAST_DOOR).contains(&id) {
                     // Closed doors cycle through their group of four tiles.
@@ -408,7 +440,10 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
                 } else {
                     id
                 };
-                c.world(r, a.tile(shown), (tx * 16) as f32, (ty * 16) as f32);
+                let (region, size) = sized_tile(shown);
+                c.world_at(r, region, px, py, size);
+            } else if (tile::FIRST_FLY_UNDER..=tile::LAST_FLY_UNDER).contains(&id) {
+                fly_under.push((px, py, id));
             }
         }
     }
@@ -637,14 +672,11 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
     }
 
     // --- Fly-under tiles (drawn over ships) ------------------------------------------------
-    for ty in ty0.max(-1)..=ty1.min(1024) {
-        for tx in tx0.max(-1)..=tx1.min(1024) {
-            let id = tile_at(tx, ty);
-            if (tile::FIRST_FLY_UNDER..=tile::LAST_FLY_UNDER).contains(&id) {
-                c.world(r, a.tile(id), (tx * 16) as f32, (ty * 16) as f32);
-            }
-        }
+    for &(px, py, id) in &fly_under {
+        let (region, size) = sized_tile(id);
+        c.world_at(r, region, px, py, size);
     }
+    s.fly_under.set(fly_under);
 
     // --- Effects ---------------------------------------------------------------------------
     for e in &s.effects {
