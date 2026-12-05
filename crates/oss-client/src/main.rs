@@ -17,13 +17,17 @@ fn main() {
         Ok(None) => println!("{}\n\n{}", oss_client::version_line(), usage()),
         Ok(Some(opts)) => {
             if let Err(e) = oss_client::run(opts) {
+                // The log's last lines first, then what ended it.
+                oss_client::flush_logging();
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
         }
         Err(e) => {
+            oss_client::flush_logging();
             eprintln!("error: {e}\n\n{}", usage());
             std::process::exit(2);
         }
     }
+    oss_client::flush_logging();
 }

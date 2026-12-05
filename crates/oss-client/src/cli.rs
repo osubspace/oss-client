@@ -138,10 +138,32 @@ pub fn asks_for_version(args: &[String]) -> bool {
 
 /// The client's log filter, as the binary in this crate sets it up. A build
 /// outside this repository can call this or set up `env_logger` its own way.
+///
+/// The lines are written to the error output by a thread of their own, so a
+/// console that holds its writes never holds the game; [`crate::flush_logging`]
+/// waits for them. A panic waits for them before it reports itself.
 pub fn init_logging() {
     let mut logger = env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=off,naga=warn"),
     );
+    // Colours as env_logger would choose them for the error output itself:
+    // `RUST_LOG_STYLE` if it says, otherwise whatever the terminal there takes.
+    // The logger always writes them; the thread's stream keeps or strips them.
+    let colors = match std::env::var("RUST_LOG_STYLE").as_deref() {
+        Ok("always") => anstream::ColorChoice::Always,
+        Ok("never") => anstream::ColorChoice::Never,
+        _ => anstream::ColorChoice::Auto,
+    };
+    if let Some(pipe) = crate::log_thread::start(colors) {
+        logger
+            .target(env_logger::Target::Pipe(Box::new(pipe)))
+            .write_style(env_logger::WriteStyle::Always);
+        let report = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            crate::log_thread::flush();
+            report(info);
+        }));
+    }
     // The password store's libraries log the credentials they handle. What they
     // print is theirs to change, so they print nothing here at any log level.
     for module in oss_credstore::QUIET_MODULES {

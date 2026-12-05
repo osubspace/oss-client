@@ -10,8 +10,13 @@
 //!     return Ok(());
 //! };
 //! oss_client::run(options)?;
+//! oss_client::flush_logging();
 //! # Ok::<(), String>(())
 //! ```
+//!
+//! [`init_logging`] writes the log from a thread of its own; [`flush_logging`]
+//! waits for the lines still on their way, and belongs before the program ends
+//! and before anything else is written to the error output.
 //!
 //! # Adding mechanisms and a client this repository does not have
 //!
@@ -75,11 +80,13 @@ mod clock;
 mod config;
 mod game;
 mod gfx;
+mod log_thread;
 
 pub use app::{Mode, Options, run, startup_lines};
 pub use cli::{asks_for_version, init_logging, options, options_with, usage, version_line};
 pub use game::input::{Binding, Bindings, PadBindings};
 pub use game::online::{ServerOptions, Supplied};
 pub use game::palette::PaletteKind;
+pub use log_thread::flush as flush_logging;
 pub use oss_session::security::{Mechanism, MechanismRegistry, SecurityMode};
 pub use oss_session::{ClientProfile, Profile};
