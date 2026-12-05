@@ -737,9 +737,10 @@ struct Model {
     older_may_go: BTreeSet<String>,
     /// Owed deletes this start has not asked for again yet.
     retry_due: BTreeSet<String>,
-    /// Names this start may ask the store to delete again, and need not: the
+    /// Names this start may ask the store to delete again, and need not: a
     /// program before ended with a delete of them on its way, or a check the
-    /// model cannot place, which the form noted as owed before asking.
+    /// model cannot place, which the form noted as owed before asking, and
+    /// the note is still in `login.ini`.
     may_retry: BTreeSet<String>,
     may_retry_next: BTreeSet<String>,
     /// The program is ending with the store not answering: what it would
@@ -778,6 +779,10 @@ struct Check {
     /// that will not list, read or go cannot be adopted over it, so the
     /// check is not owed for one.
     own: bool,
+    /// The refusal allowed a delete as well, and the model cannot tell which
+    /// of the two the form asked for: a delete of the name that goes through
+    /// before the check reads anything was this request, and ends it.
+    or_delete: bool,
 }
 
 /// Whether `login.ini` notes a delete owed for `who`.
@@ -1461,7 +1466,15 @@ impl World {
         self.m.allowed_forgets.clear();
         self.m.unconfirmed_save = None;
         self.m.retry_due = self.m.delete_owed.clone();
+        // A name noted and never answered stays one the client may ask again
+        // for as long as its note is in `login.ini`: a start with no store
+        // leaves the note for a later one.
+        let carried: Vec<String> = std::mem::take(&mut self.m.may_retry)
+            .into_iter()
+            .filter(|w| owed_in_file(&self.file, w))
+            .collect();
         self.m.may_retry = std::mem::take(&mut self.m.may_retry_next);
+        self.m.may_retry.extend(carried);
         self.m.adopt_next = matches!(vault_at, VaultAt::Ready);
         self.m.framed_with_store = false;
         self.m.check_pending = None;
@@ -1688,6 +1701,14 @@ impl World {
                         // answered, asked again.
                     } else if let Some(i) = self.m.allowed_forgets.iter().position(|w| *w == who) {
                         self.m.allowed_forgets.remove(i);
+                        if ok
+                            && let Some(c) =
+                                self.m.checks_out.iter().position(|c| {
+                                    c.name == who && c.or_delete && !c.read && !c.failed
+                                })
+                        {
+                            self.m.checks_out.remove(c);
+                        }
                     } else if self.m.delete_owed.contains(&who) {
                         // A delete the store refused before, asked again.
                     } else {
@@ -2274,6 +2295,7 @@ impl World {
                                 failed: false,
                                 read: false,
                                 own: false,
+                                or_delete: saved_untouched || refused_is_saved,
                             });
                         }
                         if saved_untouched || refused_is_saved {
