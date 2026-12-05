@@ -1148,7 +1148,7 @@ impl Session {
     pub fn flush(&mut self, now_ms: u64) {
         self.conn.flush(now_ms);
         if let Some(r) = self.recorder.as_mut() {
-            r.flush();
+            r.flush_now_and_then(now_ms);
         }
     }
 
