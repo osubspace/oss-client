@@ -440,7 +440,13 @@ Put the game graphics in assets/classic beside the program, or point --assets-di
         modifiers: winit::keyboard::ModifiersState::empty(),
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
-    // A delete asked for in the last frame, say, is not lost with the program.
+    // A delete asked for in the last frame, say, is not lost with the program:
+    // a store still being asked for has the same two seconds to answer, and a
+    // delete still waiting for it on a form is handed over then.
+    app.vault.wait(std::time::Duration::from_secs(2));
+    for login in App::forms(&mut app.running) {
+        hand_deletes_to_the_store(login, None, &app.vault);
+    }
     remember::finish_pending(std::time::Duration::from_secs(2));
     match app.error {
         Some(e) => Err(e),
@@ -477,6 +483,22 @@ impl App {
     /// a zone (`--server`) or in the sandbox never saw one, so one is made from the
     /// settings and from what that run was playing -- the originals always have a
     /// front end to come back to, and vanishing is the thing being fixed.
+    /// Every login form the run holds: on screen, behind the connecting
+    /// screen, or kept for the way back from the game.
+    fn forms(running: &mut Option<Running>) -> Vec<&mut Login> {
+        let Some(run) = running.as_mut() else {
+            return Vec::new();
+        };
+        let mut forms = Vec::new();
+        match &mut run.screen {
+            Screen::Login(ls) => forms.push(&mut ls.login),
+            Screen::Connecting(conn) => forms.extend(conn.login.as_mut()),
+            _ => {}
+        }
+        forms.extend(run.front_end.as_mut());
+        forms
+    }
+
     fn back_to_front_end(&mut self, ended: LoginEnd) -> Result<(), String> {
         let Some(run) = self.running.as_mut() else {
             return Ok(());
@@ -2218,11 +2240,18 @@ fn form_frame(
 /// saved password a zone has just refused -- at once, so that one asked for
 /// in the last frame before the window closes is waited for at exit
 /// ([`remember::finish_pending`]) rather than lost.
+///
+/// While the machine is still being asked whether it has a store, the
+/// request stays on the form, for the next frame or the exit to hand over
+/// once it is known; it is dropped only when there is none.
 fn hand_deletes_to_the_store(
     login: &mut Login,
     recall: Option<&mut remember::Recall>,
     vault: &remember::Vault,
 ) {
+    if matches!(vault, remember::Vault::Asking(..)) {
+        return;
+    }
     if let Some(who) = login.take_forget() {
         if let Some(recall) = recall {
             recall.forgot(&who);
@@ -4048,6 +4077,40 @@ mod saved_password_on_the_form {
             said.contains("password") && !said.contains('\u{142}'),
             "{said:?}"
         );
+    }
+
+    /// A delete asked for while the machine is still being asked whether it
+    /// has a password store waits on the form, and is made once the store
+    /// answers; with no store on the machine it is dropped.
+    #[test]
+    fn a_delete_asked_for_before_the_store_is_known_waits_for_it() {
+        let (mut f, mem) = Form::with_both();
+        f.login.remember = true;
+        f.login.toggle_remember();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut vault = Vault::Asking(rx, Instant::now());
+        hand_deletes_to_the_store(&mut f.login, None, &vault);
+        remember::finish_pending(Duration::from_secs(2));
+        assert_eq!(
+            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            Some(SAVED),
+            "not yet: no store is known"
+        );
+        let store: Arc<dyn PasswordStore> = mem.clone();
+        tx.send(Some(store)).expect("sent");
+        vault.wait(Duration::from_secs(2));
+        hand_deletes_to_the_store(&mut f.login, None, &vault);
+        assert!(
+            gone_from(&mem, &account("Pilot", A)),
+            "made once it is known"
+        );
+
+        // No store on the machine: the request goes with nothing to do.
+        let (mut f, _mem) = Form::with_both();
+        f.login.remember = true;
+        f.login.toggle_remember();
+        hand_deletes_to_the_store(&mut f.login, None, &Vault::None);
+        assert_eq!(f.login.take_forget(), None, "dropped");
     }
 
     fn gone_from(mem: &MemoryStore, who: &str) -> bool {

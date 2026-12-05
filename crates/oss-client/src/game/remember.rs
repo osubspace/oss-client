@@ -80,6 +80,17 @@ impl Vault {
         }
     }
 
+    /// Waits at most `within` for the answer, if it has not come yet: at exit,
+    /// so a delete waiting for the store is not lost with the program.
+    pub fn wait(&mut self, within: Duration) {
+        if let Vault::Asking(rx, _) = self {
+            *self = match rx.recv_timeout(within) {
+                Ok(Some(store)) => Vault::Ready(store),
+                Ok(None) | Err(_) => Vault::None,
+            };
+        }
+    }
+
     /// Takes the answer, if it has come, or gives up once the deadline passes.
     pub fn poll(&mut self) {
         let Vault::Asking(rx, started) = self else {

@@ -1933,6 +1933,14 @@ impl World {
         {
             net.disconnect();
         }
+        // At exit a store still being asked for has two seconds to answer,
+        // and a delete still waiting for it on the form is handed over: here
+        // it answers, the kindest reading of that wait.
+        if let Some(tx) = self.vault_answer.take() {
+            let _ = tx.send(Some(self.dyn_store()));
+        }
+        self.vault.wait(Duration::from_secs(2));
+        hand_deletes_to_the_store(&mut self.login, None, &self.vault);
         // `remember::finish_pending` at exit: here every job asked for is
         // let finish, which is the kindest reading of a two-second wait.
         self.store.set_gate(false);
