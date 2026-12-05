@@ -2110,7 +2110,7 @@ fn form_frame(f: FormParts<'_>, vault: &remember::Vault, input: FormInput<'_>) -
     // A tick the store has only just set was not there when the player aimed
     // at the box: a click or Space on it then confirms it, rather than
     // unticking it and deleting the password it has just filled in.
-    if fresh_tick && !login.remember && login.take_forget().is_some() {
+    if fresh_tick && !login.remember && login.take_back_forget() {
         login.remember = true;
         login.remember_for = remember_for;
     }
@@ -2773,19 +2773,33 @@ mod saved_password_on_the_form {
     const WRONG: Option<u8> = Some(oss_proto::s2c::login_code::BAD_PASSWORD);
 
     /// A store whose answers wait until the test lets them go, so the answer
-    /// can be made to arrive in a chosen frame. Saving and forgetting do not
-    /// wait. A test that never opens it is let go after twenty seconds.
+    /// can be made to arrive in a chosen frame. Saving does not wait, nor
+    /// does forgetting unless `forgets_wait`. A test that never opens it is
+    /// let go after twenty seconds.
     #[derive(Default)]
     struct Gated {
         inner: MemoryStore,
         open: Mutex<bool>,
         opened: Condvar,
+        forgets_wait: bool,
     }
 
     impl Gated {
         fn open(&self) {
             *self.open.lock().expect("gate") = true;
             self.opened.notify_all();
+        }
+
+        fn shut(&self) {
+            *self.open.lock().expect("gate") = false;
+        }
+
+        fn wait(&self) {
+            let open = self.open.lock().expect("gate");
+            let _ = self
+                .opened
+                .wait_timeout_while(open, Duration::from_secs(20), |open| !*open)
+                .expect("gate");
         }
     }
 
@@ -2807,14 +2821,13 @@ mod saved_password_on_the_form {
             self.inner.save(who, password)
         }
         fn load(&self, who: &str) -> Result<Option<String>, StoreError> {
-            let open = self.open.lock().expect("gate");
-            let _ = self
-                .opened
-                .wait_timeout_while(open, Duration::from_secs(20), |open| !*open)
-                .expect("gate");
+            self.wait();
             self.inner.load(who)
         }
         fn forget(&self, who: &str) -> Result<(), StoreError> {
+            if self.forgets_wait {
+                self.wait();
+            }
             self.inner.forget(who)
         }
     }
@@ -6560,6 +6573,112 @@ mod saved_password_on_the_form {
             "the refused password is not offered"
         );
         assert_eq!(store.inner.load(&pilot).expect("read"), None, "deleted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Unticked and played: the delete goes through. The zone refuses the
+    /// password before the form has run again to hear so, and the check finds
+    /// nothing left to delete. Nothing is owed, and the next start deletes
+    /// nothing.
+    #[test]
+    fn a_delete_that_went_through_is_not_owed_by_the_check_after_it() {
+        let pilot = account("Pilot").expect("a name");
+        let (dir, ini) = ini_for("gone-then-checked");
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&pilot, SAVED).expect("saved");
+        let mut f = form_from_file(mem.clone(), &ini);
+        f.filled();
+        f.idle(800);
+        f.login.focus_on(Field::Remember);
+        let choice = f.frame(&[Stroke::press(KeyCode::Space).typing(' '), enter()]);
+        assert!(matches!(choice, Some(Choice::Connect(_))));
+        remember::finish_pending(Duration::from_secs(2));
+        assert_eq!(mem.load(&pilot).expect("read"), None, "deleted");
+        f.back_at_once(WRONG);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(5);
+        assert!(f.login.delete_owed.is_empty(), "{:?}", f.login.delete_owed);
+        let file = std::fs::read_to_string(&ini).unwrap_or_default();
+        assert!(!file.contains("delete owed"), "{file:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Unticked and played, and the delete under way when the zone refuses
+    /// the password: the check waits behind it. The delete goes through, and
+    /// the program ends before the check is begun. The check is owed, and the
+    /// next start asks the store again.
+    #[test]
+    fn a_check_waiting_behind_a_delete_that_went_through_is_owed() {
+        let pilot = account("Pilot").expect("a name");
+        let (dir, ini) = ini_for("check-behind-delete");
+        let gated = Arc::new(Gated {
+            forgets_wait: true,
+            ..Gated::default()
+        });
+        gated.inner.save(&pilot, SAVED).expect("saved");
+        gated.open();
+        let _opens = OpensOnDrop(gated.clone());
+        let mut f = form_from_file(gated.clone(), &ini);
+        f.filled();
+        f.idle(800);
+        gated.shut();
+        f.login.focus_on(Field::Remember);
+        let choice = f.frame(&[Stroke::press(KeyCode::Space).typing(' '), enter()]);
+        assert!(matches!(choice, Some(Choice::Connect(_))));
+        f.back_at_once(WRONG);
+        // The program ends: the delete under way finishes, the check never
+        // begins.
+        remember::abandon_pending();
+        gated.open();
+        remember::finish_pending(Duration::from_secs(2));
+        assert_eq!(gated.inner.load(&pilot).expect("read"), None, "deleted");
+        let file = std::fs::read_to_string(&ini).unwrap_or_default();
+        assert!(file.contains("delete owed = pilot"), "{file:?}");
+        let mem = Arc::new(MemoryStore::default());
+        let mut f = form_from_file(mem.clone(), &ini);
+        f.wait_frames(60);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(10);
+        let file = std::fs::read_to_string(&ini).unwrap_or_default();
+        assert!(!file.contains("delete owed"), "{file:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Typed passwords refused for two names while the machine is still being
+    /// asked whether it has a store: the second name's check takes the place
+    /// of the first's, and the first's note goes with it. Once the store is
+    /// known the second's check finds nothing, and nothing is owed.
+    #[test]
+    fn a_check_put_aside_for_another_name_is_not_owed() {
+        let (dir, ini) = ini_for("check-put-aside");
+        let mem = Arc::new(MemoryStore::default());
+        let mut f = form_from_file(mem.clone(), &ini);
+        let (tx, rx) = std::sync::mpsc::channel::<Option<Arc<dyn PasswordStore>>>();
+        f.vault = Vault::Asking(rx, Instant::now() + Duration::from_secs(3600));
+        f.login.focus_on(Field::Password);
+        f.type_text("Typo1");
+        assert_eq!(f.play(&[enter()]), (A.into(), "Typo1".into()));
+        f.back(WRONG);
+        let file = std::fs::read_to_string(&ini).unwrap_or_default();
+        assert!(file.contains("delete owed = pilot"), "{file:?}");
+        f.login.focus_on(Field::Name);
+        f.hold_backspace(8);
+        f.type_text("Other");
+        f.login.focus_on(Field::Password);
+        f.type_text("Typo2");
+        assert_eq!(f.play(&[enter()]), (A.into(), "Typo2".into()));
+        f.back(WRONG);
+        let file = std::fs::read_to_string(&ini).unwrap_or_default();
+        assert!(!file.contains("delete owed = pilot"), "{file:?}");
+        assert!(file.contains("delete owed = other"), "{file:?}");
+        tx.send(Some(mem.clone())).expect("sent");
+        f.vault.wait(Duration::from_secs(2));
+        f.wait_frames(5);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(5);
+        assert!(f.login.delete_owed.is_empty(), "{:?}", f.login.delete_owed);
+        let file = std::fs::read_to_string(&ini).unwrap_or_default();
+        assert!(!file.contains("delete owed"), "{file:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

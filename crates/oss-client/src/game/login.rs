@@ -625,7 +625,7 @@ impl Login {
             self.cut_in_box = false;
             if let Some(who) = oss_credstore::account(&self.name) {
                 self.deleting(&who);
-                self.forget = Some(who);
+                self.ask_forget(who);
             }
         }
     }
@@ -723,9 +723,9 @@ impl Login {
                 }
                 self.deleting(who);
                 if picked_zone && saved_in_box {
-                    self.forget = Some(who.clone());
+                    self.ask_forget(who.clone());
                 } else if picked_zone && !self.password.is_empty() {
-                    self.forget_if = Some((who.clone(), self.password.clone()));
+                    self.ask_forget_if(who.clone(), self.password.clone());
                 }
             }
             let hint = beyond_ascii(&self.name) || beyond_ascii(&self.password);
@@ -798,7 +798,7 @@ impl Login {
         self.given_for_zone = None;
         if let Some(who) = self.account() {
             self.deleting(&who);
-            self.forget = Some(who);
+            self.ask_forget(who);
         }
     }
 
@@ -809,6 +809,48 @@ impl Login {
         if self.labels_when_saved.as_deref() == Some(who) {
             self.labels_when_saved = None;
         }
+    }
+
+    /// Asks for `who`'s saved password to be deleted, in place of any delete
+    /// still waiting to be handed over: one for another name, already noted,
+    /// is put aside ([`Login::put_aside`]).
+    fn ask_forget(&mut self, who: String) {
+        if let Some(old) = self.forget_noted.take_if(|n| *n != who) {
+            self.put_aside(&old);
+        }
+        self.forget = Some(who);
+    }
+
+    /// Asks for `who`'s saved password to be checked against `refused`, in
+    /// place of any check still waiting to be handed over, as
+    /// [`Login::ask_forget`] does.
+    fn ask_forget_if(&mut self, who: String, refused: String) {
+        if let Some(old) = self.forget_if_noted.take_if(|n| *n != who) {
+            self.put_aside(&old);
+        }
+        self.forget_if = Some((who, refused));
+    }
+
+    /// A delete or check of `who`'s saved password, noted and never handed
+    /// over, has been put aside for one of another name: its note goes as
+    /// if the store had found nothing to delete, so it stays only if the
+    /// name was owed before, or another delete or check of it is still open.
+    fn put_aside(&mut self, who: &str) {
+        let owed = self
+            .asked
+            .settle(self.file.as_deref(), who, true, Settled::Clean);
+        if owed == Some(false) {
+            self.delete_owed.retain(|w| w != who);
+        }
+    }
+
+    /// Takes back the delete waiting to be handed over, if there is one, and
+    /// puts aside its note if it was noted ([`Login::put_aside`]).
+    pub fn take_back_forget(&mut self) -> bool {
+        if let Some(old) = self.forget_noted.take() {
+            self.put_aside(&old);
+        }
+        self.forget.take().is_some()
     }
 
     /// The account whose saved password should be deleted now, once.
@@ -1089,13 +1131,19 @@ impl fmt::Debug for Asked {
     }
 }
 
-/// One name's deletes and checks still open.
+/// One name's deletes and checks still open, and what the store's answers
+/// have made of its note so far this run.
 #[derive(Default)]
 struct Open {
     count: usize,
     /// The name was owed before the first of them, or a delete of it has
     /// failed since: a check that finds nothing to delete leaves the note.
     owed_before: bool,
+    /// The note as the last answer that decided it left it. The form's own
+    /// list hears of an answer only on a later frame, so this, not the list,
+    /// says whether the name is owed when another delete or check of it is
+    /// asked for in between.
+    decided: Option<bool>,
 }
 
 /// What the store made of a delete, a check, or a save ([`Asked::settle`]).
@@ -1120,13 +1168,14 @@ impl Asked {
     }
 
     /// A delete or check of `who`'s saved password is about to be asked for:
-    /// the note goes into `file` first. `owed`: the form has it owed already.
+    /// the note goes into `file` first. `owed`: the form has it owed already,
+    /// which counts only until an answer this run has decided the note.
     fn open(&self, file: Option<&Path>, who: &str, owed: bool) {
         let mut all = self.lock();
         let had = file.is_some_and(|p| mark_delete_owed(p, who, true));
         let open = all.entry(who.to_string()).or_default();
         if open.count == 0 {
-            open.owed_before = owed || had;
+            open.owed_before = had || open.decided.unwrap_or(owed);
         }
         open.count += 1;
     }
@@ -1134,10 +1183,11 @@ impl Asked {
     /// The store has answered one delete, check or save for `who`: `asked`
     /// when the form opened it ([`Asked::open`]); a start's retry and a save
     /// did not. Writes the note in `file` as the answer leaves it, and returns
-    /// it when the answer decides it: owed (`true`) or not (`false`). A check
-    /// that finds nothing to delete takes the note out only when no other
-    /// delete or check of the name is still open and the name was not owed
-    /// before: a delete owed from before stays owed.
+    /// it when the answer decides it: owed (`true`) or not (`false`). A
+    /// delete that went through, or a save, takes the note out only when no
+    /// other delete or check of the name is still open. A check that finds
+    /// nothing to delete takes it out only then and when the name was not
+    /// owed before: a delete owed from before stays owed.
     pub fn settle(
         &self,
         file: Option<&Path>,
@@ -1151,9 +1201,11 @@ impl Asked {
             open.count = open.count.saturating_sub(1);
         }
         let owed = match settled {
+            // A check of the name still open wrote its own note first: it
+            // decides the note when it answers, and is owed if it never does.
             Settled::Gone => {
                 open.owed_before = false;
-                Some(false)
+                (open.count == 0).then_some(false)
             }
             Settled::Failed => {
                 open.owed_before = true;
@@ -1161,8 +1213,8 @@ impl Asked {
             }
             Settled::Clean => (asked && open.count == 0 && !open.owed_before).then_some(false),
         };
-        if open.count == 0 {
-            all.remove(who);
+        if owed.is_some() {
+            open.decided = owed;
         }
         if let (Some(path), Some(owed)) = (file, owed) {
             mark_delete_owed(path, who, owed);

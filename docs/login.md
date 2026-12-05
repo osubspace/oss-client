@@ -170,7 +170,8 @@ The next start that shows the start-up screen, or gets into a zone, asks the sto
 each delete owed, before anything is looked up. For a check that could not be made, that
 deletes the name's saved password, which may have been the right one: you type it once more,
 rather than send a refused one a second time. The note ends when a delete goes through, or
-when a password is saved for the name after a login with it gets in.
+when a password is saved for the name after a login with it gets in, unless a check of the
+name is still waiting: then the check's answer ends it, or it stays owed.
 
 ## Bots
 
