@@ -5485,6 +5485,78 @@ mod saved_password_on_the_form {
         assert_eq!(f.login.password_source(), "saved, untouched");
     }
 
+    /// The password that got in is still being saved when the player clears
+    /// the box: that key makes the box theirs again, so the save that lands
+    /// after it does not put the password back.
+    #[test]
+    fn a_box_cleared_before_the_save_lands_stays_cleared() {
+        use oss_proto::s2c::login_code;
+        /// Saves wait until the test lets them go; reads and deletes do not.
+        #[derive(Default)]
+        struct SlowSave {
+            inner: MemoryStore,
+            open: Mutex<bool>,
+            opened: Condvar,
+        }
+        impl SlowSave {
+            fn open(&self) {
+                *self.open.lock().expect("gate") = true;
+                self.opened.notify_all();
+            }
+        }
+        impl PasswordStore for SlowSave {
+            fn save(&self, who: &str, password: &str) -> Result<(), StoreError> {
+                let open = self.open.lock().expect("gate");
+                let _ = self
+                    .opened
+                    .wait_timeout_while(open, Duration::from_secs(20), |open| !*open)
+                    .expect("gate");
+                self.inner.save(who, password)
+            }
+            fn load(&self, who: &str) -> Result<Option<String>, StoreError> {
+                self.inner.load(who)
+            }
+            fn forget(&self, who: &str) -> Result<(), StoreError> {
+                self.inner.forget(who)
+            }
+        }
+        /// Lets the saves go when the test ends, passing or failing.
+        struct Opens(Arc<SlowSave>);
+        impl Drop for Opens {
+            fn drop(&mut self) {
+                self.0.open();
+            }
+        }
+
+        let slow = Arc::new(SlowSave::default());
+        let _opens = Opens(slow.clone());
+        slow.inner.save(&account("Pilot", A), SAVED).expect("saved");
+        let mut f = Form::new(slow.clone());
+        f.filled();
+        f.frame(&[backspace()]);
+        f.type_text("typed1");
+        assert_eq!(f.play(&[enter()]), (A.into(), "typed1".into()));
+        let store = f.vault.store();
+        let saving = entered(
+            &mut f.login,
+            store.as_ref(),
+            Some(login_code::OK),
+            Some("Pilot"),
+        )
+        .expect("ticked and checked: being saved");
+        f.back_at_once(None);
+        f.frame(&[backspace()]);
+        assert!(f.login.password.is_empty(), "cleared before the save");
+        slow.open();
+        saving
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the store saved it");
+        f.idle(600);
+        f.walk_to_zone_b();
+        f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
+        stays_cleared(&mut f, "cleared before the save landed");
+    }
+
     /// The saved password is out of date. The player clears it, looks at
     /// zone B and comes back -- which takes off the Remember tick the store
     /// set with zone B's password -- types the right one and gets in. With
