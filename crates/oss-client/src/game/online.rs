@@ -191,6 +191,10 @@ pub struct Online {
     /// This connection replaced another by following a redirect: its login
     /// answers are another server's, not the picked zone's.
     pub redirected: bool,
+    /// A login answer has let this connection's login in, as read in the
+    /// order the zone's packets came: a redirect that came before it, even in
+    /// the same batch, came before the login was answered.
+    let_in: bool,
 }
 
 /// How a login ended, as the start-up form needs to know it: the code the
@@ -388,6 +392,7 @@ impl Online {
             }),
             redirects: 0,
             redirected: false,
+            let_in: false,
         })
     }
 
@@ -431,6 +436,7 @@ impl Online {
             reach: None,
             redirects: 0,
             redirected: false,
+            let_in: false,
         })
     }
 
@@ -521,6 +527,7 @@ impl Online {
                     }
                 }
                 SessionEvent::LoggedIn => {
+                    self.let_in = true;
                     // Logged, because its absence is a diagnostic hole: without it a
                     // log cannot distinguish "the zone refused us" from "it took us
                     // and dropped us later".
@@ -742,7 +749,7 @@ impl Online {
                 "The zone sent the connection on to another zone before the registration \
                  form was answered. Nothing was sent there.",
             )
-        } else if self.session.admitted_with().is_none() {
+        } else if !self.let_in {
             RedirectVerdict::Cancel(
                 "The zone sent the connection on to another zone before answering the \
                  login. Nothing was sent there.",
@@ -1107,6 +1114,7 @@ mod tests {
             super::RedirectVerdict::Cancel(_)
         ));
         admit(&mut net, oss_proto::s2c::login_code::OK);
+        net.pump();
         assert_eq!(
             net.redirect_verdict(),
             super::RedirectVerdict::Follow,
@@ -1119,6 +1127,54 @@ mod tests {
         );
         net.cancel_redirect("why");
         assert!(!net.registration && net.error.is_some());
+    }
+
+    /// A redirect that comes in the same batch as the login answer is judged
+    /// by the order the two came in, not by where the login stands once the
+    /// batch is read: after the answer let the login in, it is followed; before
+    /// it, it is a cancel and nothing goes to the address it names.
+    #[test]
+    fn a_redirect_in_the_same_batch_as_the_login_answer() {
+        use oss_proto::Packet;
+        let mut redirect = Vec::new();
+        oss_proto::s2c::Redirect {
+            ip: [1, 0, 0, 127],
+            port: 5001,
+            arena_type: -3,
+            arena: oss_proto::FixedStr::new(b"duel"),
+            login_id: 0x55,
+        }
+        .encode(&mut redirect);
+        let send_on = |net: &mut Online| {
+            net.session.feed(
+                0,
+                &oss_formats::replay::Record {
+                    kind: oss_formats::replay::RecordKind::ServerPacket,
+                    time_ms: 0,
+                    data: redirect.clone(),
+                },
+            );
+        };
+        for redirect_first in [false, true] {
+            let supplied = Supplied::default();
+            let mut net =
+                Online::connect(&options(), (800, 600), &supplied).expect("a local socket");
+            if redirect_first {
+                send_on(&mut net);
+                admit(&mut net, oss_proto::s2c::login_code::OK);
+            } else {
+                admit(&mut net, oss_proto::s2c::login_code::OK);
+                send_on(&mut net);
+            }
+            net.pump();
+            if redirect_first {
+                assert!(net.error.is_some(), "before the answer: a cancel");
+                assert!(!net.login_end().redirected, "not followed");
+            } else {
+                assert!(net.error.is_none(), "{:?}", net.error);
+                assert!(net.login_end().redirected, "after the answer: followed");
+            }
+        }
     }
 
     /// A connection that followed a redirect says so in how its login ended,
@@ -1174,6 +1230,7 @@ mod tests {
         let supplied = Supplied::default();
         let mut net = Online::connect(&options(), (800, 600), &supplied).expect("a local socket");
         admit(&mut net, oss_proto::s2c::login_code::OK);
+        net.pump();
         assert!(net.may_follow_redirect());
         net.refused = Some(oss_proto::s2c::login_code::BAD_PASSWORD);
         assert!(!net.may_follow_redirect(), "refused");
