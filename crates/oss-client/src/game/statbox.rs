@@ -157,7 +157,7 @@ fn digits(n: i64) -> f32 {
     n.to_string().len() as f32
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StatBox {
     pub view: View,
     /// Index into the sorted list.
@@ -178,7 +178,7 @@ pub struct StatBox {
 
 /// The Frequency view lists teams, and PgUp/PgDn move a tick of its own through
 /// them, as SubSpace 1.35 does; the player tick stays where it was.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct TeamTick {
     /// Row of the ticked team, in the view's order.
     index: usize,

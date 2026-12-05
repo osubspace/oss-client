@@ -228,6 +228,62 @@ pub struct Sandbox {
     /// position and id, drawn over the ships later in the frame. Kept here so
     /// the list is not made afresh every frame.
     pub(super) fly_under: std::cell::Cell<Vec<(f32, f32, u8)>>,
+    /// The stat box as last laid out, with what it was laid out from.
+    statbox_cache: Option<StatboxCache>,
+}
+
+/// A stat box layout and everything [`StatBox::layout`] made it from: whose
+/// view, the box's own state going in, and the players. The layout is a
+/// function of those alone, so while all three are as they were it is the
+/// same layout, and so is the box's state coming out.
+struct StatboxCache {
+    viewer: i16,
+    before: StatBox,
+    entries: Vec<statbox::Entry>,
+    after: StatBox,
+    layout: Option<statbox::Layout>,
+}
+
+/// A player as the stat box lists them.
+fn statbox_entry(p: &oss_session::Player) -> statbox::Entry {
+    statbox::Entry {
+        pid: p.pid,
+        name: p.name.clone(),
+        squad: p.squad.clone(),
+        spectator: p.ship == SPECTATOR,
+        freq: p.freq,
+        kill_points: p.kill_points,
+        flag_points: p.flag_points,
+        wins: p.wins,
+        losses: p.losses,
+        flags: p.flags,
+    }
+}
+
+/// Whether `e` is [`statbox_entry`] of `p`, every field, without building it.
+fn is_statbox_entry(e: &statbox::Entry, p: &oss_session::Player) -> bool {
+    let statbox::Entry {
+        pid,
+        name,
+        squad,
+        spectator,
+        freq,
+        kill_points,
+        flag_points,
+        wins,
+        losses,
+        flags,
+    } = e;
+    *pid == p.pid
+        && *name == p.name
+        && *squad == p.squad
+        && *spectator == (p.ship == SPECTATOR)
+        && *freq == p.freq
+        && *kill_points == p.kill_points
+        && *flag_points == p.flag_points
+        && *wins == p.wins
+        && *losses == p.losses
+        && *flags == p.flags
 }
 
 /// Sounds the game uses, loaded up front.
@@ -493,6 +549,7 @@ impl Sandbox {
             aim_bot: false,
             scripted: Vec::new(),
             fly_under: Default::default(),
+            statbox_cache: None,
         };
         if s.me().is_alive() {
             s.spawn_warp_effect();
@@ -2840,27 +2897,54 @@ impl Sandbox {
                 ..Default::default()
             }];
         };
-        net.session
-            .players()
-            .map(|p| statbox::Entry {
-                pid: p.pid,
-                name: p.name.clone(),
-                squad: p.squad.clone(),
-                spectator: p.ship == SPECTATOR,
-                freq: p.freq,
-                kill_points: p.kill_points,
-                flag_points: p.flag_points,
-                wins: p.wins,
-                losses: p.losses,
-                flags: p.flags,
-            })
-            .collect()
+        net.session.players().map(statbox_entry).collect()
+    }
+
+    /// Whether `entries` are what [`Sandbox::statbox_entries`] would give now,
+    /// found without building them: online that is a copy of every name.
+    fn statbox_entries_are(&self, entries: &[statbox::Entry]) -> bool {
+        let Some(net) = self.net.as_ref() else {
+            return entries == self.statbox_entries().as_slice();
+        };
+        let mut players = net.session.players();
+        entries
+            .iter()
+            .all(|e| players.next().is_some_and(|p| is_statbox_entry(e, p)))
+            && players.next().is_none()
     }
 
     fn draw_statbox(&mut self, c: &Canvas, r: &mut Renderer) {
-        let entries = self.statbox_entries();
         self.statbox.fit(c.view_h);
-        let Some(l) = self.statbox.layout(self.viewer_pid(), &entries) else {
+        let viewer = self.viewer_pid();
+        // Laid out again only when something it is laid out from has changed.
+        let cache = match self.statbox_cache.take() {
+            Some(k)
+                if k.viewer == viewer
+                    && k.before == self.statbox
+                    && self.statbox_entries_are(&k.entries) =>
+            {
+                self.statbox.clone_from(&k.after);
+                k
+            }
+            _ => {
+                let entries = self.statbox_entries();
+                let before = self.statbox.clone();
+                let layout = self.statbox.layout(viewer, &entries);
+                StatboxCache {
+                    viewer,
+                    before,
+                    entries,
+                    after: self.statbox.clone(),
+                    layout,
+                }
+            }
+        };
+        self.draw_statbox_layout(cache.layout.as_ref(), c, r);
+        self.statbox_cache = Some(cache);
+    }
+
+    fn draw_statbox_layout(&mut self, l: Option<&statbox::Layout>, c: &Canvas, r: &mut Renderer) {
+        let Some(l) = l else {
             // Measured: with the player list closed Continuum puts reference 3 at the
             // screen origin, on top of reference 0, rather than leaving it where the
             // box last was.
