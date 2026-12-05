@@ -2027,7 +2027,7 @@ fn form_frame(f: FormParts<'_>, vault: &remember::Vault, input: FormInput<'_>) -
     recall.follow(login);
     if let Some(store) = vault.store() {
         // Deletes the store refused before go first, ahead of any lookup.
-        remember::retry_owed(login, recall, &store);
+        remember::retry_owed(login, Some(recall), &store);
         remember::read_news(&store, login);
         recall.tick(login, &store, now);
     }
@@ -2407,6 +2407,11 @@ fn entered(
     shown: Option<&str>,
 ) -> Option<std::sync::mpsc::Receiver<()>> {
     login.accepted();
+    // The deletes owed from before go ahead of the save: a save they came
+    // after would be deleted by them.
+    if let Some(store) = store {
+        remember::retry_owed(login, None, store);
+    }
     match store {
         Some(store) if password_was_checked(admitted, shown) => {
             // Once the store has saved it, what is in the box is the saved
@@ -6129,6 +6134,168 @@ mod saved_password_on_the_form {
         );
         assert!(f.login.delete_owed.is_empty());
         assert!(f.login.password.is_empty());
+        let file = std::fs::read_to_string(&ini).unwrap_or_default();
+        assert!(!file.contains("delete owed"), "{file:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store that saves, reads and deletes, but cannot list what it holds:
+    /// a delete of a name never finishes there, so it is always owed.
+    #[derive(Default)]
+    struct WillNotList {
+        inner: MemoryStore,
+    }
+
+    impl PasswordStore for WillNotList {
+        fn accounts(&self) -> Result<Vec<String>, StoreError> {
+            let locked = MemoryStore::default();
+            locked.lock(true);
+            locked.accounts()
+        }
+        fn save(&self, who: &str, password: &str) -> Result<(), StoreError> {
+            self.inner.save(who, password)
+        }
+        fn load(&self, who: &str) -> Result<Option<String>, StoreError> {
+            self.inner.load(who)
+        }
+        fn forget(&self, who: &str) -> Result<(), StoreError> {
+            self.inner.forget(who)
+        }
+    }
+
+    /// The form at start, reading `ini` as `App` does.
+    fn form_from_file(store: Arc<dyn PasswordStore>, ini: &std::path::Path) -> Form {
+        let mut f = Form::new(store);
+        let loaded = Login::load(Some(ini), None, Box::new(Login::default().into_base()));
+        f.login.delete_owed = loaded.delete_owed;
+        f.login.file = Some(ini.to_path_buf());
+        f
+    }
+
+    /// A folder of its own for one test's `login.ini`.
+    fn ini_for(test: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("oss-client-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let ini = dir.join("login.ini");
+        let _ = std::fs::remove_file(&ini);
+        (dir, ini)
+    }
+
+    /// The zone lets in a login with `typed` in the box and Remember ticked:
+    /// the password is saved, as `App` does when the zone says so.
+    fn let_in_typed(f: &mut Form, store: &Arc<dyn PasswordStore>, typed: &str) {
+        f.login.focus_on(Field::Password);
+        f.type_text(typed);
+        f.login.remember = true;
+        assert_eq!(f.play(&[enter()]), (A.into(), typed.into()));
+        let saving = entered(
+            &mut f.login,
+            Some(store),
+            Some(oss_proto::s2c::login_code::OK),
+            Some("Pilot"),
+        );
+        assert!(saving.is_some(), "saved");
+        remember::finish_pending(Duration::from_secs(2));
+    }
+
+    /// A delete owed for a name ends when a password is saved for it after a
+    /// login gets in: the next start keeps and offers that password rather
+    /// than deleting it. Once after a delete the store refused, and once on a
+    /// store that cannot list, where a delete never finishes.
+    #[test]
+    fn a_password_saved_after_an_owed_delete_is_kept() {
+        use std::sync::atomic::Ordering;
+        let (dir, ini) = ini_for("owed-then-saved");
+        let refusing = Arc::new(RefusesDeletes::default());
+        refusing
+            .inner
+            .save(&account("Pilot").expect("a name"), SAVED)
+            .expect("saved");
+        refusing.refuse.store(true, Ordering::SeqCst);
+        let store: Arc<dyn PasswordStore> = refusing.clone();
+        let mut f = form_from_file(store.clone(), &ini);
+        f.filled();
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.back(WRONG);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(5);
+        assert!(!f.login.delete_owed.is_empty(), "owed");
+        let_in_typed(&mut f, &store, "Right9");
+        f.wait_frames(5);
+        assert!(f.login.delete_owed.is_empty(), "no longer owed");
+        let file = std::fs::read_to_string(&ini).unwrap_or_default();
+        assert!(!file.contains("delete owed"), "{file:?}");
+        refusing.refuse.store(false, Ordering::SeqCst);
+        let mut f = form_from_file(store.clone(), &ini);
+        f.wait_frames(60);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(10);
+        assert_eq!(f.login.password, "Right9", "kept, and offered");
+
+        let (dir2, ini2) = ini_for("owed-no-list");
+        let mem = Arc::new(WillNotList::default());
+        mem.inner
+            .save(&account("Pilot").expect("a name"), SAVED)
+            .expect("saved");
+        let store: Arc<dyn PasswordStore> = mem.clone();
+        let mut f = form_from_file(store.clone(), &ini2);
+        f.filled();
+        f.idle(800);
+        f.login.focus_on(Field::Remember);
+        f.frame(&[Stroke::press(KeyCode::Space).typing(' ')]);
+        assert!(!f.login.remember, "unticked");
+        f.frame(&[]);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(5);
+        assert!(
+            !f.login.delete_owed.is_empty(),
+            "a delete that cannot list is owed"
+        );
+        let_in_typed(&mut f, &store, "Right9");
+        let file = std::fs::read_to_string(&ini2).unwrap_or_default();
+        assert!(!file.contains("delete owed"), "{file:?}");
+        for _ in 0..2 {
+            let mut f = form_from_file(store.clone(), &ini2);
+            f.wait_frames(60);
+            remember::finish_pending(Duration::from_secs(2));
+            f.wait_frames(10);
+            assert_eq!(f.login.password, "Right9", "kept at every start");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// A delete owed from an earlier run, and a login that gets in before any
+    /// form with a store has asked for it again: the owed delete goes first,
+    /// and the password the login saved stays.
+    #[test]
+    fn an_owed_delete_goes_before_a_save_on_the_same_run() {
+        let (dir, ini) = ini_for("owed-before-save");
+        std::fs::write(&ini, "delete owed = pilot\n").expect("written");
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&account("Pilot").expect("a name"), SAVED)
+            .expect("saved");
+        let store: Arc<dyn PasswordStore> = mem.clone();
+        let mut f = form_from_file(store.clone(), &ini);
+        assert!(!f.login.delete_owed.is_empty(), "owed from before");
+        // No frame yet: in at once with the password typed.
+        f.login.password = "Right9".into();
+        f.login.remember = true;
+        let saving = entered(
+            &mut f.login,
+            Some(&store),
+            Some(oss_proto::s2c::login_code::OK),
+            Some("Pilot"),
+        );
+        assert!(saving.is_some());
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(20);
+        remember::finish_pending(Duration::from_secs(2));
+        assert_eq!(
+            mem.load(&account("Pilot").expect("a name")).expect("read"),
+            Some("Right9".into()),
+            "the save, after the owed delete"
+        );
         let file = std::fs::read_to_string(&ini).unwrap_or_default();
         assert!(!file.contains("delete owed"), "{file:?}");
         let _ = std::fs::remove_dir_all(&dir);

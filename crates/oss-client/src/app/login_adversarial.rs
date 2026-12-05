@@ -45,7 +45,8 @@
 //!   what a login carries -- by the zone picked is deleted, once the store has
 //!   it; a typed one the same as the one saved may be. A delete the store
 //!   refuses is owed: the name's box is never filled while it is, and the
-//!   next start's first form with a store asks again (**I4/owed**);
+//!   next start's first form with a store asks again (**I4/owed**), unless a
+//!   password has been saved for the name since;
 //! * **I5** a password is saved only after the zone accepts and checks it,
 //!   under the name on the form, or as I9 adopts one at a start;
 //! * **I6** a box the player typed or deleted in stays the player's for that
@@ -1425,6 +1426,12 @@ impl World {
                             self.m.older_stay(&who);
                         }
                         continue;
+                    }
+                    // A password saved after a login with the name got in
+                    // replaces the one a delete was owed for: none is owed.
+                    if ok {
+                        self.m.delete_owed.remove(&who);
+                        self.m.retry_due.remove(&who);
                     }
                     // Saved, a box the player cleared is open to the store
                     // again; refused, it stays the player's.

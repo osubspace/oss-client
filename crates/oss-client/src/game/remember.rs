@@ -372,7 +372,8 @@ pub fn adopt(store: &Arc<dyn PasswordStore>) -> Receiver<()> {
 /// ([`oss_credstore::forget_name`]).
 ///
 /// A delete the store refuses is owed: kept in `file` (`login.ini`) and on the
-/// form ([`Login::delete_owed`]) until one goes through.
+/// form ([`Login::delete_owed`]) until one goes through, or a password is
+/// saved for the name after a login with it gets in ([`settle`]).
 pub fn forget(store: &Arc<dyn PasswordStore>, who: String, file: Option<PathBuf>) -> Receiver<()> {
     let news = Arc::downgrade(store);
     in_background(store, move |s| match oss_credstore::forget_name(s, &who) {
@@ -407,15 +408,22 @@ fn owe(news: &Weak<dyn PasswordStore>, file: Option<&Path>, who: &str, owed: boo
 }
 
 /// Asks the store again for the deletes it refused before
-/// ([`Login::delete_owed`]), once a run, before anything is looked up: the
-/// first form with a store does it. Until one goes through the name's box is
-/// never filled.
-pub fn retry_owed(login: &mut Login, recall: &mut Recall, store: &Arc<dyn PasswordStore>) {
+/// ([`Login::delete_owed`]), once a run, before anything is looked up or
+/// saved: the first form with a store does it, or a login that gets in
+/// before one ([`settle`] comes after). Until one goes through the name's box
+/// is never filled.
+pub fn retry_owed(
+    login: &mut Login,
+    mut recall: Option<&mut Recall>,
+    store: &Arc<dyn PasswordStore>,
+) {
     if std::mem::replace(&mut login.owed_retried, true) {
         return;
     }
     for who in login.delete_owed.clone() {
-        recall.forgot(&who);
+        if let Some(recall) = recall.as_deref_mut() {
+            recall.forgot(&who);
+        }
         forget(store, who, login.file.clone());
     }
 }
@@ -476,6 +484,10 @@ pub fn forget_if_refused(
 /// The zone has accepted the login made from `login`: keep the password if
 /// Remember is ticked.
 ///
+/// Saved, it ends a delete owed for the name ([`Login::delete_owed`]): the
+/// password the delete was owed for has been replaced by one a zone has just
+/// let in, and the name's older entries cannot come back over its own.
+///
 /// An unticked box deletes nothing. A player who typed before the store had
 /// looked, so that it never filled the box or ticked Remember, would otherwise
 /// lose a saved password by logging in with it; only unticking deletes one.
@@ -485,11 +497,13 @@ pub fn settle(store: &Arc<dyn PasswordStore>, login: &Login) -> Option<Receiver<
     }
     let who = login.account()?;
     let password = login.password.clone();
+    let file = login.file.clone();
     let news = Arc::downgrade(store);
     Some(in_background(store, move |s| {
         match s.save(&who, &password) {
             Ok(()) => {
                 log::info!("saved the password for {who}");
+                owe(&news, file.as_deref(), &who, false);
                 tell(&news, News::Saved { who, password });
             }
             Err(e) => {
