@@ -2186,7 +2186,7 @@ fn form_frame(
     // whatever emptied it, the player, a change of zone, or a store that did
     // not answer.
     if let Some(Choice::Connect(o)) = &choice
-        && (o.password.is_empty() || o.password.starts_with('\0'))
+        && !oss_session::password_is_sendable(&o.password)
     {
         // Could not read it: the store answered with an error, or a Play
         // that waited for it gave up with no answer at all.
@@ -4083,6 +4083,27 @@ mod saved_password_on_the_form {
         assert!(f.frame(&[enter()]).is_none(), "nothing sent");
         f.wait_frames(30);
         assert!(f.hold.is_none());
+    }
+
+    /// A password of nothing but spaces -- a Space pressed on the saved
+    /// password, meant for the Remember line, say -- is not sent: Play stays
+    /// on the form and asks for a password, as for an empty one. Spaces with
+    /// something else go as typed.
+    #[test]
+    fn a_password_of_only_spaces_is_not_sent() {
+        for spaces in [" ", "   "] {
+            let (mut f, _) = Form::with_both();
+            f.filled();
+            f.type_text(spaces);
+            assert_eq!(f.login.password, spaces);
+            assert!(f.frame(&[enter()]).is_none(), "{spaces:?}: nothing sent");
+            assert_eq!(f.login.error.as_deref(), Some("Enter your password"));
+            f.wait_frames(30);
+        }
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        f.type_text("a b ");
+        assert_eq!(f.play(&[enter()]), (A.into(), "a b ".into()));
     }
 
     /// After a connect that could not start, the password is replaced by the

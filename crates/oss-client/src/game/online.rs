@@ -228,8 +228,9 @@ fn session_config(
     supplied: &Supplied,
     redirect_id: u32,
 ) -> Result<SessionConfig, String> {
-    // Empty, or empty to a zone, which reads the field up to its first NUL.
-    if opts.password.is_empty() || opts.password.starts_with('\0') {
+    // Empty, empty to a zone (which reads the field up to its first NUL), or
+    // nothing but spaces.
+    if !oss_session::password_is_sendable(&opts.password) {
         return Err("Enter your password".into());
     }
     // One Windows-1252 byte a character, as the original client sends them;
@@ -1130,6 +1131,9 @@ mod tests {
         let supplied = Supplied::default();
         let mut opts = options();
         opts.password = "\0x".into();
+        assert!(super::session_config(&opts, (800, 600), &supplied, 0).is_err());
+        // Nothing but spaces: refused too.
+        opts.password = "  ".into();
         assert!(super::session_config(&opts, (800, 600), &supplied, 0).is_err());
     }
 

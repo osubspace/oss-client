@@ -71,6 +71,17 @@ pub fn name_refusal(name: &str) -> Option<&'static str> {
     None
 }
 
+/// Whether `password` may go in a login: not empty, not beginning with NUL
+/// (empty to a zone, which reads the field up to its first NUL), and not
+/// nothing but spaces. A zone counts an empty password as a wrong try
+/// towards its lock-out, and the original clients send none: SubSpace 1.34
+/// says "You must specify a password." and Continuum's Play will not close
+/// its password box while it is empty. A box of spaces is that, typed by
+/// accident -- Space pressed meaning the Remember line, say.
+pub fn password_is_sendable(password: &str) -> bool {
+    !password.is_empty() && !password.starts_with('\0') && !password.chars().all(|c| c == ' ')
+}
+
 /// Which of the form's two round buttons for sex the player chose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sex {
@@ -1283,8 +1294,8 @@ impl Session {
         // the password's would otherwise sit in a log file.
         // No empty password, ever, whoever asked: a zone counts one as a wrong
         // try towards its lock-out. One beginning with NUL is empty to a zone,
-        // which reads the field as a C string.
-        if self.cfg.password.is_empty() || self.cfg.password.starts_with('\0') {
+        // which reads the field as a C string; one of only spaces is a slip.
+        if !password_is_sendable(&self.cfg.password) {
             log::warn!("login not sent: the password is empty");
             self.events.push_back(SessionEvent::LoginNotSent {
                 message: "Enter your password",
@@ -4277,12 +4288,13 @@ mod tests {
     /// no login goes out, the caller is told, the connection is closed, and no
     /// log line holds the character -- nor any of the password.
     /// The session never sends a login with an empty password, nor one that
-    /// begins with NUL -- empty to a zone, which reads the field as a C string.
-    /// Whoever asked for it, the bot included: no login goes, the caller is
-    /// told, and the connection is closed.
+    /// begins with NUL -- empty to a zone, which reads the field as a C string
+    /// -- nor one of nothing but spaces. Whoever asked for it, the bot
+    /// included: no login goes, the caller is told, and the connection is
+    /// closed.
     #[test]
     fn an_empty_password_is_never_sent() {
-        for password in ["", "\0secret"] {
+        for password in ["", "\0secret", " ", "    "] {
             let cfg = SessionConfig {
                 name: "Ace".into(),
                 password: password.into(),
