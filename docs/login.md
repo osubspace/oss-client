@@ -29,15 +29,15 @@ The client is built not to add wrong tries of its own:
 
 A password is sent when you press **Enter** or click **Play** on the start-up screen, when a
 `--server` start with `--password` goes straight in (below), and when you answer yes to
-creating a new name. Nothing else sends one. It goes to the zone you picked, and to a server that zone sends
-the connection on to.
+creating a new name. Nothing else sends one. It goes to the zone you picked, and to a server
+that zone sends the connection on to.
 
 - **Typed in the box**: what you typed is sent.
 - **Saved**: with a name and a zone filled in and the password box empty, the client looks for
   the password saved for that name and puts it in the box, unless you have typed or deleted
-  in the box for that name (below). Play pressed before it has been found waits for it, for a
-  second or so, rather than sending nothing. If it cannot be read, the form says so and waits
-  for you to type it.
+  in the box for that name (below). Play pressed before it has been found waits for it, for
+  up to eight seconds, rather than sending nothing. If it cannot be read, the form says so and
+  waits for you to type it.
 - **On the command line**: `--server` with `--password` goes straight in with that password.
   `--server` with no `--password` opens the start-up screen filled in as the command line
   asked, with the password saved for that name in the box if there is one, whichever zone it

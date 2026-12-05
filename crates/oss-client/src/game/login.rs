@@ -1119,8 +1119,8 @@ mod tests {
         v
     }
 
-    /// What the lead called "very unfriendly": one character per press, because
-    /// the OS repeats were thrown away before anything could read them.
+    /// Held Backspace deleted one character per press, because the OS
+    /// repeats were thrown away before anything could read them.
     #[test]
     fn a_held_backspace_clears_the_field() {
         let mut l = Login::load(None, Some("Ace"), Box::new(Login::default().into_base()));

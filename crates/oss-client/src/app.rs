@@ -236,7 +236,7 @@ pub struct Options {
     /// file said plus what the player changed on the screen -- never what the
     /// command line asked for this once. It started from the merged options
     /// instead, and a test run's `--directory 127.0.0.1:4991` was saved into
-    /// the lead's own settings, twice over, leaving the next ordinary start
+    /// a real settings folder, twice over, leaving the next ordinary start
     /// with a local directory and no zone list.
     pub saved: crate::config::Config,
     /// `--server` with no `--password`: the start-up screen opens filled in as
@@ -2514,8 +2514,8 @@ fn known_servers_path(o: &Options) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// A test run's `--directory 127.0.0.1:4991` reached the lead's own
-    /// settings file, twice, and the next ordinary start showed a local
+    /// A test run's `--directory 127.0.0.1:4991` reached a real settings
+    /// file, twice, and the next ordinary start showed a local
     /// directory and no zones. The command line is for this run; the settings
     /// screen, and so its Save, starts from what the file said.
     ///
