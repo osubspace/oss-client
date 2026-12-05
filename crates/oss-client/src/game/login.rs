@@ -170,10 +170,20 @@ pub struct Login {
     /// form, Backspace included. The store never fills the box for one of
     /// them again, however long it stands empty and however often the name
     /// or zone changes and changes back, as SubSpace's box was never filled
-    /// again once its saved password had been put there at start. Only a
-    /// login to that name and zone that gets in opens it again
-    /// ([`Login::accepted`]).
+    /// again once its saved password had been put there at start. Only the
+    /// store saying it has saved the password a login to that name and zone
+    /// got in with opens it again ([`Login::reopens_when_saved`]): what it
+    /// offers then is that password. A login let in with Remember unticked,
+    /// or by a zone that checked no password, saves nothing and opens
+    /// nothing, so a saved password the player had cleared does not come
+    /// back.
     pub typed_in: Vec<String>,
+    /// The account a login that got in is being saved for, with Remember
+    /// ticked. When the store says it has saved it
+    /// ([`super::remember::read_news`]) the account comes off
+    /// [`Login::typed_in`]. A key into the box for that account before then
+    /// is the player's again, and cancels it.
+    pub reopens_when_saved: Option<String>,
     /// The zone a password the command line put in the box was given with,
     /// while it is there untouched. With a name known it is also
     /// [`Login::recalled`]; with none -- a first run, say -- this is all that
@@ -227,6 +237,7 @@ impl fmt::Debug for Login {
             .field("cut_in_box", &self.cut_in_box)
             .field("typed_for", &self.typed_for)
             .field("typed_in", &self.typed_in)
+            .field("reopens_when_saved", &self.reopens_when_saved)
             .field("given_for_zone", &self.given_for_zone)
             .field("vault", &self.vault)
             .field("forget", &self.forget)
@@ -261,6 +272,7 @@ impl Default for Login {
             cut_in_box: false,
             typed_for: None,
             typed_in: Vec::new(),
+            reopens_when_saved: None,
             given_for_zone: None,
             vault: false,
             forget: None,
@@ -622,13 +634,36 @@ impl Login {
         self.remember_for = if self.remember { who } else { None };
     }
 
-    /// The zone let a login made from this form in: the account is open to the
-    /// store's offer again, its saved password -- just saved, if Remember is
-    /// ticked -- now right, whether it had been refused or cleared before.
+    /// The zone let a login made from this form in: an account closed by a
+    /// wrong-password refusal is open to the store's offer again. A box the
+    /// player cleared is not: that waits for the store to save the password
+    /// that got in ([`Login::reopens_when_saved`]), which it does only with
+    /// Remember ticked and the password checked.
     pub fn accepted(&mut self) {
         if let Some(who) = self.account() {
             self.closed.retain(|c| *c != who);
-            self.typed_in.retain(|c| *c != who);
+        }
+    }
+
+    /// The store has saved a password for `who`, as a login that got in
+    /// asked: if that is the save this form is waiting on, the account
+    /// comes off [`Login::typed_in`] and the store may offer it again.
+    pub fn saved(&mut self, who: &str) {
+        if self.reopens_when_saved.as_deref() == Some(who) {
+            self.reopens_when_saved = None;
+            self.typed_in.retain(|c| c != who);
+        }
+    }
+
+    /// `who` is the player's box from now on: the store does not fill it
+    /// for that account on this form, and a save still on its way for it
+    /// no longer opens it.
+    fn typed_in_for(&mut self, who: &str) {
+        if !self.typed_in.iter().any(|c| c == who) {
+            self.typed_in.push(who.to_string());
+        }
+        if self.reopens_when_saved.as_deref() == Some(who) {
+            self.reopens_when_saved = None;
         }
     }
 
@@ -701,10 +736,8 @@ impl Login {
                     || stroke.key == Some(KeyCode::Backspace));
             if editing {
                 self.typed_for = self.account();
-                if let Some(who) = &self.typed_for
-                    && !self.typed_in.contains(who)
-                {
-                    self.typed_in.push(who.clone());
+                if let Some(who) = self.typed_for.clone() {
+                    self.typed_in_for(&who);
                 }
                 self.saved_in_box = false;
                 self.cut_in_box = false;

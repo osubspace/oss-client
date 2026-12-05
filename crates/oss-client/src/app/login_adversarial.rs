@@ -46,9 +46,10 @@
 //! * **I5** a password is saved only after the zone accepts and checks it,
 //!   under the name and zone on the form;
 //! * **I6** a box the player typed or deleted in stays the player's for that
-//!   name and zone until a login to them gets in, however often the name or
-//!   zone changes and changes back (part of the box check: the store may fill
-//!   only a box the player has not touched);
+//!   name and zone, however often the name or zone changes and changes back,
+//!   until the store has saved a password a login to them got in with (part
+//!   of the box check: the store may fill only a box the player has not
+//!   touched);
 //! * **I7** one Play, at most one login (in the wire test: counted at the zone);
 //! * **I8** nothing is deleted from the store except by an untick or by I4;
 //! * **BOX** the box holds exactly what the model says after every frame;
@@ -594,8 +595,12 @@ struct Model {
     pw: String,
     kind: Kind,
     /// Names and zones the player has put a key in the box for on this run's
-    /// form, and not let in since: the store never fills the box for them.
+    /// form, and not saved since: the store never fills the box for them.
     typed_in: BTreeSet<String>,
+    /// A login to this name and zone got in with Remember ticked and a
+    /// checked password: once the store has saved it, it comes off
+    /// `typed_in`. A key into the box for it first cancels that.
+    reopen_on_save: Option<String>,
     /// Refused as wrong on this run's form, and not let in since.
     closed: BTreeSet<String>,
     /// What the store was seen to answer since the form last appeared.
@@ -704,13 +709,21 @@ impl Model {
         };
     }
 
+    /// The box is the player's for `a` from now on.
+    fn typed_in_for(&mut self, a: String) {
+        if self.reopen_on_save.as_ref() == Some(&a) {
+            self.reopen_on_save = None;
+        }
+        self.typed_in.insert(a);
+    }
+
     /// A key into the password box: `Some` a character, `None` Backspace.
     fn password_key(&mut self, c: Option<char>) {
         // What the player types after a refusal is a new try and theirs to
         // make, the same password again included.
         if let Some(a) = self.acct() {
             self.refused.retain(|r| r.acct != a);
-            self.typed_in.insert(a);
+            self.typed_in_for(a);
         }
         let untouched = matches!(self.kind, Kind::Saved { .. } | Kind::Returned { .. });
         self.kind = Kind::Player;
@@ -1041,6 +1054,7 @@ impl World {
                 pw: String::new(),
                 kind: Kind::Fresh,
                 typed_in: BTreeSet::new(),
+                reopen_on_save: None,
                 closed: BTreeSet::new(),
                 answers: BTreeMap::new(),
                 pending: None,
@@ -1093,6 +1107,7 @@ impl World {
         self.guard = EnterGuard::new(self.now, false);
         self.m.closed.clear();
         self.m.typed_in.clear();
+        self.m.reopen_on_save = None;
         self.m.answers.clear();
         self.m.pending = None;
         self.m.screen_since = self.now;
@@ -1168,6 +1183,14 @@ impl World {
                 }
                 Op::Save { who, password, ok } => {
                     self.stats.saves += 1;
+                    // Saved, a box the player cleared is open to the store
+                    // again; refused, it stays the player's.
+                    if self.m.reopen_on_save.as_ref() == Some(&who) {
+                        self.m.reopen_on_save = None;
+                        if ok {
+                            self.m.typed_in.remove(&who);
+                        }
+                    }
                     // A save the store refused leaves the box holding what was
                     // sent, not the saved password.
                     if self.m.unconfirmed_save.as_ref() == Some(&who) {
@@ -1889,7 +1912,6 @@ impl World {
                 let ticked = self.login.remember;
                 entered(&mut self.login, store.as_ref(), Some(code), Some(&shown));
                 self.m.closed.remove(&sent.acct);
-                self.m.typed_in.remove(&sent.acct);
                 if checked {
                     self.m
                         .refused
@@ -1904,6 +1926,7 @@ impl World {
                         exact: true,
                     };
                     self.m.unconfirmed_save = Some(sent.acct.clone());
+                    self.m.reopen_on_save = Some(sent.acct.clone());
                 }
                 self.scr = Scr::Game { straight: None };
                 self.absorb()

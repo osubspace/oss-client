@@ -21,8 +21,10 @@
 //!   them on this form, however long it stands empty and however often the
 //!   name or zone changes and changes back, as SubSpace put its saved
 //!   password in the box once, at start, and never again. Only a login to
-//!   that name and zone that gets in opens it again. Another name or zone the
-//!   player has not typed for is offered its own saved password.
+//!   that name and zone that gets in, with Remember ticked, opens it again,
+//!   once the store has saved the password it got in with: that is the one
+//!   offered then. Another name or zone the player has not typed for is
+//!   offered its own saved password.
 //! * **After a login that did not get in**, made after the saved password was
 //!   offered, the form no longer offers it for that name and zone
 //!   ([`Login::came_back`]): a player who clears the box to try again gets an
@@ -284,6 +286,8 @@ pub fn refusals_for_the_game(store: &Arc<dyn PasswordStore>) -> Vec<String> {
 /// password saved is marked as the saved one if the box still holds it for
 /// the same name and zone. Until then it is not: a wrong-password refusal of
 /// it deletes the saved one only if it is the same ([`forget_if_refused`]).
+/// A save is also what opens a box the player cleared to the store again
+/// ([`Login::saved`]).
 pub fn read_news(store: &Arc<dyn PasswordStore>, login: &mut Login) {
     let mine = Arc::downgrade(store);
     let news: Vec<News> = {
@@ -299,6 +303,7 @@ pub fn read_news(store: &Arc<dyn PasswordStore>, login: &mut Login) {
     for n in news {
         match n {
             News::Saved { who, password } => {
+                login.saved(&who);
                 if login.account().as_ref() == Some(&who) && login.password == password {
                     login.saved_in_box = true;
                     login.cut_in_box = false;
@@ -459,10 +464,10 @@ impl Recall {
         };
         // A box the player has typed or deleted in, for the name and zone the
         // form names now, is theirs: never filled, however long it stands
-        // empty, nor when the name or zone changes and changes back, until a
-        // login to them gets in. A player who clears a saved password to type
-        // the right one must not have the old one put back, one Enter from a
-        // wrong try.
+        // empty, nor when the name or zone changes and changes back, until the
+        // store has saved a password a login to them got in with. A player who
+        // clears a saved password to type the right one must not have the old
+        // one put back, one Enter from a wrong try.
         if now.duration_since(since) < SETTLE
             || !login.password.is_empty()
             || login.closed.contains(&who)

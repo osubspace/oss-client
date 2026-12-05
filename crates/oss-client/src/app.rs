@@ -2450,9 +2450,13 @@ fn pressed_line(key: KeyCode, into_password: bool) -> String {
 }
 
 /// The zone let the login made from `login` in, with the code `admitted`,
-/// and shows the player under the name `shown`: the account is open to the
-/// store again, and the password is kept if Remember is ticked and the zone
-/// checked it -- now, and only now.
+/// and shows the player under the name `shown`: an account closed by a
+/// wrong-password refusal is open to the store again, and the password is
+/// kept if Remember is ticked and the zone checked it -- now, and only now. A
+/// box the player cleared opens to the store again only once that save is
+/// done ([`Login::reopens_when_saved`]): with nothing saved, the saved
+/// password the player cleared could be offered again, though nothing
+/// proved it right.
 fn entered(
     login: &mut Login,
     store: Option<&Arc<dyn oss_credstore::PasswordStore>>,
@@ -2466,7 +2470,11 @@ fn entered(
             // password, and the form marks it so when it next reads the
             // store's news ([`remember::read_news`]). Until then a refusal
             // of it deletes the saved one only if it is the same.
-            remember::settle(store, login)
+            let saving = remember::settle(store, login);
+            if saving.is_some() {
+                login.reopens_when_saved = login.account();
+            }
+            saving
         }
         _ => None,
     }
@@ -4202,7 +4210,8 @@ mod saved_password_on_the_form {
 
     /// Entering the game reopens the account to the store: a password typed
     /// after a wrong-password refusal, let in and saved, is offered next time.
-    /// A login let in unchecked ("no scores kept") opens it but saves nothing.
+    /// A login let in unchecked ("no scores kept") saves nothing, so the box
+    /// the player typed in stays theirs until the checked one is saved.
     #[test]
     fn entering_reopens_the_account_and_saves_only_a_checked_password() {
         use oss_proto::s2c::login_code;
@@ -5424,9 +5433,10 @@ mod saved_password_on_the_form {
         }
     }
 
-    /// A login to that name and zone that gets in is what opens a cleared
-    /// box to the store again: the zone changed and changed back then offers
-    /// the saved password, now the one the zone has just let in.
+    /// A login to that name and zone that gets in, with Remember ticked,
+    /// opens a cleared box to the store again once the store has saved the
+    /// password it got in with: the zone changed and changed back then
+    /// offers that password.
     #[test]
     fn a_cleared_box_is_offered_the_saved_password_again_after_a_login_gets_in() {
         use oss_proto::s2c::login_code;
@@ -5455,6 +5465,84 @@ mod saved_password_on_the_form {
         f.until(|l| l.recalled.is_some());
         assert_eq!(f.login.password, "typed1", "offered again");
         assert_eq!(f.login.password_source(), "saved, untouched");
+    }
+
+    /// The saved password is out of date. The player clears it, looks at
+    /// zone B and comes back -- which takes off the Remember tick the store
+    /// set with zone B's password -- types the right one and gets in. With
+    /// Remember unticked nothing is saved, so the box stays the player's:
+    /// back from the game, the zone changed and changed back does not offer
+    /// the old password, one Enter from a wrong try.
+    #[test]
+    fn a_login_that_saved_nothing_does_not_bring_back_a_cleared_password() {
+        use oss_proto::s2c::login_code;
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        assert!(f.login.remember, "ticked with it");
+        f.frame(&[backspace()]);
+        assert!(f.login.password.is_empty());
+        f.walk_to_zone_b();
+        f.until(|l| l.recalled.is_some());
+        f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
+        f.idle(1000);
+        assert!(f.login.password.is_empty(), "stays cleared");
+        assert!(!f.login.remember, "the tick went with zone B's password");
+
+        f.login.focus_on(Field::Password);
+        f.type_text("Right9");
+        assert_eq!(f.play(&[enter()]), (A.into(), "Right9".into()));
+        let store = f.vault.store();
+        assert!(
+            entered(
+                &mut f.login,
+                store.as_ref(),
+                Some(login_code::OK),
+                Some("Pilot"),
+            )
+            .is_none(),
+            "unticked: nothing saved"
+        );
+        f.back(None);
+        assert_eq!(f.login.password, "Right9", "back with what was sent");
+        f.walk_to_zone_b();
+        f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
+        stays_cleared(&mut f, "after a login that saved nothing");
+        assert_eq!(
+            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            Some(SAVED),
+            "the old one is still saved, and not offered"
+        );
+    }
+
+    /// A zone that lets the login in without checking the password -- one
+    /// that keeps no scores, or shows the name with `^` -- proves nothing
+    /// about it and saves nothing, so a cleared box stays the player's.
+    #[test]
+    fn an_unchecked_let_in_does_not_bring_back_a_cleared_password() {
+        use oss_proto::s2c::login_code;
+        for (code, shown) in [(login_code::NO_SCORES, "Pilot"), (login_code::OK, "^Pilot")] {
+            let how = format!("code {code:#04x}, shown as {shown:?}");
+            let (mut f, mem) = Form::with_both();
+            f.filled();
+            f.frame(&[backspace()]);
+            f.type_text("anything1");
+            assert!(f.login.remember, "{how}: still ticked");
+            assert_eq!(f.play(&[enter()]), (A.into(), "anything1".into()));
+            let store = f.vault.store();
+            assert!(
+                entered(&mut f.login, store.as_ref(), Some(code), Some(shown)).is_none(),
+                "{how}: nothing saved"
+            );
+            f.back(None);
+            f.walk_to_zone_b();
+            f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
+            stays_cleared(&mut f, &how);
+            assert_eq!(
+                mem.load(&account("Pilot", A)).expect("read").as_deref(),
+                Some(SAVED),
+                "{how}"
+            );
+        }
     }
 
     /// The form back after a login that timed out, holding what was sent, and
