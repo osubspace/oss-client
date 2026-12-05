@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use super::input::Stroke;
 use super::login::Login;
 use oss_session::directory::{DirectoryClient, ZoneInfo, ZonePinger};
+use oss_session::lookup::Lookup;
 use winit::keyboard::KeyCode;
 
 /// "1 zone" or "7 zones" -- the count goes in front of the player, so it reads
@@ -35,8 +36,15 @@ pub enum BrowserChoice {
     Back,
 }
 
+/// One directory being asked for its list.
+enum Fetch {
+    /// Its name is still with the resolver.
+    Looking(Lookup),
+    Asking(Box<DirectoryClient>),
+}
+
 pub struct ZoneBrowser {
-    fetches: Vec<(String, DirectoryClient)>,
+    fetches: Vec<(String, Fetch)>,
     pub zones: Vec<ZoneInfo>,
     pub selected: usize,
     /// Whether the player has moved the selection. Until they have, the highlight
@@ -64,10 +72,17 @@ impl ZoneBrowser {
     pub fn open(directories: &[String]) -> Self {
         let mut failed = Vec::new();
         let mut fetches = Vec::new();
+        // Each name is looked up on a thread of its own, so a resolver that is
+        // slow or a network that is down does not hold the window while it
+        // answers: four in a row used to hold it for all four.
         for d in directories {
-            match DirectoryClient::connect(d, 0) {
-                Ok(c) => fetches.push((d.clone(), c)),
-                Err(e) => failed.push(format!("{d}: {e}")),
+            let mut lookup = Lookup::start(d, DirectoryClient::NOT_FOUND);
+            match lookup.poll() {
+                None => fetches.push((d.clone(), Fetch::Looking(lookup))),
+                Some(found) => match found.and_then(|a| DirectoryClient::connect_to(a, 0)) {
+                    Ok(c) => fetches.push((d.clone(), Fetch::Asking(Box::new(c)))),
+                    Err(e) => failed.push(format!("{d}: {e}")),
+                },
             }
         }
         let mut browser = Self {
@@ -171,7 +186,28 @@ impl ZoneBrowser {
         let timed_out = self.started.elapsed() > FETCH_TIMEOUT;
         let mut done = Vec::new();
         let mut found = Vec::new();
-        for (i, (name, client)) in self.fetches.iter_mut().enumerate() {
+        for (i, (name, fetch)) in self.fetches.iter_mut().enumerate() {
+            if let Fetch::Looking(lookup) = fetch {
+                match lookup.poll() {
+                    None if timed_out => {
+                        self.failed.push(format!("{name}: no answer"));
+                        done.push(i);
+                        continue;
+                    }
+                    None => continue,
+                    Some(found) => match found.and_then(|a| DirectoryClient::connect_to(a, 0)) {
+                        Ok(c) => *fetch = Fetch::Asking(Box::new(c)),
+                        Err(e) => {
+                            self.failed.push(format!("{name}: {e}"));
+                            done.push(i);
+                            continue;
+                        }
+                    },
+                }
+            }
+            let Fetch::Asking(client) = fetch else {
+                continue;
+            };
             if let Err(e) = client.pump() {
                 self.failed.push(format!("{name}: {e}"));
                 done.push(i);

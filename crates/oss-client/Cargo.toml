@@ -24,6 +24,9 @@ log = "0.4"
 png = "0.18"
 cpal = "0.18"
 env_logger = "0.11"
+# The log thread's colours, chosen for the error output as env_logger chooses
+# them. Already in the tree under env_logger.
+anstream = "1"
 # The clock above the radar. Already in the tree under env_logger; this only asks
 # it for the system time zone, which std has no way to read.
 jiff = { version = "0.2", default-features = false, features = [

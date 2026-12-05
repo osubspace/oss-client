@@ -16,11 +16,15 @@ use winit::window::Window;
 pub use atlas::{AtlasBuilder, Region};
 pub use perf::{FrameWork, Perf, Stage};
 
+/// One sprite as the card reads it: drawn as an instance of two triangles,
+/// whose six corners the vertex shader takes from these numbers.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct Vertex {
-    pub pos: [f32; 2],
-    pub uv: [f32; 2],
+pub struct Sprite {
+    /// Left, top, right and bottom edges, in physical pixels.
+    pub rect: [f32; 4],
+    /// The texture's left, top, right and bottom, from 0 to 1.
+    pub uv: [f32; 4],
     pub color: [f32; 4],
 }
 
@@ -158,6 +162,7 @@ impl<T> Slots<T> {
     }
 }
 
+/// A run of sprites in the queue drawn from one texture: the first and how many.
 struct Batch {
     texture: TextureId,
     start: u32,
@@ -302,8 +307,9 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     textures: Slots<GpuTexture>,
     vbuf: wgpu::Buffer,
+    /// How many sprites `vbuf` holds.
     vbuf_capacity: usize,
-    vertices: Vec<Vertex>,
+    sprites: Vec<Sprite>,
     batches: Vec<Batch>,
     pub present_mode: wgpu::PresentMode,
     /// When set, the next rendered frame is also saved to this PNG file.
@@ -325,6 +331,97 @@ pub struct Renderer {
     uploaded: u64,
     /// The last frame handed to the GPU, for [`Renderer::finish`].
     last_submission: Option<wgpu::SubmissionIndex>,
+    /// What times the card's own work on a frame, on an offscreen renderer
+    /// whose card can write timestamps; `None` otherwise.
+    pass_timer: Option<PassTimer>,
+    /// Screenshots being compressed and written, each on a thread of its own;
+    /// waited for when the renderer goes, so a run that ends on a screenshot
+    /// still saves it.
+    saving: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        for save in self.saving.drain(..) {
+            let _ = save.join();
+        }
+    }
+}
+
+/// Two timestamps the card writes at the start and the end of the frame's
+/// render pass, and the buffers that bring them back: the card's own time for
+/// the frame, which the processor's clock cannot see. Only `--bench` has one,
+/// so a window's frame is never held up reading it back.
+struct PassTimer {
+    set: wgpu::QuerySet,
+    /// Where the card resolves the two timestamps.
+    resolved: wgpu::Buffer,
+    /// A copy the processor can map.
+    read: wgpu::Buffer,
+    /// Nanoseconds per timestamp tick.
+    period: f32,
+    /// Timestamps were written by the last frame and not yet read.
+    pending: bool,
+}
+
+impl PassTimer {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let buffer = |label, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: 2 * std::mem::size_of::<u64>() as u64,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        Some(Self {
+            set: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("pass timer"),
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            }),
+            resolved: buffer(
+                "pass timer resolved",
+                wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            ),
+            read: buffer(
+                "pass timer read",
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            ),
+            period: queue.get_timestamp_period(),
+            pending: false,
+        })
+    }
+
+    /// The card's time between the two timestamps of the frame just finished,
+    /// once the GPU is done with it; `None` if it wrote none or they make no sense.
+    fn read(&mut self, device: &wgpu::Device) -> Option<std::time::Duration> {
+        if !std::mem::take(&mut self.pending) {
+            return None;
+        }
+        self.read.map_async(wgpu::MapMode::Read, .., |_| {});
+        let wait = wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(2)),
+        };
+        if device.poll(wait).is_err() {
+            // Not mapped in time: unmapping drops the request, so the next
+            // frame's times can be copied into the buffer.
+            self.read.unmap();
+            return None;
+        }
+        let took = self.read.get_mapped_range(..).ok().and_then(|data| {
+            let stamps: &[u64] = bytemuck::cast_slice(&data);
+            let ticks = stamps.get(1)?.checked_sub(*stamps.first()?)?;
+            let ns = ticks as f64 * f64::from(self.period);
+            (ns.is_finite() && ns >= 0.0).then(|| std::time::Duration::from_nanos(ns as u64))
+        });
+        self.read.unmap();
+        took
+    }
 }
 
 /// Whether an environment variable is set to something other than `0`. Used by
@@ -336,6 +433,28 @@ fn flag(name: &str) -> bool {
 
 /// FNV-1a over a frame's pixels: logged with each screenshot so two runs can be
 /// compared for an identical picture without comparing the files.
+/// Writes `rgba`, `w` by `h`, to `path` as a PNG, and says so in the log with a
+/// hash of its pixels.
+fn write_screenshot(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) {
+    let result = std::fs::File::create(path)
+        .map_err(|e| e.to_string())
+        .and_then(|f| {
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+            writer.write_image_data(rgba).map_err(|e| e.to_string())
+        });
+    match result {
+        Ok(()) => log::info!(
+            "saved screenshot {} (pixels {:016x})",
+            path.display(),
+            pixel_hash(rgba)
+        ),
+        Err(e) => log::warn!("screenshot {}: {e}", path.display()),
+    }
+}
+
 fn pixel_hash(rgba: &[u8]) -> u64 {
     rgba.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
@@ -379,7 +498,7 @@ impl Renderer {
             }
         }
         log::info!("GPU: {:?}", adapter.get_info());
-        let (device, queue) = Self::device(&adapter)?;
+        let (device, queue) = Self::device(&adapter, wgpu::Features::empty())?;
 
         let size = window.inner_size();
         let forced_px = forced_size();
@@ -476,7 +595,12 @@ impl Renderer {
         }))
         .map_err(|e| format!("no suitable GPU adapter: {e}"))?;
         log::info!("GPU: {:?}", adapter.get_info());
-        let (device, queue) = Self::device(&adapter)?;
+        // The card's own time per frame, where it can say.
+        let timestamps = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+        if timestamps.is_empty() {
+            log::info!("this adapter cannot time its own work: no card time per frame");
+        }
+        let (device, queue) = Self::device(&adapter, timestamps)?;
         // The first non-sRGB format a Windows surface offers, which is the one
         // `new` picks there: the pipelines blend in it, so it must be the same.
         let format = wgpu::TextureFormat::Bgra8Unorm;
@@ -508,9 +632,13 @@ impl Renderer {
         Ok(Self::build(device, queue, config, None, Some(target)))
     }
 
-    fn device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), String> {
+    fn device(
+        adapter: &wgpu::Adapter,
+        features: wgpu::Features,
+    ) -> Result<(wgpu::Device, wgpu::Queue), String> {
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("oss-client"),
+            required_features: features,
             required_limits:
                 wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
             ..Default::default()
@@ -603,7 +731,7 @@ impl Renderer {
             blend: Some(wgpu::BlendState::ALPHA_BLENDING),
             write_mask: wgpu::ColorWrites::ALL,
         })];
-        let vertex_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
+        let sprite_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
         let sprite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sprite"),
             layout: Some(&sprite_layout),
@@ -612,9 +740,9 @@ impl Renderer {
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &vertex_attrs,
+                    array_stride: std::mem::size_of::<Sprite>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &sprite_attrs,
                 })],
             },
             fragment: Some(wgpu::FragmentState {
@@ -655,7 +783,10 @@ impl Renderer {
             cache: None,
         });
 
-        let vbuf_capacity = 16 * 1024;
+        let pass_timer = offscreen
+            .as_ref()
+            .and_then(|_| PassTimer::new(&device, &queue));
+        let vbuf_capacity = 4 * 1024;
         let vbuf = Self::make_vbuf(&device, vbuf_capacity);
 
         Self {
@@ -673,7 +804,7 @@ impl Renderer {
             textures: Slots::default(),
             vbuf,
             vbuf_capacity,
-            vertices: Vec::new(),
+            sprites: Vec::new(),
             batches: Vec::new(),
             present_mode,
             capture: None,
@@ -683,13 +814,15 @@ impl Renderer {
             quad_px: 0,
             uploaded: 0,
             last_submission: None,
+            pass_timer,
+            saving: Vec::new(),
         }
     }
 
-    fn make_vbuf(device: &wgpu::Device, vertices: usize) -> wgpu::Buffer {
+    fn make_vbuf(device: &wgpu::Device, sprites: usize) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sprite vertices"),
-            size: (vertices * std::mem::size_of::<Vertex>()) as u64,
+            label: Some("sprites"),
+            size: (sprites * std::mem::size_of::<Sprite>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
@@ -871,6 +1004,15 @@ impl Renderer {
         h: f32,
         color: [f32; 4],
     ) {
+        // A rectangle wholly off the target covers no pixel centre and so draws
+        // nothing: leaving it out is the same picture. Written so that NaN, which
+        // fails every comparison, is queued as before.
+        let (x0, x1) = if w < 0.0 { (x + w, x) } else { (x, x + w) };
+        let (y0, y1) = if h < 0.0 { (y + h, y) } else { (y, y + h) };
+        let (sw, sh) = (self.config.width as f32, self.config.height as f32);
+        if x1 <= 0.0 || y1 <= 0.0 || x0 >= sw || y0 >= sh {
+            return;
+        }
         let Some(t) = self.gpu(texture) else {
             return;
         };
@@ -879,28 +1021,21 @@ impl Renderer {
         let v0 = region.y as f32 / th;
         let u1 = (region.x + region.w) as f32 / tw;
         let v1 = (region.y + region.h) as f32 / th;
-        let v = |px: f32, py: f32, u: f32, vv: f32| Vertex {
-            pos: [px, py],
-            uv: [u, vv],
+        // The edges are the sums the six corners were once made of, so the card
+        // is given the same numbers for them.
+        let start = self.sprites.len() as u32;
+        self.sprites.push(Sprite {
+            rect: [x, y, x + w, y + h],
+            uv: [u0, v0, u1, v1],
             color,
-        };
-        let quad = [
-            v(x, y, u0, v0),
-            v(x + w, y, u1, v0),
-            v(x, y + h, u0, v1),
-            v(x + w, y, u1, v0),
-            v(x + w, y + h, u1, v1),
-            v(x, y + h, u0, v1),
-        ];
-        let start = self.vertices.len() as u32;
-        self.vertices.extend_from_slice(&quad);
+        });
         self.quad_px += (w.max(0.0) * h.max(0.0)) as u64;
         match self.batches.last_mut() {
-            Some(b) if b.texture == texture && b.start + b.count == start => b.count += 6,
+            Some(b) if b.texture == texture && b.start + b.count == start => b.count += 1,
             _ => self.batches.push(Batch {
                 texture,
                 start,
-                count: 6,
+                count: 1,
             }),
         }
     }
@@ -968,13 +1103,13 @@ impl Renderer {
         self.queue
             .write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
 
-        if self.vertices.len() > self.vbuf_capacity {
-            self.vbuf_capacity = self.vertices.len().next_power_of_two();
+        if self.sprites.len() > self.vbuf_capacity {
+            self.vbuf_capacity = self.sprites.len().next_power_of_two();
             self.vbuf = Self::make_vbuf(&self.device, self.vbuf_capacity);
         }
-        if !self.vertices.is_empty() {
+        if !self.sprites.is_empty() {
             self.queue
-                .write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&self.vertices));
+                .write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&self.sprites));
         }
 
         self.perf.end(Stage::Write);
@@ -997,7 +1132,13 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: self.pass_timer.as_ref().map(|t| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set: &t.set,
+                        beginning_of_pass_write_index: Some(0),
+                        end_of_pass_write_index: Some(1),
+                    }
+                }),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1009,16 +1150,27 @@ impl Renderer {
             }
             if !self.batches.is_empty() {
                 pass.set_pipeline(&self.sprite_pipeline);
-                pass.set_vertex_buffer(0, self.vbuf.slice(..));
+                let stride = std::mem::size_of::<Sprite>() as u64;
                 for b in &self.batches {
                     if let Some(t) = self.gpu(b.texture) {
                         pass.set_bind_group(1, &t.bind_group, &[]);
-                        pass.draw(b.start..b.start + b.count, 0..1);
+                        // The batch's own slice of the buffer, drawn from instance
+                        // 0, rather than a first instance other than 0, which not
+                        // every backend can take.
+                        let from = u64::from(b.start) * stride;
+                        let to = from + u64::from(b.count) * stride;
+                        pass.set_vertex_buffer(0, self.vbuf.slice(from..to));
+                        pass.draw(0..6, 0..b.count);
                         drawn += 1;
                     }
                 }
             }
             stars_drawn = starred;
+        }
+        if let Some(t) = self.pass_timer.as_mut() {
+            encoder.resolve_query_set(&t.set, 0..2, &t.resolved, 0);
+            encoder.copy_buffer_to_buffer(&t.resolved, 0, &t.read, 0, t.read.size());
+            t.pending = true;
         }
         let readback = self.capture.take().and_then(|path| {
             if !self.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
@@ -1067,7 +1219,7 @@ impl Renderer {
         self.perf.end(Stage::Present);
         if self.perf.on() {
             self.perf.work(FrameWork {
-                vertices: self.vertices.len() as u32,
+                sprites: self.sprites.len() as u32,
                 draws: drawn,
                 pixels: FrameWork::size(self.config.width, self.config.height),
                 quad_px: self.quad_px,
@@ -1122,9 +1274,12 @@ impl Renderer {
             }
         }
         self.perf.end(Stage::Gpu);
+        if let Some(took) = self.pass_timer.as_mut().and_then(|t| t.read(&self.device)) {
+            self.perf.record(Stage::Card, took);
+        }
     }
 
-    fn save_capture(&self, path: &std::path::Path, buffer: &wgpu::Buffer, row: u32) {
+    fn save_capture(&mut self, path: &std::path::Path, buffer: &wgpu::Buffer, row: u32) {
         let (w, h) = (self.config.width, self.config.height);
         buffer.map_async(wgpu::MapMode::Read, .., |_| {});
         // Never hang the game on a capture (e.g. if the display is asleep).
@@ -1156,22 +1311,27 @@ impl Renderer {
             }
         }
         drop(data);
-        let result = std::fs::File::create(path)
-            .map_err(|e| e.to_string())
-            .and_then(|f| {
-                let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
-                enc.set_color(png::ColorType::Rgba);
-                enc.set_depth(png::BitDepth::Eight);
-                let mut writer = enc.write_header().map_err(|e| e.to_string())?;
-                writer.write_image_data(&rgba).map_err(|e| e.to_string())
-            });
-        match result {
-            Ok(()) => log::info!(
-                "saved screenshot {} (pixels {:016x})",
-                path.display(),
-                pixel_hash(&rgba)
-            ),
-            Err(e) => log::warn!("screenshot {}: {e}", path.display()),
+        // The picture is copied out; compressing it, hashing it and writing the
+        // file, a tenth of a second at 1920x1080, happen away from the game.
+        self.saving.retain(|save| !save.is_finished());
+        // The picture goes to the thread once it has started, so that without
+        // one it is still here to save as before.
+        let (give, take) = std::sync::mpsc::channel::<Vec<u8>>();
+        let at = path.to_path_buf();
+        let save = move || {
+            if let Ok(rgba) = take.recv() {
+                write_screenshot(&at, w, h, &rgba);
+            }
+        };
+        match std::thread::Builder::new()
+            .name("screenshot".into())
+            .spawn(save)
+        {
+            Ok(handle) => {
+                let _ = give.send(rgba);
+                self.saving.push(handle);
+            }
+            Err(_) => write_screenshot(path, w, h, &rgba),
         }
     }
 
@@ -1181,7 +1341,7 @@ impl Renderer {
     }
 
     fn clear_queue(&mut self) {
-        self.vertices.clear();
+        self.sprites.clear();
         self.batches.clear();
         self.quad_px = 0;
     }

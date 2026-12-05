@@ -33,6 +33,8 @@
 //! on screen and it has no recall, so there is no behaviour to match. They are kept
 //! out of the way of anything Continuum binds.
 
+use std::cell::{Ref, RefCell};
+
 use oss_session::chat_type;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -405,7 +407,7 @@ pub fn input_color(line: &str) -> u32 {
 /// The chat box and the log above it.
 #[derive(Debug, Clone)]
 pub struct ChatLog {
-    entries: Vec<Message>,
+    entries: std::collections::VecDeque<Message>,
     /// The line being typed. There is no "chat mode": characters always land here,
     /// as in SubSpace and Continuum, and the line is only drawn once it has
     /// something in it (nullspace `ChatController::Render`, `if (input[0] != 0)`).
@@ -419,26 +421,40 @@ pub struct ChatLog {
     lines: Option<usize>,
     /// Tab completion in progress: the line as typed and how many Tabs so far.
     completing: Option<(String, usize)>,
+    /// What [`ChatLog::lines`] last gave, and for what: see [`ChatLog::lines_kept`].
+    kept: RefCell<Option<KeptLines>>,
+}
+
+/// Rows of the log as wrapped for one width, row count and name column.
+#[derive(Debug, Clone)]
+struct KeptLines {
+    width: usize,
+    rows: usize,
+    namelen: usize,
+    lines: Vec<LogLine>,
 }
 
 impl Default for ChatLog {
     fn default() -> Self {
         Self {
-            entries: Vec::new(),
+            entries: std::collections::VecDeque::new(),
             input: String::new(),
             privates: Vec::new(),
             namelen: DEFAULT_NAMELEN,
             lines: None,
             completing: None,
+            kept: RefCell::new(None),
         }
     }
 }
 
 impl ChatLog {
     pub fn push(&mut self, m: Message) {
-        self.entries.push(m);
+        *self.kept.get_mut() = None;
+        self.entries.push_back(m);
+        // A full log drops its oldest from the front, without moving the rest.
         if self.entries.len() > MAX_MESSAGES {
-            self.entries.remove(0);
+            self.entries.pop_front();
         }
     }
 
@@ -491,6 +507,30 @@ impl ChatLog {
         }
         self.lines
             .unwrap_or_else(|| (view_h.max(0.0) as usize / 100) + 1)
+    }
+
+    /// [`ChatLog::lines`], wrapped once and kept until a message arrives or the
+    /// width, the row count or the name column changes. Those and the messages
+    /// are all the rows depend on, and wrapping every message shown, every
+    /// frame, was most of what the log cost.
+    pub fn lines_kept(&self, width: usize, rows: usize) -> Ref<'_, [LogLine]> {
+        {
+            let mut kept = self.kept.borrow_mut();
+            let fresh = kept
+                .as_ref()
+                .is_some_and(|k| (k.width, k.rows, k.namelen) == (width, rows, self.namelen));
+            if !fresh {
+                *kept = Some(KeptLines {
+                    width,
+                    rows,
+                    namelen: self.namelen,
+                    lines: self.lines(width, rows),
+                });
+            }
+        }
+        Ref::map(self.kept.borrow(), |k| {
+            k.as_ref().map_or(&[][..], |k| k.lines.as_slice())
+        })
     }
 
     /// The rows to draw, oldest first, for a log `width` characters wide.
@@ -800,6 +840,37 @@ mod tests {
         assert_eq!(log.set_namelen("3"), "Message Name Length: 3");
         assert_eq!(log.set_namelen("99"), "Message Name Length: 24");
         assert_eq!(log.set_namelen("x"), "Message Name Length: 24");
+    }
+
+    /// The kept rows are always the rows [`ChatLog::lines`] would give now:
+    /// through messages arriving, the log filling and dropping its oldest, and
+    /// the width, the row count and the name column each changing.
+    #[test]
+    fn kept_rows_follow_every_change() {
+        let mut log = ChatLog::default();
+        let check = |log: &ChatLog, width: usize, rows: usize| {
+            assert_eq!(
+                &*log.lines_kept(width, rows),
+                log.lines(width, rows).as_slice()
+            );
+            // And again, from what was kept.
+            assert_eq!(
+                &*log.lines_kept(width, rows),
+                log.lines(width, rows).as_slice()
+            );
+        };
+        for i in 0..(MAX_MESSAGES + 40) {
+            let sender = (i % 3 != 0).then(|| format!("Pilot{}", i % 7));
+            let text = format!("message {i} {}", "word ".repeat(i % 23));
+            log.push(Message::received(chat_type::PUBLIC, sender, &text));
+            let (width, rows) = (30 + i % 4 * 25, 1 + i % 9);
+            check(&log, width, rows);
+            if i % 11 == 0 {
+                log.set_namelen(&(1 + i % 24).to_string());
+                check(&log, width, rows);
+            }
+        }
+        check(&log, 200, FULL_LINES);
     }
 
     #[test]

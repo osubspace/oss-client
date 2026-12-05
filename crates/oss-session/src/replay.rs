@@ -21,7 +21,12 @@ pub struct Recorder {
     start_ms: u64,
     failed: bool,
     buf: Vec<u8>,
+    /// When [`Recorder::flush_now_and_then`] last pushed the file out.
+    flushed_ms: u64,
 }
+
+/// How often [`Recorder::flush_now_and_then`] pushes the recording to the file.
+pub const FLUSH_EVERY_MS: u64 = 1000;
 
 /// What replaces a recorded password. A marker rather than zeros, so a reader of
 /// the file can tell the field was redacted instead of wondering whether the
@@ -168,6 +173,7 @@ impl Recorder {
             start_ms: now_ms,
             failed: false,
             buf: Vec::new(),
+            flushed_ms: now_ms,
         };
         for (k, v) in meta {
             r.meta(now_ms, k, v);
@@ -221,6 +227,17 @@ impl Recorder {
 
     pub fn marker(&mut self, now_ms: u64, text: &str) {
         self.write(RecordKind::Marker, now_ms, text.as_bytes());
+    }
+
+    /// [`Recorder::flush`], once [`FLUSH_EVERY_MS`] has passed since it last
+    /// did: often enough that a crash loses at most that much of the recording,
+    /// without a write to the disk on the game's thread each time the client
+    /// sends. The file is flushed in full when the recording ends.
+    pub fn flush_now_and_then(&mut self, now_ms: u64) {
+        if now_ms.saturating_sub(self.flushed_ms) >= FLUSH_EVERY_MS {
+            self.flush();
+            self.flushed_ms = now_ms;
+        }
     }
 
     /// Pushes buffered records to the file.
@@ -455,5 +472,39 @@ mod redaction_tests {
         assert_eq!(safe[0], 0x17);
         assert!(safe[1..].starts_with(b"[form redacted on recording]"));
         assert!(safe[29..].iter().all(|&b| b == 0), "nothing else is left");
+    }
+}
+
+#[cfg(test)]
+mod flush_tests {
+    /// A session flushes after every send; the recording goes out to the file
+    /// once a second of that, not every time.
+    #[test]
+    fn the_recording_is_flushed_once_a_second() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Flushes(Arc<Mutex<usize>>);
+        impl Write for Flushes {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                *self.0.lock().unwrap() += 1;
+                Ok(())
+            }
+        }
+        let sink = Flushes::default();
+        let mut r = super::Recorder::new(Box::new(sink.clone()), 500, &[]).unwrap();
+        for now in (500..=5_500).step_by(10) {
+            r.flush_now_and_then(now);
+        }
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            5,
+            "at 1.5, 2.5, 3.5, 4.5 and 5.5 s"
+        );
+        drop(r);
+        assert_eq!(*sink.0.lock().unwrap(), 6, "and once more as it ends");
     }
 }

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use oss_assets::AssetDirs;
 use oss_proto::objects::layer;
 use oss_session::sim::{
-    ClockStep, DrawnShip, apply_clock_step, arena_world, catch_up_continues, clock_slew,
+    ClockStep, DrawnShip, apply_clock_step, arena_world_of, catch_up_continues, clock_slew,
     clock_step, drawn_apart, drawn_step, own_position, placed_anew, remote_age, remote_state,
     remote_weapon, report_tick, ticks_pending,
 };
@@ -162,6 +162,10 @@ pub struct Sandbox {
     /// reports, their places sprung. Drawing only; the world keeps what the
     /// reports said.
     drawn: std::collections::HashMap<u16, DrawnShip>,
+    /// One bit per ship id, set for the ships drawn apart this tick, so that
+    /// `drawn` can drop the others in one pass. Kept so it is not made afresh
+    /// every tick; all clear between ticks.
+    drawn_ids: Vec<u64>,
     /// The log has said this machine can't run the simulation at full speed.
     said_slow: bool,
     brick_count: usize,
@@ -224,14 +228,117 @@ pub struct Sandbox {
     /// so they pop off the end. They go through [`Sandbox::send_chat_line`], the same
     /// path a typed line takes, so a scripted `?go` is a real `?go`.
     pub scripted: Vec<(f32, String)>,
+    /// The fly-under tiles in view, as the tile pass meets them: their screen
+    /// position and id, drawn over the ships later in the frame. Kept here so
+    /// the list is not made afresh every frame.
+    pub(super) fly_under: std::cell::Cell<Vec<(f32, f32, u8)>>,
+    /// The names drawn beside other ships this frame, kept for the same reason.
+    pub(super) labels: std::cell::Cell<ShipLabels>,
+    /// The stat box as last laid out, with what it was laid out from.
+    statbox_cache: Option<StatboxCache>,
 }
 
-/// Sounds the game uses, loaded up front.
+/// Drops from `drawn` every ship that is not drawn apart this tick
+/// ([`drawn_apart`]), in one pass over `ships` and one over `drawn`. `ids` holds
+/// a bit per ship id, all clear going in and coming out.
+///
+/// The same as keeping an id when the ship the world holds under it is drawn
+/// apart. Another player's ship has an id no other ship in the world has: it
+/// enters only through [`World::add_remote_ship`], which first takes out any
+/// ship with that id. Only your own id can be held twice, and a ship with your
+/// id is never drawn apart.
+fn keep_drawn(
+    drawn: &mut std::collections::HashMap<u16, DrawnShip>,
+    ids: &mut Vec<u64>,
+    ships: &[Ship],
+    me: u16,
+) {
+    ids.resize(1 << 10, 0);
+    let bit = |id: u16| (usize::from(id >> 6), 1u64 << (id & 63));
+    for ship in ships.iter().filter(|s| drawn_apart(s, me)) {
+        let (word, mask) = bit(ship.id);
+        ids[word] |= mask;
+    }
+    drawn.retain(|&id, _| {
+        let (word, mask) = bit(id);
+        ids[word] & mask != 0
+    });
+    for ship in ships.iter().filter(|s| drawn_apart(s, me)) {
+        ids[usize::from(ship.id >> 6)] = 0;
+    }
+}
+
+/// The names drawn beside other ships in one frame: where each goes, in what
+/// colour, and which part of `text` it is.
+#[derive(Default)]
+pub(super) struct ShipLabels {
+    pub at: Vec<(f32, f32, u32, std::ops::Range<usize>)>,
+    pub text: String,
+}
+
+/// A stat box layout and everything [`StatBox::layout`] made it from: whose
+/// view, the box's own state going in, and the players. The layout is a
+/// function of those alone, so while all three are as they were it is the
+/// same layout, and so is the box's state coming out.
+struct StatboxCache {
+    viewer: i16,
+    before: StatBox,
+    entries: Vec<statbox::Entry>,
+    after: StatBox,
+    layout: Option<statbox::Layout>,
+}
+
+/// A player as the stat box lists them.
+fn statbox_entry(p: &oss_session::Player) -> statbox::Entry {
+    statbox::Entry {
+        pid: p.pid,
+        name: p.name.clone(),
+        squad: p.squad.clone(),
+        spectator: p.ship == SPECTATOR,
+        freq: p.freq,
+        kill_points: p.kill_points,
+        flag_points: p.flag_points,
+        wins: p.wins,
+        losses: p.losses,
+        flags: p.flags,
+    }
+}
+
+/// Whether `e` is [`statbox_entry`] of `p`, every field, without building it.
+fn is_statbox_entry(e: &statbox::Entry, p: &oss_session::Player) -> bool {
+    let statbox::Entry {
+        pid,
+        name,
+        squad,
+        spectator,
+        freq,
+        kill_points,
+        flag_points,
+        wins,
+        losses,
+        flags,
+    } = e;
+    *pid == p.pid
+        && *name == p.name
+        && *squad == p.squad
+        && *spectator == (p.ship == SPECTATOR)
+        && *freq == p.freq
+        && *kill_points == p.kill_points
+        && *flag_points == p.flag_points
+        && *wins == p.wins
+        && *losses == p.losses
+        && *flags == p.flags
+}
+
+/// Sounds the game uses, loaded up front: one left out is read, decoded and
+/// resampled on the game's thread the first time it plays, which for `goal`
+/// was several milliseconds in the middle of play.
 const SOUNDS: &[&str] = &[
     "gun1", "gun2", "gun3", "gun4", "bomb1", "bomb2", "bomb3", "bomb4", "ebomb1", "ebomb2",
     "ebomb3", "ebomb4", "mine1", "mine2", "mine3", "mine4", "explode0", "explode1", "explode2",
     "ebombex", "bounce", "warp", "multion", "multioff", "thrust", "rev", "prize", "repel", "burst",
-    "thor", "decoy", "rocket1", "stealth", "cloak", "xradar", "antiwarp", "off", "warppnt",
+    "thor", "decoy", "rocket1", "stealth", "cloak", "xradar", "antiwarp", "off", "warppnt", "flag",
+    "goal",
 ];
 
 /// Distance (pixels) at which positional sounds fade out completely.
@@ -291,7 +398,8 @@ impl Sandbox {
         let (_, map_bytes) = net.map.clone().ok_or("no map")?;
         let settings = net.session.settings().cloned().ok_or("no settings")?;
         let green_seed = net.seeds.map_or(0, |s| s.0);
-        let (mut world, objects) = arena_world(&map_bytes, &settings, green_seed);
+        let level = oss_formats::Level::parse(&map_bytes).ok();
+        let (mut world, objects) = arena_world_of(level.as_ref(), &settings, green_seed);
         // Online the world counts the server's ticks, so doors and greens line up with
         // everyone else's.
         world.set_tick(net.session.server_ticks(net.now_ms()));
@@ -315,7 +423,6 @@ impl Sandbox {
         }
         let own_ship = if replay { SPECTATOR } else { me.ship };
         add_own_ship(&mut world, me_id, own_ship, me.freq as u16);
-        let level = oss_formats::Level::parse(&map_bytes).ok();
         let tileset = level
             .as_ref()
             .and_then(|l| l.tileset.as_ref())
@@ -460,6 +567,7 @@ impl Sandbox {
             slew_tick: 0,
             slew: 0,
             drawn: Default::default(),
+            drawn_ids: Vec::new(),
             said_slow: false,
             brick_count: 0,
             last: crate::clock::now(),
@@ -488,6 +596,9 @@ impl Sandbox {
             spec_xradar: false,
             aim_bot: false,
             scripted: Vec::new(),
+            fly_under: Default::default(),
+            labels: Default::default(),
+            statbox_cache: None,
         };
         if s.me().is_alive() {
             s.spawn_warp_effect();
@@ -503,16 +614,29 @@ impl Sandbox {
         &self.world.ships[self.me_index()]
     }
 
-    /// "name(bounty)" for another player's ship, online.
-    pub(super) fn player_label(&self, id: u16) -> Option<String> {
-        let p = self.net.as_ref()?.session.player(id as i16)?;
-        let bounty = self
-            .world
-            .ship_index(id)
-            .map(|i| self.world.ships[i].bounty)
-            .unwrap_or(0);
-        let crown = if self.crowned.contains(&id) { "^" } else { "" };
-        Some(format!("{crown}{}({bounty})", p.name))
+    /// Writes the label Continuum shows beside another player's ship onto `out`: a
+    /// crown if they wear one, their name, and their bounty in brackets. False,
+    /// writing nothing, when no player has that ship's id.
+    ///
+    /// The bounty is the ship's own. That is the ship the world holds under its
+    /// id, because another player's ship only ever enters the world through
+    /// [`World::add_remote_ship`], which first takes out any ship with that id.
+    pub(super) fn write_player_label(&self, ship: &Ship, out: &mut String) -> bool {
+        use std::fmt::Write as _;
+        let Some(p) = self
+            .net
+            .as_ref()
+            .and_then(|n| n.session.player(ship.id as i16))
+        else {
+            return false;
+        };
+        let crown = if self.crowned.contains(&ship.id) {
+            "^"
+        } else {
+            ""
+        };
+        let _ = write!(out, "{crown}{}({})", p.name, ship.bounty);
+        true
     }
 
     pub(super) fn online(&self) -> bool {
@@ -2212,7 +2336,7 @@ impl Sandbox {
                 .iter()
                 .filter(|s| s.id != self.me_id)
                 .count(),
-            self.lvz.objects.len(),
+            self.lvz.objects().len(),
             self.lvz.images.len(),
             self.crowned.len(),
             self.attachments.len(),
@@ -2266,7 +2390,8 @@ impl Sandbox {
             return;
         };
         let green_seed = net.seeds.map_or(0, |s| s.0);
-        let (mut world, objects) = arena_world(&map_bytes, &settings, green_seed);
+        let level = oss_formats::Level::parse(&map_bytes).ok();
+        let (mut world, objects) = arena_world_of(level.as_ref(), &settings, green_seed);
         world.set_tick(net.session.server_ticks(net.now_ms()));
         world.player_count = Some(net.session.players().count() as u32);
         if let Some((_, door_seed, timestamp)) = net.seeds {
@@ -2289,7 +2414,6 @@ impl Sandbox {
             _ => SPECTATOR,
         };
         add_own_ship(&mut world, self.me_id, own_ship, freq);
-        let level = oss_formats::Level::parse(&map_bytes).ok();
         let tileset = level
             .as_ref()
             .and_then(|l| l.tileset.as_ref())
@@ -2388,7 +2512,7 @@ impl Sandbox {
                 log::info!(
                     "{name}: {n} LVZ objects ({} of {} shown){waiting}",
                     self.lvz.shown().count(),
-                    self.lvz.objects.len()
+                    self.lvz.objects().len()
                 )
             }
             Err(e) => log::warn!("LVZ {e}"),
@@ -2437,15 +2561,12 @@ impl Sandbox {
         let Self {
             world,
             drawn,
+            drawn_ids,
             me_id,
             attached_to,
             ..
         } = self;
-        drawn.retain(|id, _| {
-            world
-                .ship_index(*id)
-                .is_some_and(|i| drawn_apart(&world.ships[i], *me_id))
-        });
+        keep_drawn(drawn, drawn_ids, &world.ships, *me_id);
         for ship in world.ships.iter().filter(|s| drawn_apart(s, *me_id)) {
             let turn = world.settings.ships[ship.kind as usize % 8].initial_rotation;
             let step = drawn_step(ship, events, *attached_to == Some(ship.id));
@@ -2835,27 +2956,54 @@ impl Sandbox {
                 ..Default::default()
             }];
         };
-        net.session
-            .players()
-            .map(|p| statbox::Entry {
-                pid: p.pid,
-                name: p.name.clone(),
-                squad: p.squad.clone(),
-                spectator: p.ship == SPECTATOR,
-                freq: p.freq,
-                kill_points: p.kill_points,
-                flag_points: p.flag_points,
-                wins: p.wins,
-                losses: p.losses,
-                flags: p.flags,
-            })
-            .collect()
+        net.session.players().map(statbox_entry).collect()
+    }
+
+    /// Whether `entries` are what [`Sandbox::statbox_entries`] would give now,
+    /// found without building them: online that is a copy of every name.
+    fn statbox_entries_are(&self, entries: &[statbox::Entry]) -> bool {
+        let Some(net) = self.net.as_ref() else {
+            return entries == self.statbox_entries().as_slice();
+        };
+        let mut players = net.session.players();
+        entries
+            .iter()
+            .all(|e| players.next().is_some_and(|p| is_statbox_entry(e, p)))
+            && players.next().is_none()
     }
 
     fn draw_statbox(&mut self, c: &Canvas, r: &mut Renderer) {
-        let entries = self.statbox_entries();
         self.statbox.fit(c.view_h);
-        let Some(l) = self.statbox.layout(self.viewer_pid(), &entries) else {
+        let viewer = self.viewer_pid();
+        // Laid out again only when something it is laid out from has changed.
+        let cache = match self.statbox_cache.take() {
+            Some(k)
+                if k.viewer == viewer
+                    && k.before == self.statbox
+                    && self.statbox_entries_are(&k.entries) =>
+            {
+                self.statbox.clone_from(&k.after);
+                k
+            }
+            _ => {
+                let entries = self.statbox_entries();
+                let before = self.statbox.clone();
+                let layout = self.statbox.layout(viewer, &entries);
+                StatboxCache {
+                    viewer,
+                    before,
+                    entries,
+                    after: self.statbox.clone(),
+                    layout,
+                }
+            }
+        };
+        self.draw_statbox_layout(cache.layout.as_ref(), c, r);
+        self.statbox_cache = Some(cache);
+    }
+
+    fn draw_statbox_layout(&mut self, l: Option<&statbox::Layout>, c: &Canvas, r: &mut Renderer) {
+        let Some(l) = l else {
             // Measured: with the player list closed Continuum puts reference 3 at the
             // screen origin, on top of reference 0, rather than leaving it where the
             // box last was.
@@ -2914,7 +3062,7 @@ impl Sandbox {
             }
             y -= 14.0;
         }
-        for line in self.chat.lines(width, rows).iter().rev() {
+        for line in self.chat.lines_kept(width, rows).iter().rev() {
             if !line.prefix.is_empty() {
                 c.text(r, 4.0, y, line.prefix_color, &line.prefix);
             }
@@ -3138,6 +3286,75 @@ mod tests {
         detach_from(&mut t, &mut me, 1, 1);
         assert_eq!(me, None, "you, killed or changing, let go");
         assert!(!t.contains_key(&1));
+    }
+
+    /// The drawn ships kept each tick are exactly those the world's own ship
+    /// under each id says to keep, found as before by searching the ships for
+    /// it: through ships arriving, leaving, dying, coming back, your own id held
+    /// twice as a replay can, and ids across the whole range.
+    #[test]
+    fn drawn_ships_kept_are_those_the_world_says() {
+        use oss_session::sim::{DrawnShip, drawn_apart};
+        use oss_sim::{ArenaSettings, ShipState, TileMap, World};
+        let (map, _) = TileMap::from_entries(std::iter::empty());
+        let mut world = World::new(map, ArenaSettings::sandbox(), 1);
+        let me = 40_000u16;
+        world.add_remote_ship(me, 0, 0);
+        world.add_ship(me, 1, 0);
+        let mut drawn = std::collections::HashMap::new();
+        let mut ids = Vec::new();
+        let mut seed = 99u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            seed >> 8
+        };
+        for step in 0..3000 {
+            let r = next();
+            let id = match r % 4 {
+                0 => me,
+                1 => (r >> 4) as u16,
+                _ => (r >> 4) as u16 % 64,
+            };
+            match r >> 20 & 3 {
+                0 => {
+                    world.add_remote_ship(id, 0, 0);
+                }
+                1 if id != me => world.remove_ship(id),
+                _ => {
+                    if let Some(i) = world.ship_index(id) {
+                        world.ships[i].state = if r & 1 == 0 {
+                            ShipState::Alive
+                        } else {
+                            ShipState::Dead { respawn_tick: 0 }
+                        };
+                    }
+                }
+            }
+            for _ in 0..3 {
+                drawn.insert((next() >> 4) as u16 % 70, DrawnShip::new(0));
+            }
+            drawn.insert(me, DrawnShip::new(0));
+            let mut searched = drawn.clone();
+            searched.retain(|id, _| {
+                world
+                    .ship_index(*id)
+                    .is_some_and(|i| drawn_apart(&world.ships[i], me))
+            });
+            super::keep_drawn(&mut drawn, &mut ids, &world.ships, me);
+            let mut kept: Vec<u16> = drawn.keys().copied().collect();
+            let mut want: Vec<u16> = searched.keys().copied().collect();
+            kept.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(kept, want, "step {step}");
+            assert!(
+                ids.iter().all(|&w| w == 0),
+                "step {step}: the bits are clear"
+            );
+        }
+        assert!(
+            world.ships.iter().filter(|s| s.id == me).count() >= 1,
+            "your own id is held"
+        );
     }
 
     /// A frame with ticks still to run draws at the last tick, never past it.

@@ -516,8 +516,8 @@ impl Online {
             }
             Source::Replay { player, .. } => {
                 let t = now.min(u32::MAX as u64) as u32;
-                let due: Vec<_> = player.due(t).to_vec();
-                for r in &due {
+                // Fed straight from the replay, not from a copy of the records.
+                for r in player.due(t) {
                     self.session.feed(now, r);
                 }
             }

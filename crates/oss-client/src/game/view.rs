@@ -77,6 +77,8 @@ pub struct Canvas {
     pub cam: (f32, f32),
     cam_phys: (f32, f32),
     half: (f32, f32),
+    /// Screen size in screen pixels.
+    screen: (f32, f32),
     /// View size in game pixels.
     pub view_w: f32,
     pub view_h: f32,
@@ -110,6 +112,7 @@ impl Canvas {
                 (screen.0 as f32 / 2.0).floor(),
                 (screen.1 as f32 / 2.0).floor(),
             ),
+            screen: (screen.0 as f32, screen.1 as f32),
             view_w: screen.0 as f32 / scale,
             view_h: screen.1 as f32 / scale,
             tints: None,
@@ -127,8 +130,8 @@ impl Canvas {
     /// nothing changes shape as it moves.
     fn size_px(&self, region: Region) -> (f32, f32) {
         (
-            (region.w as f32 * self.scale).round(),
-            (region.h as f32 * self.scale).round(),
+            round(region.w as f32 * self.scale),
+            round(region.h as f32 * self.scale),
         )
     }
 
@@ -147,9 +150,31 @@ impl Canvas {
     pub fn world_to_ui_offset(&self, x: f32, y: f32, dx: f32, dy: f32) -> (f32, f32) {
         let (px, py) = self.to_screen(x, y);
         (
-            (px + (dx * self.scale).round()) / self.scale,
-            (py + (dy * self.scale).round()) / self.scale,
+            (px + round(dx * self.scale)) / self.scale,
+            (py + round(dy * self.scale)) / self.scale,
         )
+    }
+
+    /// Whether a sprite no larger than `w` by `h` game pixels, drawn centred on
+    /// world position (x, y), is certainly off screen: tested before the work of
+    /// picking its frame and placing it. Generous by two screen pixels on every
+    /// side, more than the rounding in [`Canvas::world_centered`] can move an edge,
+    /// so it never says so of a sprite that would show a pixel; what it lets
+    /// through and is off screen after all, the renderer drops. NaN is never off
+    /// screen, and is drawn as it was.
+    pub fn off_screen_centered(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        let px = x * self.scale - self.cam_phys.0 + self.half.0;
+        let py = y * self.scale - self.cam_phys.1 + self.half.1;
+        let (hw, hh) = (w * self.scale / 2.0 + 2.0, h * self.scale / 2.0 + 2.0);
+        px + hw < 0.0 || py + hh < 0.0 || px - hw > self.screen.0 || py - hh > self.screen.1
+    }
+
+    /// Whether `chars` letters of [`Canvas::text`] from UI position (x, y) are
+    /// certainly all off screen. Generous by two game pixels on every side; NaN
+    /// never is.
+    pub fn text_off_screen(&self, x: f32, y: f32, chars: usize) -> bool {
+        let w = chars as f32 * 8.0;
+        x + w < -2.0 || y + 12.0 < -2.0 || x > self.view_w + 2.0 || y > self.view_h + 2.0
     }
 
     /// Draws `region` with its top-left at world pixel (x, y).
@@ -164,6 +189,17 @@ impl Canvas {
         let (px, py) = self.to_screen(x, y);
         let (w, h) = self.size_px(region);
         r.quad(self.atlas, region, px, py, w, h, color);
+    }
+
+    /// Draws `region` with its top-left at screen pixel (`px`, `py`), `w` by `h`
+    /// screen pixels: [`Canvas::world`] with the place and the size already
+    /// worked out, for the tile pass, which works them out once a row, a column
+    /// or a tile rather than once a tile drawn.
+    fn world_at(&self, r: &mut Renderer, region: Region, px: f32, py: f32, (w, h): (f32, f32)) {
+        if region.w == 0 {
+            return;
+        }
+        r.quad(self.atlas, region, px, py, w, h, [1.0; 4]);
     }
 
     /// Draws `region` of `texture` with its top-left at world pixel (x, y).
@@ -330,14 +366,55 @@ impl Canvas {
 /// number of pixels, and the camera is rounded the same way as the position:
 /// so the ship the camera follows is at the same screen pixel in every frame.
 fn screen_edge(at: f32, size_px: f32, scale: f32, cam_phys: f32, half: f32) -> f32 {
-    (at * scale).round() - cam_phys + half - (size_px / 2.0).floor()
+    round(at * scale) - cam_phys + half - floor(size_px / 2.0)
 }
 
 /// Where an interface piece from `at` to `at + len` game pixels lands at
 /// `scale`: its first screen pixel and how many it covers. One axis.
 fn ui_span(at: f32, len: f32, scale: f32) -> (f32, f32) {
-    let start = (at * scale).round();
-    (start, ((at + len) * scale).round() - start)
+    let start = round(at * scale);
+    (start, round((at + len) * scale) - start)
+}
+
+/// Below this size every `f32` is whole or has a fraction an integer
+/// conversion can take off exactly.
+const EXACT_BELOW: f32 = 8_388_608.0; // 2^23
+
+/// `x.round()`, bit for bit, without the call into the C library that a
+/// build for any x86-64 processor makes for it: such a processor has no
+/// rounding instruction, and every quad drawn passes through two to four of
+/// these. Below 2^23 the whole part comes from the integer conversion and the
+/// fraction it leaves is exact, so the half-way test is the true one; taking
+/// the sign of `x` last gives the same signed zero. Anything larger, and
+/// NaN, goes to `round` itself.
+#[inline]
+pub(super) fn round(x: f32) -> f32 {
+    if x.abs() < EXACT_BELOW {
+        let whole = (x as i32) as f32;
+        let fraction = x - whole;
+        let r = if fraction >= 0.5 {
+            whole + 1.0
+        } else if fraction <= -0.5 {
+            whole - 1.0
+        } else {
+            whole
+        };
+        r.copysign(x)
+    } else {
+        x.round()
+    }
+}
+
+/// `x.floor()`, bit for bit, the same way as [`round`].
+#[inline]
+pub(super) fn floor(x: f32) -> f32 {
+    if x.abs() < EXACT_BELOW {
+        let whole = (x as i32) as f32;
+        let r = if whole > x { whole - 1.0 } else { whole };
+        r.copysign(x)
+    } else {
+        x.floor()
+    }
 }
 
 /// Tiles drawn in the main tile pass (animated objects and fly-under tiles are drawn
@@ -398,9 +475,30 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
         }
     };
     let door_frame = ((t / 0.4).fract() * 4.0) as u8 % 4;
+    // One pass over the tiles in view. Every tile in a column has the same
+    // screen x, every tile in a row the same screen y, and a tile id the same
+    // region and size wherever it is, so each is worked out once rather than
+    // once a tile; the fly-under tiles met on the way are kept, in the order
+    // met, and drawn over the ships further down.
+    let (x0, x1) = (tx0.max(-1), tx1.min(1024));
+    let mut columns = [0.0f32; 1026];
+    for tx in x0..=x1 {
+        columns[(tx - x0) as usize] = c.to_screen((tx * 16) as f32, 0.0).0;
+    }
+    let mut sized: [Option<(Region, (f32, f32))>; 256] = [None; 256];
+    let mut sized_tile = |id: u8| {
+        *sized[usize::from(id)].get_or_insert_with(|| {
+            let region = a.tile(id);
+            (region, c.size_px(region))
+        })
+    };
+    let mut fly_under = s.fly_under.take();
+    fly_under.clear();
     for ty in ty0.max(-1)..=ty1.min(1024) {
-        for tx in tx0.max(-1)..=tx1.min(1024) {
+        let py = c.to_screen(0.0, (ty * 16) as f32).1;
+        for tx in x0..=x1 {
             let id = tile_at(tx, ty);
+            let px = columns[(tx - x0) as usize];
             if base_layer_tile(id) {
                 let shown = if (tile::FIRST_DOOR..=tile::LAST_DOOR).contains(&id) {
                     // Closed doors cycle through their group of four tiles.
@@ -408,7 +506,10 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
                 } else {
                     id
                 };
-                c.world(r, a.tile(shown), (tx * 16) as f32, (ty * 16) as f32);
+                let (region, size) = sized_tile(shown);
+                c.world_at(r, region, px, py, size);
+            } else if (tile::FIRST_FLY_UNDER..=tile::LAST_FLY_UNDER).contains(&id) {
+                fly_under.push((px, py, id));
             }
         }
     }
@@ -505,6 +606,17 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
     // --- Projectiles -------------------------------------------------------------------
     for pr in &world.projectiles {
         let (x, y) = lerp_pos(pr.prev_pos, pr.pos, alpha);
+        // The frame size of each kind below; a decoy is its owner's ship, of
+        // whatever size that is, and is left to the renderer.
+        let size = match pr.kind {
+            ProjectileKind::Bullet | ProjectileKind::Burst => 5.0,
+            ProjectileKind::Shrapnel => 8.0,
+            ProjectileKind::Bomb | ProjectileKind::Mine | ProjectileKind::Thor => 16.0,
+            ProjectileKind::Decoy => f32::INFINITY,
+        };
+        if c.off_screen_centered(x, y, size, size) {
+            continue;
+        }
         let lvl = pr.level.min(3) as u32;
         let region = match pr.kind {
             ProjectileKind::Bullet => anim_frame(
@@ -588,6 +700,10 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
         .iter()
         .filter(|e| matches!(e.kind, EffectKind::Exhaust | EffectKind::RocketExhaust))
     {
+        let (fw, _, _) = e.kind.params();
+        if c.off_screen_centered(e.x, e.y, fw as f32, fw as f32) {
+            continue;
+        }
         let (sheet, fw, n, dur) = match e.kind {
             EffectKind::RocketExhaust => (a.rocket, 24, a.rocket.frame_count(24, 24), 0.3),
             _ => (a.exhaust, 16, a.exhaust.frame_count(16, 16) / 2, 0.3),
@@ -601,7 +717,9 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
 
     // --- Ships ---------------------------------------------------------------------------
     let xradar = s.xradar();
-    let mut labels = Vec::new();
+    let mut labels = s.labels.take();
+    labels.at.clear();
+    labels.text.clear();
     for ship in &world.ships {
         if !ship.is_alive() {
             continue;
@@ -615,7 +733,8 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
         let dir = s.drawn_direction(ship, alpha);
         let alpha_tint = if cloaked { 0.35 } else { 1.0 };
         let region = a.ship(ship.kind, dir);
-        if !is_me && let Some(label) = s.player_label(ship.id) {
+        let start = labels.text.len();
+        if !is_me && s.write_player_label(ship, &mut labels.text) {
             // Continuum puts the name and bounty at the ship's lower right, in team
             // colour (yellow for your team, blue for enemies).
             let (ux, uy) = c.world_to_ui_offset(x, y, 14.0, 10.0);
@@ -624,7 +743,11 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
             } else {
                 color::BLUE
             };
-            labels.push((ux, uy, col, label));
+            if c.text_off_screen(ux, uy, labels.text[start..].chars().count()) {
+                labels.text.truncate(start);
+            } else {
+                labels.at.push((ux, uy, col, start..labels.text.len()));
+            }
         }
         c.world_centered_tint(r, region, x, y, [1.0, 1.0, 1.0, alpha_tint]);
     }
@@ -632,19 +755,17 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
     // Not rounded here: the place is already a whole screen pixel, and
     // rounding it again in game pixels would move the name a whole game pixel
     // at a time while its ship moves a screen pixel at a time.
-    for (ux, uy, col, label) in labels {
-        c.text(r, ux, uy, col, &label);
+    for (ux, uy, col, range) in labels.at.iter().cloned() {
+        c.text(r, ux, uy, col, &labels.text[range]);
     }
+    s.labels.set(labels);
 
     // --- Fly-under tiles (drawn over ships) ------------------------------------------------
-    for ty in ty0.max(-1)..=ty1.min(1024) {
-        for tx in tx0.max(-1)..=tx1.min(1024) {
-            let id = tile_at(tx, ty);
-            if (tile::FIRST_FLY_UNDER..=tile::LAST_FLY_UNDER).contains(&id) {
-                c.world(r, a.tile(id), (tx * 16) as f32, (ty * 16) as f32);
-            }
-        }
+    for &(px, py, id) in &fly_under {
+        let (region, size) = sized_tile(id);
+        c.world_at(r, region, px, py, size);
     }
+    s.fly_under.set(fly_under);
 
     // --- Effects ---------------------------------------------------------------------------
     for e in &s.effects {
@@ -658,6 +779,9 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
             EffectKind::Exhaust | EffectKind::RocketExhaust => continue,
         };
         let (fw, fh, dur) = e.kind.params();
+        if c.off_screen_centered(e.x, e.y, fw as f32, fh as f32) {
+            continue;
+        }
         if let Some(region) = once_frame(sheet, fw, fh, dur, t - e.start) {
             c.world_centered(r, region, e.x, e.y);
         }
@@ -669,6 +793,54 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`round`] and [`floor`] give exactly what `f32::round` and `f32::floor`
+    /// give, to the bit and the sign of zero: at every half and whole number
+    /// a screen can reach and the four values either side of each, and across
+    /// every magnitude in steps, past the size where they hand over to the
+    /// library and on to the infinities and NaN.
+    #[test]
+    fn rounding_in_code_matches_the_library_exactly() {
+        let check = |x: f32| {
+            assert_eq!(round(x).to_bits(), x.round().to_bits(), "round {x:e}");
+            assert_eq!(floor(x).to_bits(), x.floor().to_bits(), "floor {x:e}");
+        };
+        let mut n = 0u64;
+        for i in -40_000i32..=40_000 {
+            let at = i as f32 * 0.5;
+            let (mut below, mut above) = (at, at);
+            for _ in 0..5 {
+                check(below);
+                check(above);
+                below = below.next_down();
+                above = above.next_up();
+                n += 2;
+            }
+        }
+        let mut bits = 0u32;
+        while bits < 0x7F80_0000 {
+            let x = f32::from_bits(bits);
+            check(x);
+            check(-x);
+            bits += 1021;
+            n += 2;
+        }
+        for x in [
+            0.0,
+            -0.0,
+            8_388_607.5,
+            -8_388_607.5,
+            8_388_608.0,
+            -8_388_608.0,
+            8_388_609.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            check(x);
+        }
+        assert!(round(f32::NAN).is_nan() && floor(f32::NAN).is_nan());
+        assert!(n > 4_000_000);
+    }
 
     /// Every scale the settings offer, the middle ones among them.
     const SCALES: [f32; 7] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
@@ -803,5 +975,89 @@ mod tests {
             let (_, glyph) = ui_span(3.0, 8.0, scale);
             assert_eq!(glyph, 8.0 * scale, "scale {scale}");
         }
+    }
+
+    /// What the drawing leaves out as off screen really is: whenever
+    /// [`Canvas::off_screen_centered`] says so, the rectangle
+    /// [`Canvas::world_centered`] would have drawn, for any frame up to that size,
+    /// has no pixel on the screen; and whenever [`Canvas::text_off_screen`] says
+    /// so, neither has any letter. Swept across every edge, at every scale, with a
+    /// camera between pixels and a screen of odd size.
+    #[test]
+    fn what_is_left_out_is_off_screen() {
+        let art = crate::game::art::Art::default();
+        let screen = (641, 479);
+        let (sw, sh) = (screen.0 as f32, screen.1 as f32);
+        let mut left_out = 0;
+        for scale in SCALES {
+            let cam = (5000.3, 7000.7);
+            let c = Canvas::new(&art, crate::gfx::TextureId::for_test(0), screen, scale, cam);
+            for size in [1.0f32, 5.0, 8.0, 16.0, 24.0, 48.0, 80.0, 96.0] {
+                for i in -900..900 {
+                    let d = i as f32 * 0.37;
+                    for (x, y) in [
+                        (cam.0 - c.view_w / 2.0 + d, cam.1),
+                        (cam.0 + c.view_w / 2.0 + d, cam.1),
+                        (cam.0, cam.1 - c.view_h / 2.0 + d),
+                        (cam.0, cam.1 + c.view_h / 2.0 + d),
+                    ] {
+                        if !c.off_screen_centered(x, y, size, size) {
+                            continue;
+                        }
+                        left_out += 1;
+                        for frame in [size, (size - 1.0).max(1.0), (size / 2.0).ceil()] {
+                            let region = Region {
+                                x: 0,
+                                y: 0,
+                                w: frame as u32,
+                                h: frame as u32,
+                            };
+                            let (w, h) = c.size_px(region);
+                            let px = screen_edge(x, w, scale, c.cam_phys.0, c.half.0);
+                            let py = screen_edge(y, h, scale, c.cam_phys.1, c.half.1);
+                            assert!(
+                                px + w <= 0.0 || py + h <= 0.0 || px >= sw || py >= sh,
+                                "scale {scale}, size {size}, frame {frame} at ({x}, {y})"
+                            );
+                        }
+                    }
+                }
+            }
+            for chars in [1usize, 5, 20, 40] {
+                for i in -900..900 {
+                    let d = i as f32 * 0.29;
+                    for (ux, uy) in [
+                        (d - chars as f32 * 8.0, 50.0),
+                        (c.view_w + d, 50.0),
+                        (50.0, d - 12.0),
+                        (50.0, c.view_h + d),
+                    ] {
+                        if !c.text_off_screen(ux, uy, chars) {
+                            continue;
+                        }
+                        left_out += 1;
+                        let (y0, h) = ui_span(uy, 12.0, scale);
+                        for k in 0..chars {
+                            let (x0, w) = ui_span(ux + k as f32 * 8.0, 8.0, scale);
+                            assert!(
+                                x0 + w <= 0.0 || y0 + h <= 0.0 || x0 >= sw || y0 >= sh,
+                                "scale {scale}, letter {k} of {chars} at ({ux}, {uy})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(left_out > 10_000, "the sweep reaches past every edge");
+        // NaN is never left out, so it is drawn as it was.
+        let c = Canvas::new(
+            &art,
+            crate::gfx::TextureId::for_test(0),
+            screen,
+            1.0,
+            (0.0, 0.0),
+        );
+        assert!(!c.off_screen_centered(f32::NAN, 0.0, 16.0, 16.0));
+        assert!(!c.text_off_screen(f32::NAN, 0.0, 4));
     }
 }

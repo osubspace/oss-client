@@ -3,7 +3,7 @@
 //! Frame rate alone cannot say *where* a frame goes, and on a software adapter the
 //! answer is rarely where it would be on a GPU. This records how long each stage of
 //! [`super::Renderer::render`] took, and how much the frame asked of the renderer
-//! (vertices, draw calls, and the pixels its quads cover), then reports a
+//! (sprites, draw calls, and the pixels its quads cover), then reports a
 //! distribution rather than a mean: a mean hides the frame that stalled.
 //!
 //! Off by default and cheap when off: one boolean test per stage, no clock reads.
@@ -40,12 +40,17 @@ pub enum Stage {
     /// Waiting for the GPU to finish the frame ([`super::Renderer::finish`]):
     /// only an offscreen renderer does, so only `--bench` reports it.
     Gpu,
+    /// The card's own time for the frame's render pass, from timestamps it
+    /// writes at the pass's start and end: only an offscreen renderer on a card
+    /// that can write them asks for them, so only `--bench` reports it. Not part
+    /// of the processor's frame below, which [`Stage::Gpu`] waits through.
+    Card,
     /// Everything above, plus whatever else the frame did.
     Frame,
 }
 
 impl Stage {
-    const ALL: [Stage; 10] = [
+    const ALL: [Stage; 11] = [
         Stage::Update,
         Stage::Draw,
         Stage::Wait,
@@ -55,6 +60,7 @@ impl Stage {
         Stage::Submit,
         Stage::Present,
         Stage::Gpu,
+        Stage::Card,
         Stage::Frame,
     ];
 
@@ -73,6 +79,7 @@ impl Stage {
             Stage::Submit => "submit",
             Stage::Present => "present",
             Stage::Gpu => "gpu",
+            Stage::Card => "card",
             Stage::Frame => "FRAME",
         }
     }
@@ -81,8 +88,8 @@ impl Stage {
 /// What a frame asked of the renderer.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrameWork {
-    /// Vertices written to the vertex buffer.
-    pub vertices: u32,
+    /// Sprites written to the sprite buffer, one record each.
+    pub sprites: u32,
     /// `draw` calls issued for sprites.
     pub draws: u32,
     /// Pixels in the surface, for the fill-rate question.
@@ -140,7 +147,7 @@ impl Samples {
 /// Records stage timings for the frames of one run.
 pub struct Perf {
     enabled: bool,
-    stages: [Samples; 10],
+    stages: [Samples; 11],
     /// Set at the start of each stage by [`Perf::begin`].
     mark: Instant,
     /// When the run started, for the overall frame rate.
@@ -153,7 +160,7 @@ pub struct Perf {
     skipped: u64,
     work: FrameWork,
     /// Totals over the run, for per-frame averages of the work counters.
-    total_vertices: u64,
+    total_sprites: u64,
     total_draws: u64,
     total_quad_px: u64,
     total_uploaded: u64,
@@ -176,7 +183,7 @@ impl Perf {
             frames: 0,
             skipped: 0,
             work: FrameWork::default(),
-            total_vertices: 0,
+            total_sprites: 0,
             total_draws: 0,
             total_quad_px: 0,
             total_uploaded: 0,
@@ -251,7 +258,7 @@ impl Perf {
     pub fn work(&mut self, work: FrameWork) {
         if self.enabled {
             self.work = work;
-            self.total_vertices += u64::from(work.vertices);
+            self.total_sprites += u64::from(work.sprites);
             self.total_draws += u64::from(work.draws);
             self.total_quad_px += work.quad_px;
             self.total_uploaded += work.uploaded;
@@ -289,13 +296,13 @@ impl Perf {
         let secs = self.started.elapsed().as_secs_f64().max(1e-9);
         log::info!(
             "perf [{label}] {} frames in {secs:.2}s = {:.1} fps ({} skipped); \
-             {}x{} px, {:.0} vertices, {:.0} draws and {:.0} quad px a frame, stars {}",
+             {}x{} px, {:.0} sprites, {:.0} draws and {:.0} quad px a frame, stars {}",
             self.frames,
             self.frames as f64 / secs,
             self.skipped,
             self.work.pixels_w(),
             self.work.pixels_h(),
-            self.total_vertices as f64 / self.frames.max(1) as f64,
+            self.total_sprites as f64 / self.frames.max(1) as f64,
             self.total_draws as f64 / self.frames.max(1) as f64,
             self.total_quad_px as f64 / self.frames.max(1) as f64,
             if self.work.stars { "on" } else { "off" },

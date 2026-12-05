@@ -8,6 +8,7 @@
 //! server toggles them (S2C `0x35`). A display time hides the object again after that
 //! many tenths of a second.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use oss_assets::{Image, decode_image};
@@ -170,7 +171,16 @@ pub type ScreenRefs = [(f32, f32); 12];
 #[derive(Default)]
 pub struct Lvz {
     pub images: Vec<LvzImage>,
-    pub objects: Vec<LvzObject>,
+    /// Read through [`Lvz::objects`]: every change that can show or hide an object,
+    /// or move one to another layer, has to go through a method here so that
+    /// `shown_by_layer` is rebuilt.
+    objects: Vec<LvzObject>,
+    /// The objects showing, per layer, as indexes into `objects` in their own
+    /// order, so that drawing a layer walks only what it draws. Rebuilt on first use
+    /// after `shown_stale` is set.
+    shown_by_layer: RefCell<[Vec<u32>; LAYERS as usize]>,
+    /// Set when an object was shown, hidden or moved to another layer.
+    shown_stale: Cell<bool>,
     /// Decoded images waiting for upload: (image index, pixels).
     pending: Vec<(usize, Image)>,
     /// Textures of images dropped by [`Lvz::clear`], handed back to the renderer on
@@ -356,6 +366,7 @@ impl Lvz {
         }
         // This file's own sections may complete images an earlier one asked for.
         self.resolve_waiting(name);
+        self.shown_stale.set(true);
         Ok(self.objects.len() - before)
     }
 
@@ -439,6 +450,7 @@ impl Lvz {
             .extend(self.images.iter().filter_map(|i| i.texture));
         self.images.clear();
         self.objects.clear();
+        self.shown_stale.set(true);
         self.pending.clear();
         self.files.clear();
         self.unresolved.clear();
@@ -464,6 +476,9 @@ impl Lvz {
     /// animation and display time.
     pub fn toggle(&mut self, id: u16, on: bool, clock: f32) {
         for o in self.objects.iter_mut().filter(|o| o.id == id) {
+            if o.shown_at.is_some() != on {
+                self.shown_stale.set(true);
+            }
             o.shown_at = on.then_some(clock);
         }
     }
@@ -506,7 +521,11 @@ impl Lvz {
                 o.image = o.image_base + d.image as usize;
             }
             if c.mask & object_change::LAYER != 0 {
-                o.layer = d.layer.min(LAYERS - 1);
+                let layer = d.layer.min(LAYERS - 1);
+                if o.layer != layer {
+                    self.shown_stale.set(true);
+                }
+                o.layer = layer;
             }
             if c.mask & object_change::TIME != 0 {
                 o.time = d.display_time();
@@ -521,24 +540,57 @@ impl Lvz {
     /// `mode::DEATH` when you die).
     pub fn trigger(&mut self, event_mode: u8, clock: f32) {
         for o in self.objects.iter_mut().filter(|o| o.mode == event_mode) {
+            if o.shown_at.is_none() {
+                self.shown_stale.set(true);
+            }
             o.shown_at = Some(clock);
         }
     }
 
     /// Hides objects whose display time has run out.
     pub fn expire(&mut self, clock: f32) {
-        for o in &mut self.objects {
+        self.refresh_shown();
+        let mut expired = false;
+        for &i in self.shown_by_layer.get_mut().iter().flatten() {
+            let o = &mut self.objects[i as usize];
             if let Some(t) = o.shown_at
                 && o.time > 0
                 && clock - t >= o.time as f32 / 10.0
             {
                 o.shown_at = None;
+                expired = true;
             }
         }
+        if expired {
+            self.shown_stale.set(true);
+        }
+    }
+
+    /// Every object of the arena's `.lvz` files, shown or not.
+    pub fn objects(&self) -> &[LvzObject] {
+        &self.objects
     }
 
     pub fn shown(&self) -> impl Iterator<Item = &LvzObject> {
         self.objects.iter().filter(|o| o.shown_at.is_some())
+    }
+
+    /// Rebuilds `shown_by_layer` if anything has been shown, hidden or moved since.
+    fn refresh_shown(&self) {
+        if !self.shown_stale.replace(false) {
+            return;
+        }
+        let mut lists = self.shown_by_layer.borrow_mut();
+        lists.iter_mut().for_each(Vec::clear);
+        for (i, o) in self.objects.iter().enumerate() {
+            // `layer` is clamped below `LAYERS` wherever it is set; one that was
+            // not would never have been drawn, and is not listed.
+            if o.shown_at.is_some()
+                && let Some(list) = lists.get_mut(usize::from(o.layer))
+            {
+                list.push(i as u32);
+            }
+        }
     }
 
     /// Draws the visible objects on `layer`: map objects on the world canvas `c`,
@@ -552,7 +604,12 @@ impl Lvz {
         clock: f32,
         refs: &ScreenRefs,
     ) {
-        for o in self.shown().filter(|o| o.layer == layer) {
+        self.refresh_shown();
+        let lists = self.shown_by_layer.borrow();
+        let Some(list) = lists.get(usize::from(layer)) else {
+            return;
+        };
+        for o in list.iter().map(|&i| &self.objects[i as usize]) {
             let Some(img) = self.images.get(o.image) else {
                 continue;
             };
@@ -919,5 +976,95 @@ mod tests {
         });
         let o = &lvz.objects[0];
         assert_eq!((o.x, o.y, o.layer), (100, 200, layer::TOP_MOST));
+    }
+
+    /// Drawing walks a kept list of the objects showing on each layer. Whatever is
+    /// shown, hidden, moved to another layer, timed out or reloaded, each list must
+    /// hold exactly what a walk of every object would have drawn on that layer, in
+    /// the same order.
+    #[test]
+    fn layer_lists_follow_every_change() {
+        fn agree(lvz: &Lvz, step: usize) {
+            lvz.refresh_shown();
+            let lists = lvz.shown_by_layer.borrow();
+            for layer in 0..LAYERS {
+                let walked: Vec<u32> = (0..lvz.objects.len())
+                    .filter(|&i| {
+                        let o = &lvz.objects[i];
+                        o.shown_at.is_some() && o.layer == layer
+                    })
+                    .map(|i| i as u32)
+                    .collect();
+                assert_eq!(
+                    lists[usize::from(layer)],
+                    walked,
+                    "step {step}, layer {layer}"
+                );
+            }
+        }
+        let modes = [
+            mode::SHOW_ALWAYS,
+            mode::SERVER_CONTROLLED,
+            mode::KILL,
+            mode::DEATH,
+        ];
+        let objects: Vec<ObjectData> = (0..200u16)
+            .map(|i| {
+                let mut o = if i % 3 == 0 {
+                    ObjectData::screen(i % 40, 0, i as i16, 0, 0)
+                } else {
+                    ObjectData::map(i % 40, i as i16 * 16, 0)
+                };
+                o.layer = (i % 9) as u8; // 8 is out of range and is clamped
+                o.set_display_time(i % 4 * 7);
+                o.set_mode(modes[usize::from(i % 4)]);
+                o
+            })
+            .collect();
+        let bytes = LvzFile {
+            sections: vec![Section::objects(&ObjectSection {
+                version: *b"CLV2",
+                objects,
+                images: Vec::new(),
+            })],
+        }
+        .to_bytes();
+
+        let mut lvz = Lvz::default();
+        lvz.add_file("a.lvz", &bytes, 0.0).unwrap();
+        agree(&lvz, 0);
+        let mut seed = 12345u32;
+        let mut clock = 0.0;
+        for step in 1..2000 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let pick = (seed >> 16) as u16;
+            clock += 0.25;
+            match pick % 7 {
+                0 | 1 => lvz.toggle(pick / 7 % 40, pick.is_multiple_of(2), clock),
+                2 => {
+                    let mut data = ObjectData::map(pick / 7 % 40, 0, 0);
+                    data.layer = (pick / 280 % 8) as u8;
+                    let mask = if pick.is_multiple_of(3) {
+                        object_change::LAYER
+                    } else {
+                        object_change::LAYER | object_change::POSITION
+                    };
+                    lvz.change(&ObjectChange { mask, data });
+                }
+                3 => lvz.trigger([mode::KILL, mode::DEATH][usize::from(pick % 2)], clock),
+                4 | 5 => lvz.expire(clock),
+                _ if pick % 50 == 6 => {
+                    lvz.clear();
+                    agree(&lvz, step);
+                    lvz.add_file("a.lvz", &bytes, clock).unwrap();
+                }
+                _ => {}
+            }
+            agree(&lvz, step);
+        }
+        assert!(
+            lvz.shown().count() > 0,
+            "the run ends with something showing"
+        );
     }
 }

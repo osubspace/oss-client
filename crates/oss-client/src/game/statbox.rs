@@ -157,7 +157,7 @@ fn digits(n: i64) -> f32 {
     n.to_string().len() as f32
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StatBox {
     pub view: View,
     /// Index into the sorted list.
@@ -178,7 +178,7 @@ pub struct StatBox {
 
 /// The Frequency view lists teams, and PgUp/PgDn move a tick of its own through
 /// them, as SubSpace 1.35 does; the player tick stays where it was.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct TeamTick {
     /// Row of the ticked team, in the view's order.
     index: usize,
@@ -536,10 +536,12 @@ fn frequency(
 /// (Names, Points, Full) or by team then name (Team Sort, Frequency); Point Sort is by
 /// points, highest first.
 fn sorted(view: View, me: i16, my_freq: i16, players: &[Entry]) -> Vec<&Entry> {
+    // Byte by byte with ASCII letters folded, which is the order of the two
+    // names lower-cased, without making the lower-cased copies.
     let by_name = |a: &&Entry, b: &&Entry| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
+        let (a, b) = (a.name.bytes(), b.name.bytes());
+        a.map(|c| c.to_ascii_lowercase())
+            .cmp(b.map(|c| c.to_ascii_lowercase()))
     };
     if view == View::PointSort {
         let mut all: Vec<&Entry> = players.iter().collect();
@@ -566,6 +568,30 @@ fn sorted(view: View, me: i16, my_freq: i16, players: &[Entry]) -> Vec<&Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Names sort as they did when each comparison lower-cased both into new
+    /// strings: ASCII letters fold, everything else, accented letters too,
+    /// compares by its bytes, and a name sorts before any longer one it begins.
+    #[test]
+    fn names_sort_as_their_lower_case() {
+        let names = [
+            "bob", "Bob", "BOB", "bobby", "Bo", "alice", "_x", "Zed", "zed", "[sq]", "Émile",
+            "émile", "eve", "Eve2", "eve10", "", "a b", "a_b", "AB",
+        ];
+        let ps: Vec<Entry> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| p(i as i16 + 10, n, 1, 0, 0, 0))
+            .collect();
+        let got: Vec<&str> = sorted(View::Names, 0, 1, &ps)
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        let mut want: Vec<&Entry> = ps.iter().collect();
+        want.sort_by_key(|e| e.name.to_ascii_lowercase());
+        let want: Vec<&str> = want.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(got, want);
+    }
 
     fn p(pid: i16, name: &str, freq: i16, kill_points: i32, wins: i16, losses: i16) -> Entry {
         Entry {
