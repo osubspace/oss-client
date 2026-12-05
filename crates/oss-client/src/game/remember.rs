@@ -449,7 +449,7 @@ impl Recall {
                 login.cut_in_box = cut;
                 if cut {
                     login.error = Some(format!(
-                        "Your saved password is longer than a login can carry:                          only its first {max} characters will be sent"
+                        "Your saved password is longer than a login can carry: only its first {max} characters will be sent"
                     ));
                 }
                 self.filled_at = Some(now);

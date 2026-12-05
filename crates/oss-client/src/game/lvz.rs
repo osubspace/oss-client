@@ -351,7 +351,7 @@ impl Lvz {
         }
         if dropped > 0 {
             log::warn!(
-                "{name}: {dropped} LVZ object(s) dropped, the arena is already at the                  limit of {MAX_OBJECTS}"
+                "{name}: {dropped} LVZ object(s) dropped, the arena is already at the limit of {MAX_OBJECTS}"
             );
         }
         // This file's own sections may complete images an earlier one asked for.

@@ -236,8 +236,10 @@ pub(crate) fn parse_args(
                 // The client never sends an empty password: a zone counts one
                 // as a wrong try towards its lock-out.
                 if pw.is_empty() {
-                    return Err("--password cannot be empty: the client never sends an empty                                 password"
-                        .into());
+                    return Err(
+                        "--password cannot be empty: the client never sends an empty password"
+                            .into(),
+                    );
                 }
                 password = Some(pw);
             }

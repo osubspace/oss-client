@@ -978,7 +978,7 @@ impl Sandbox {
         if input.is_none() && self.acc >= TICK * 2 && !self.said_slow {
             self.said_slow = true;
             log::warn!(
-                "this machine can't run the game's 100 ticks a second while catching up;                  the rest carries over, and the clock moves if it falls 2 s behind"
+                "this machine can't run the game's 100 ticks a second while catching up; the rest carries over, and the clock moves if it falls 2 s behind"
             );
         }
         ticks
@@ -2206,7 +2206,7 @@ impl Sandbox {
     /// ship takes it with it.
     fn leave_arena(&mut self, pid: i16) {
         log::info!(
-            "leaving arena: dropping {} remote ship(s), {} LVZ object(s), {} LVZ image(s),              {} crowned player(s), {} turret(s)",
+            "leaving arena: dropping {} remote ship(s), {} LVZ object(s), {} LVZ image(s), {} crowned player(s), {} turret(s)",
             self.world
                 .ships
                 .iter()
@@ -2328,7 +2328,7 @@ impl Sandbox {
             .unwrap_or_default();
         let arena = arena.unwrap_or_else(|| "(public)".into());
         log::info!(
-            "entered arena {arena}: map {} ({} bytes, crc {:08x}, {} objects, tileset {}),              {} player(s), {} ship(s), map revision {}",
+            "entered arena {arena}: map {} ({} bytes, crc {:08x}, {} objects, tileset {}), {} player(s), {} ship(s), map revision {}",
             map_name.unwrap_or_else(|| "?".into()),
             map_bytes.len(),
             oss_proto::checksum::crc32(&map_bytes),

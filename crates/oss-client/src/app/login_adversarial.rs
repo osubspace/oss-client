@@ -1355,7 +1355,7 @@ impl World {
                 return viol(
                     "BOX",
                     format!(
-                        "the password box holds {:?}; the keys pressed and the rules say {:?}{also}                          (name {:?}, zone {:?})",
+                        "the password box holds {:?}; the keys pressed and the rules say {:?}{also} (name {:?}, zone {:?})",
                         self.login.password, plain.pw, self.login.name, self.login.server
                     ),
                 );

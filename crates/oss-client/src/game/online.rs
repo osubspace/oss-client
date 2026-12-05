@@ -662,7 +662,7 @@ impl Online {
                 SessionEvent::Refused { reason } => {
                     log::error!("{reason}; left the zone");
                     self.error = Some(format!(
-                        "{reason}, so the client left rather than answer the zone's                          checks with it. Please report it."
+                        "{reason}, so the client left rather than answer the zone's checks with it. Please report it."
                     ));
                 }
                 SessionEvent::Seeds {
