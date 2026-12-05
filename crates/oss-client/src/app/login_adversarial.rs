@@ -36,7 +36,10 @@
 //!   zone's, never empty, NUL-led, nothing but spaces, or longer than a login
 //!   carries;
 //! * **I3** a password refused as wrong is not sent again unless the player
-//!   typed it again;
+//!   typed it again. A password the player typed and sent there since the
+//!   refusal -- wherever on the form they typed it -- is their own new try:
+//!   if that login ends some other way it comes back in the box, and one more
+//!   deliberate Enter sends it, as both original clients do;
 //! * **I4** a saved password refused as wrong, untouched -- whole, or cut to
 //!   what a login carries -- by the zone picked is deleted, once the store has
 //!   it; a typed one the same as the one saved may be;
@@ -1553,6 +1556,11 @@ impl World {
                     o.password, self.m.kind
                 ),
             );
+        }
+        // A password the player typed, sent where it was refused, is their own
+        // new try: it may come back with the form and be sent again.
+        if self.m.kind == Kind::Player {
+            self.m.refused.retain(|r| r.acct != a);
         }
         Ok(())
     }
