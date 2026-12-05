@@ -334,6 +334,18 @@ pub struct Renderer {
     /// What times the card's own work on a frame, on an offscreen renderer
     /// whose card can write timestamps; `None` otherwise.
     pass_timer: Option<PassTimer>,
+    /// Screenshots being compressed and written, each on a thread of its own;
+    /// waited for when the renderer goes, so a run that ends on a screenshot
+    /// still saves it.
+    saving: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        for save in self.saving.drain(..) {
+            let _ = save.join();
+        }
+    }
 }
 
 /// Two timestamps the card writes at the start and the end of the frame's
@@ -421,6 +433,28 @@ fn flag(name: &str) -> bool {
 
 /// FNV-1a over a frame's pixels: logged with each screenshot so two runs can be
 /// compared for an identical picture without comparing the files.
+/// Writes `rgba`, `w` by `h`, to `path` as a PNG, and says so in the log with a
+/// hash of its pixels.
+fn write_screenshot(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) {
+    let result = std::fs::File::create(path)
+        .map_err(|e| e.to_string())
+        .and_then(|f| {
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+            writer.write_image_data(rgba).map_err(|e| e.to_string())
+        });
+    match result {
+        Ok(()) => log::info!(
+            "saved screenshot {} (pixels {:016x})",
+            path.display(),
+            pixel_hash(rgba)
+        ),
+        Err(e) => log::warn!("screenshot {}: {e}", path.display()),
+    }
+}
+
 fn pixel_hash(rgba: &[u8]) -> u64 {
     rgba.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
@@ -781,6 +815,7 @@ impl Renderer {
             uploaded: 0,
             last_submission: None,
             pass_timer,
+            saving: Vec::new(),
         }
     }
 
@@ -1244,7 +1279,7 @@ impl Renderer {
         }
     }
 
-    fn save_capture(&self, path: &std::path::Path, buffer: &wgpu::Buffer, row: u32) {
+    fn save_capture(&mut self, path: &std::path::Path, buffer: &wgpu::Buffer, row: u32) {
         let (w, h) = (self.config.width, self.config.height);
         buffer.map_async(wgpu::MapMode::Read, .., |_| {});
         // Never hang the game on a capture (e.g. if the display is asleep).
@@ -1276,22 +1311,27 @@ impl Renderer {
             }
         }
         drop(data);
-        let result = std::fs::File::create(path)
-            .map_err(|e| e.to_string())
-            .and_then(|f| {
-                let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
-                enc.set_color(png::ColorType::Rgba);
-                enc.set_depth(png::BitDepth::Eight);
-                let mut writer = enc.write_header().map_err(|e| e.to_string())?;
-                writer.write_image_data(&rgba).map_err(|e| e.to_string())
-            });
-        match result {
-            Ok(()) => log::info!(
-                "saved screenshot {} (pixels {:016x})",
-                path.display(),
-                pixel_hash(&rgba)
-            ),
-            Err(e) => log::warn!("screenshot {}: {e}", path.display()),
+        // The picture is copied out; compressing it, hashing it and writing the
+        // file, a tenth of a second at 1920x1080, happen away from the game.
+        self.saving.retain(|save| !save.is_finished());
+        // The picture goes to the thread once it has started, so that without
+        // one it is still here to save as before.
+        let (give, take) = std::sync::mpsc::channel::<Vec<u8>>();
+        let at = path.to_path_buf();
+        let save = move || {
+            if let Ok(rgba) = take.recv() {
+                write_screenshot(&at, w, h, &rgba);
+            }
+        };
+        match std::thread::Builder::new()
+            .name("screenshot".into())
+            .spawn(save)
+        {
+            Ok(handle) => {
+                let _ = give.send(rgba);
+                self.saving.push(handle);
+            }
+            Err(_) => write_screenshot(path, w, h, &rgba),
         }
     }
 
