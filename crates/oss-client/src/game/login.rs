@@ -160,14 +160,20 @@ pub struct Login {
     /// itself.
     pub cut_in_box: bool,
     /// The account the form named when a key last went into the password box,
-    /// Backspace included. While the form still names it, the box is the
-    /// player's: the store never fills it, cleared or not, as SubSpace's box
-    /// was never filled again once its saved password had been put there at
-    /// start. A change of name or zone ends it ([`Recall::follow`]), and the
-    /// saved password for what is then named is offered as on a new form.
+    /// Backspace included. While the form still names it, what is in the box
+    /// is the player's own ([`Login::password_source`]). A change of name or
+    /// zone ends it ([`Recall::follow`]).
     ///
     /// [`Recall::follow`]: super::remember::Recall::follow
     pub typed_for: Option<String>,
+    /// Accounts the player has put a key in the password box for on this
+    /// form, Backspace included. The store never fills the box for one of
+    /// them again, however long it stands empty and however often the name
+    /// or zone changes and changes back, as SubSpace's box was never filled
+    /// again once its saved password had been put there at start. Only a
+    /// login to that name and zone that gets in opens it again
+    /// ([`Login::accepted`]).
+    pub typed_in: Vec<String>,
     /// The zone a password the command line put in the box was given with,
     /// while it is there untouched. With a name known it is also
     /// [`Login::recalled`]; with none -- a first run, say -- this is all that
@@ -220,6 +226,7 @@ impl fmt::Debug for Login {
             .field("saved_in_box", &self.saved_in_box)
             .field("cut_in_box", &self.cut_in_box)
             .field("typed_for", &self.typed_for)
+            .field("typed_in", &self.typed_in)
             .field("given_for_zone", &self.given_for_zone)
             .field("vault", &self.vault)
             .field("forget", &self.forget)
@@ -253,6 +260,7 @@ impl Default for Login {
             saved_in_box: false,
             cut_in_box: false,
             typed_for: None,
+            typed_in: Vec::new(),
             given_for_zone: None,
             vault: false,
             forget: None,
@@ -616,10 +624,11 @@ impl Login {
 
     /// The zone let a login made from this form in: the account is open to the
     /// store's offer again, its saved password -- just saved, if Remember is
-    /// ticked -- now right.
+    /// ticked -- now right, whether it had been refused or cleared before.
     pub fn accepted(&mut self) {
         if let Some(who) = self.account() {
             self.closed.retain(|c| *c != who);
+            self.typed_in.retain(|c| *c != who);
         }
     }
 
@@ -692,6 +701,11 @@ impl Login {
                     || stroke.key == Some(KeyCode::Backspace));
             if editing {
                 self.typed_for = self.account();
+                if let Some(who) = &self.typed_for
+                    && !self.typed_in.contains(who)
+                {
+                    self.typed_in.push(who.clone());
+                }
                 self.saved_in_box = false;
                 self.cut_in_box = false;
                 let given = self.given_for_zone.take().is_some();

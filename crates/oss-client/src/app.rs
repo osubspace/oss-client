@@ -3172,10 +3172,9 @@ mod saved_password_on_the_form {
     }
 
     /// A login made with a password typed before the store had answered, that
-    /// timed out: the box is the player's, and cleared it stays empty -- but
-    /// the zone picked again offers the saved password. And a store that
-    /// answered only after Play gave up waiting for it fills a box no key has
-    /// gone into.
+    /// timed out: the box is the player's, and cleared it stays empty, the
+    /// zone picked again included. And a store that answered only after Play
+    /// gave up waiting for it fills a box no key has gone into.
     #[test]
     fn the_saved_password_is_offered_when_the_store_had_not_answered() {
         let (mut f, _) = Form::with_both();
@@ -3191,9 +3190,7 @@ mod saved_password_on_the_form {
         assert_eq!(f.recall.answer_for(&f.login), Some(false));
         f.walk_to_zone_b();
         f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
-        f.frame(&[]);
-        f.filled();
-        assert_eq!(f.recall.answer_for(&f.login), Some(true));
+        stays_cleared(&mut f, "the zone picked again");
 
         let gated = Arc::new(Gated::default());
         let _opens = OpensOnDrop(gated.clone());
@@ -3352,8 +3349,8 @@ mod saved_password_on_the_form {
     /// A login made with the saved password that timed out, was cancelled,
     /// lost its connection, or was refused for any reason but a wrong password
     /// -- a lock-out included -- proves nothing about the password: the box
-    /// comes back with it, and the zone picked again offers it again. Only a
-    /// wrong-password refusal closes it.
+    /// comes back with it, and, left untouched, the zone picked again offers
+    /// it again. Only a wrong-password refusal closes it.
     #[test]
     fn only_a_wrong_password_stops_the_saved_one_being_offered() {
         use oss_proto::s2c::login_code;
@@ -3368,8 +3365,6 @@ mod saved_password_on_the_form {
             assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
             f.back(refused);
             assert_eq!(f.login.password, SAVED, "refused: {refused:?}");
-            f.frame(&[backspace()]);
-            assert!(f.login.password.is_empty());
             f.walk_to_zone_b();
             f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
             f.frame(&[]);
@@ -5359,11 +5354,24 @@ mod saved_password_on_the_form {
         }
     }
 
-    /// A cleared box is the player's until the name or zone changes: picking
-    /// another zone and coming back is picking the name and zone afresh, and
-    /// the saved password is offered again then, and only then.
+    /// Zone A's box, cleared, after a moment for the store: still empty,
+    /// nothing to wait for, and Enter sends nothing.
+    fn stays_cleared(f: &mut Form, how: &str) {
+        assert_eq!(f.login.server, A, "{how}");
+        f.idle(2000);
+        f.wait_frames(20);
+        assert!(f.login.password.is_empty(), "{how}: stays cleared");
+        assert_eq!(f.recall.answer_for(&f.login), Some(false), "{how}");
+        assert!(f.frame(&[enter()]).is_none(), "{how}: Enter sends nothing");
+        assert!(f.hold.is_none(), "{how}: nor waits for the store");
+    }
+
+    /// A cleared box stays cleared for that name and zone on this form:
+    /// picking another zone and coming back, or changing the name and
+    /// changing it back, does not put the saved password back. Another zone
+    /// the player has not typed for is offered its own.
     #[test]
-    fn a_cleared_box_is_offered_the_saved_password_again_only_on_a_new_choice() {
+    fn a_cleared_box_stays_cleared_when_the_zone_or_name_changes_and_changes_back() {
         let (mut f, _) = Form::with_both();
         f.filled();
         f.frame(&[backspace()]);
@@ -5374,19 +5382,79 @@ mod saved_password_on_the_form {
         f.until(|l| l.recalled.is_some());
         assert_eq!(f.login.password, SAVED_B, "zone B's own");
         f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
-        assert_eq!(f.login.server, A);
-        f.frame(&[]);
-        f.filled();
+        stays_cleared(&mut f, "the zone changed and changed back");
 
         // And the same with the name: changed and changed back.
-        f.login.focus_on(Field::Password);
-        f.frame(&[backspace()]);
-        f.idle(1000);
-        assert!(f.login.password.is_empty());
         f.login.name = "Pilo".into();
         f.frame(&[]);
+        f.idle(1000);
         f.login.name = "Pilot".into();
+        stays_cleared(&mut f, "the name changed and changed back");
+
+        // And again after both, and a while.
+        f.walk_to_zone_b();
+        f.idle(3000);
+        f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
+        stays_cleared(&mut f, "much later");
+    }
+
+    /// A login that times out, or is refused as busy or as wrong, does not
+    /// give a cleared box its saved password back: what came back in the
+    /// box, cleared, stays cleared, the zone changed and changed back.
+    #[test]
+    fn a_cleared_box_stays_cleared_after_a_login_that_did_not_get_in() {
+        use oss_proto::s2c::login_code;
+        for refused in [
+            None,
+            Some(login_code::SERVER_BUSY),
+            Some(login_code::BAD_PASSWORD),
+        ] {
+            let how = format!("refused: {refused:?}");
+            let (mut f, _) = Form::with_both();
+            f.filled();
+            f.frame(&[backspace()]);
+            f.type_text("typed1");
+            assert_eq!(f.play(&[enter()]), (A.into(), "typed1".into()));
+            f.back(refused);
+            f.hold_backspace(10);
+            assert!(f.login.password.is_empty(), "{how}");
+            f.walk_to_zone_b();
+            f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
+            stays_cleared(&mut f, &how);
+        }
+    }
+
+    /// A login to that name and zone that gets in is what opens a cleared
+    /// box to the store again: the zone changed and changed back then offers
+    /// the saved password, now the one the zone has just let in.
+    #[test]
+    fn a_cleared_box_is_offered_the_saved_password_again_after_a_login_gets_in() {
+        use oss_proto::s2c::login_code;
+        let (mut f, _) = Form::with_both();
         f.filled();
+        f.frame(&[backspace()]);
+        f.type_text("typed1");
+        assert_eq!(f.play(&[enter()]), (A.into(), "typed1".into()));
+        let store = f.vault.store();
+        if let Some(saved) = entered(
+            &mut f.login,
+            store.as_ref(),
+            Some(login_code::OK),
+            Some("Pilot"),
+        ) {
+            saved
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the store saved it");
+        }
+        f.back(None);
+        assert_eq!(f.login.password, "typed1", "back with what was sent");
+
+        f.walk_to_zone_b();
+        f.frame(&[Stroke::press(KeyCode::ArrowUp)]);
+        f.frame(&[]);
+        f.until(|l| l.recalled.is_some());
+        assert_eq!(f.login.password, "typed1", "offered again");
+        assert_eq!(f.login.password_source(), "saved, untouched");
     }
 
     /// The form back after a login that timed out, holding what was sent, and
@@ -5444,7 +5512,6 @@ mod saved_password_on_the_form {
             ("filled as the form opened", |f| f.filled()),
             ("filled again as the zone was picked again", |f| {
                 f.filled();
-                f.frame(&[backspace()]);
                 f.idle(1000);
                 f.walk_to_zone_b();
                 f.frame(&[Stroke::press(KeyCode::ArrowUp)]);

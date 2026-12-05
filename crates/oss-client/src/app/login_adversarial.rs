@@ -45,8 +45,10 @@
 //!   it; a typed one the same as the one saved may be;
 //! * **I5** a password is saved only after the zone accepts and checks it,
 //!   under the name and zone on the form;
-//! * **I6** a box the player cleared stays cleared until the name or zone
-//!   changes (part of the box check: the store may fill only an untouched box);
+//! * **I6** a box the player typed or deleted in stays the player's for that
+//!   name and zone until a login to them gets in, however often the name or
+//!   zone changes and changes back (part of the box check: the store may fill
+//!   only a box the player has not touched);
 //! * **I7** one Play, at most one login (in the wire test: counted at the zone);
 //! * **I8** nothing is deleted from the store except by an untick or by I4;
 //! * **BOX** the box holds exactly what the model says after every frame;
@@ -591,8 +593,9 @@ struct Model {
     server: String,
     pw: String,
     kind: Kind,
-    /// The name and zone on the form when the player last put a key in the box.
-    player_for: Option<String>,
+    /// Names and zones the player has put a key in the box for on this run's
+    /// form, and not let in since: the store never fills the box for them.
+    typed_in: BTreeSet<String>,
     /// Refused as wrong on this run's form, and not let in since.
     closed: BTreeSet<String>,
     /// What the store was seen to answer since the form last appeared.
@@ -672,12 +675,9 @@ impl Model {
     }
 
     /// The name or zone may have changed: an untouched password for another
-    /// name and zone leaves, and a cleared box is no longer held to the old one.
+    /// name and zone leaves.
     fn follow(&mut self) {
         let a = self.acct();
-        if self.player_for.is_some() && self.player_for != a {
-            self.player_for = None;
-        }
         if let Kind::Saved { acct, .. } | Kind::Returned { acct } = &self.kind
             && Some(acct) != a.as_ref()
         {
@@ -686,23 +686,10 @@ impl Model {
         }
     }
 
-    /// A box the player cleared is theirs only while the form names the same
-    /// name and zone: once another has been named, even for a moment, coming
-    /// back is a new choice.
-    fn new_choice(&mut self) {
-        if self.player_for.is_some() && self.player_for != self.acct() {
-            self.player_for = None;
-        }
-    }
-
     /// The saved password the store may put in the box now, if any.
     fn may_fill(&self, vault: bool) -> Option<String> {
         let a = self.acct()?;
-        if !vault
-            || !self.pw.is_empty()
-            || self.player_for.as_ref() == Some(&a)
-            || self.closed.contains(&a)
-        {
+        if !vault || !self.pw.is_empty() || self.typed_in.contains(&a) || self.closed.contains(&a) {
             return None;
         }
         self.answers.get(&a).cloned().flatten()
@@ -719,11 +706,11 @@ impl Model {
 
     /// A key into the password box: `Some` a character, `None` Backspace.
     fn password_key(&mut self, c: Option<char>) {
-        self.player_for = self.acct();
         // What the player types after a refusal is a new try and theirs to
         // make, the same password again included.
-        if let Some(a) = &self.player_for {
-            self.refused.retain(|r| r.acct != *a);
+        if let Some(a) = self.acct() {
+            self.refused.retain(|r| r.acct != a);
+            self.typed_in.insert(a);
         }
         let untouched = matches!(self.kind, Kind::Saved { .. } | Kind::Returned { .. });
         self.kind = Kind::Player;
@@ -870,7 +857,6 @@ impl Model {
                 K::Esc => break,
             }
         }
-        self.new_choice();
     }
 }
 
@@ -1054,7 +1040,7 @@ impl World {
                 server: String::new(),
                 pw: String::new(),
                 kind: Kind::Fresh,
-                player_for: None,
+                typed_in: BTreeSet::new(),
                 closed: BTreeSet::new(),
                 answers: BTreeMap::new(),
                 pending: None,
@@ -1106,7 +1092,7 @@ impl World {
         self.drawn.clear();
         self.guard = EnterGuard::new(self.now, false);
         self.m.closed.clear();
-        self.m.player_for = None;
+        self.m.typed_in.clear();
         self.m.answers.clear();
         self.m.pending = None;
         self.m.screen_since = self.now;
@@ -1903,6 +1889,7 @@ impl World {
                 let ticked = self.login.remember;
                 entered(&mut self.login, store.as_ref(), Some(code), Some(&shown));
                 self.m.closed.remove(&sent.acct);
+                self.m.typed_in.remove(&sent.acct);
                 if checked {
                     self.m
                         .refused
@@ -2026,7 +2013,6 @@ impl World {
                     let last = self.zones.len() as i64 - 1;
                     let at = (was as i64 + i64::from(*rows)).clamp(0, last) as usize;
                     self.m.server.clone_from(&self.zones[at]);
-                    self.m.new_choice();
                 }
                 Ok(())
             }
