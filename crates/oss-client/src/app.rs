@@ -1059,6 +1059,14 @@ impl App {
         // Connecting: pump until the arena is ready, then switch to the game.
         if let Screen::Connecting(conn) = &mut run.screen {
             conn.net.pump();
+            // The zone has let the login in after offering to create the name:
+            // the question is settled, and its box goes before it can be
+            // answered -- a no would leave a zone that has let the player in.
+            if conn.prompt.as_ref().is_some_and(Prompt::asks_to_create)
+                && conn.net.new_account.is_none()
+            {
+                conn.prompt = None;
+            }
             // The zone offered to create the name: ask the player, over this
             // screen, with the connection held open behind the box.
             if conn.prompt.is_none()

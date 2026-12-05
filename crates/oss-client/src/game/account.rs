@@ -249,6 +249,11 @@ fn notes(text: &str, width: usize, color: u32, indent: bool) -> Vec<Line> {
 }
 
 impl Prompt {
+    /// Whether this box is the offer to create the name.
+    pub fn asks_to_create(&self) -> bool {
+        self.kind == Kind::NewAccount
+    }
+
     /// The offer to create the name the zone said it does not know, asked as
     /// Continuum asks it. `zone_text` is anything the zone said with the
     /// offer, shown under the question when there is some.

@@ -526,6 +526,9 @@ impl Online {
                     // and dropped us later".
                     log::info!("logged in to {}", self.server);
                     self.status = "Entering arena...".into();
+                    // An offer to create the name that came before is
+                    // settled: no box asks about it, and a yes sends nothing.
+                    self.new_account = None;
                     // Continuum takes the zone's news on login, and only when its
                     // checksum differs from the copy it kept.
                     let cached = self.stored_file(NEWS_FILE);
@@ -1070,6 +1073,21 @@ mod tests {
                 data: response,
             },
         );
+    }
+
+    /// The zone offered to create the name, then let the login in: the offer
+    /// goes, so no box asks the player, and a yes already given sends nothing.
+    #[test]
+    fn an_offer_to_create_the_name_goes_when_the_login_is_let_in() {
+        let supplied = Supplied::default();
+        let mut net = Online::connect(&options(), (800, 600), &supplied).expect("a local socket");
+        admit(&mut net, oss_proto::s2c::login_code::NEW_USER);
+        net.pump();
+        assert!(net.new_account.is_some(), "offered");
+        admit(&mut net, oss_proto::s2c::login_code::OK);
+        net.pump();
+        assert!(net.new_account.is_none(), "the offer goes");
+        assert!(!net.session.new_user_offered());
     }
 
     /// A redirect before the zone has answered the login is a cancel: nothing

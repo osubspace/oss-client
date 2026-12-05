@@ -1451,6 +1451,11 @@ impl Session {
                 }
                 if let Some(form) = login_admits(r.code, r.demo_data, self.cfg.name.is_empty()) {
                     self.admitted_with = Some(r.code);
+                    // An offer to create the name that came first is settled:
+                    // a yes to it now would send a second login.
+                    if std::mem::take(&mut self.awaiting_new_user) {
+                        log::info!("the zone let the login in after offering to create the name");
+                    }
                     self.events.push_back(SessionEvent::LoggedIn);
                     let notice = match r.code {
                         login_code::NO_SCORES => Some("Scores are not available in this zone."),
@@ -4335,6 +4340,31 @@ mod tests {
                 .any(|e| matches!(e, SessionEvent::LoginFailed { .. })),
             "the second answer is ignored"
         );
+    }
+
+    /// A zone that offered to create the name and then let the login in has
+    /// settled the matter: the offer goes, and a yes to it sends nothing.
+    #[test]
+    fn an_offer_to_create_the_name_goes_when_the_login_is_let_in() {
+        let mut new_user = [0u8; 36];
+        new_user[0] = s2c::kind::LOGIN_RESPONSE;
+        new_user[1] = login_code::NEW_USER;
+        let mut ok = new_user;
+        ok[1] = login_code::OK;
+        let cfg = SessionConfig {
+            name: "Ace".into(),
+            password: "Invented12".into(),
+            ..Default::default()
+        };
+        let mut s = Session::new(cfg, 0, 1);
+        s.handle_packet(0, &new_user);
+        assert!(s.new_user_offered(), "offered");
+        s.handle_packet(0, &ok);
+        assert_eq!(s.admitted_with(), Some(login_code::OK));
+        assert!(!s.new_user_offered(), "the offer goes");
+        s.buf.clear();
+        assert!(!s.create_account(), "a yes is not taken");
+        assert!(s.buf.is_empty(), "and nothing is sent");
     }
 
     /// The bytes on the wire, public form: a normal login and a registration
