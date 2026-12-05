@@ -22,10 +22,11 @@
 //! them ([`World::connect`], [`World::connecting_frame`], [`World::back`]).
 //!
 //! **The model never reads the form's own bookkeeping** (`recalled`,
-//! `typed_for`, `closed`, `saved_in_box`, `offered`). It reads only what a
-//! player can see -- the name, the zone, which line has the cursor, the tick --
-//! and keeps its own account of what is in the password box and why, from the
-//! keys pressed, what the store was seen to answer, and what zones said.
+//! `typed_for`, `typed_in`, `reopens_when_saved`, `closed`, `saved_in_box`,
+//! `offered`). It reads only what a player can see -- the name, the zone,
+//! which line has the cursor, the tick -- and keeps its own account of what
+//! is in the password box and why, from the keys pressed, what the store was
+//! seen to answer, and what zones said.
 //!
 //! The invariants, checked after every step:
 //!

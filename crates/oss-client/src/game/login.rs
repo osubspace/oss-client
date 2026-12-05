@@ -587,7 +587,9 @@ impl Login {
     /// if it is the same password. A timeout, a cancel or a lost
     /// connection says nothing about the password: what was sent comes back
     /// in the box like a saved one -- the first key replaces it, and it goes
-    /// if the name or zone changes -- and the saved password is offered again.
+    /// if the name or zone changes -- and the saved password is offered again,
+    /// unless the player has typed or deleted in the box for that name and
+    /// zone ([`Login::typed_in`]).
     /// A Remember tick carried back with the form belongs to the account it
     /// was made for, not to the next one.
     ///
