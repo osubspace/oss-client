@@ -1060,8 +1060,8 @@ mod tests {
     /// A zone named with no password went straight in and sent an empty one,
     /// unasked: a refusal, and a wrong try towards the zone's lock-out. Now it
     /// goes by way of the start-up screen, filled in, which plays by itself
-    /// once the saved password is found. `--password ""` still goes straight
-    /// in, for a zone that wants none.
+    /// once the saved password is found. `--password ""` is refused: a zone
+    /// that checks no password is given a throwaway one, such as `x`.
     #[test]
     fn a_zone_with_no_password_goes_by_way_of_the_form() {
         let mut o = parse("--server x:1 --name Bob --ship 2").unwrap().unwrap();
