@@ -6178,6 +6178,35 @@ mod saved_password_on_the_form {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Older entries that agree, and a store locked at start, so none is
+    /// adopted. The store opens; the player types that password from memory,
+    /// and the zone picked refuses it as wrong. The older entries holding it
+    /// go, another name's stay, and the next start offers nothing.
+    #[test]
+    fn a_refused_password_is_not_adopted_back_from_older_entries() {
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&format!("pilot@{A}"), SAVED).expect("saved");
+        mem.save(&format!("pilot@{B}"), SAVED).expect("saved");
+        mem.save(&format!("other@{A}"), SAVED).expect("saved");
+        mem.lock(true);
+        let mut f = Form::new(mem.clone());
+        remember::finish_pending(Duration::from_secs(2));
+        mem.lock(false);
+        f.wait_frames(40);
+        assert!(f.login.password.is_empty(), "nothing of its own to offer");
+        f.login.focus_on(Field::Password);
+        f.type_text(SAVED);
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.back(WRONG);
+        remember::finish_pending(Duration::from_secs(2));
+        assert_eq!(mem.accounts().expect("listed"), vec![format!("other@{A}")]);
+        let mut f = Form::new(mem.clone());
+        f.wait_frames(60);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(10);
+        assert!(f.login.password.is_empty(), "not adopted back");
+    }
+
     /// Unticking Remember deletes the name's saved password and any entry an
     /// older version kept for the name, so that none can be adopted back.
     #[test]

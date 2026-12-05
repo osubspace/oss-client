@@ -438,26 +438,33 @@ pub fn forget_if_refused(
             )),
         );
     };
+    let is_refused = move |saved: &str| {
+        saved
+            .chars()
+            .take(super::login::MAX_PASSWORD)
+            .eq(refused.chars())
+    };
     in_background(store, move |s| match s.load(&who) {
-        Ok(Some(saved))
-            if saved
-                .chars()
-                .take(super::login::MAX_PASSWORD)
-                .eq(refused.chars()) =>
-        {
-            match oss_credstore::forget_name(s, &who) {
-                Ok(()) => {
-                    log::info!("forgot the saved password for {who}: the zone refused it");
-                    owe(&news_owed, file.as_deref(), &who, false);
-                }
-                Err(e) => {
-                    log::warn!("couldn't forget the saved password for {who}: {e}");
-                    owe(&news_owed, file.as_deref(), &who, true);
-                    refused_delete(e);
-                }
+        Ok(Some(saved)) if is_refused(&saved) => match oss_credstore::forget_name(s, &who) {
+            Ok(()) => {
+                log::info!("forgot the saved password for {who}: the zone refused it");
+                owe(&news_owed, file.as_deref(), &who, false);
+            }
+            Err(e) => {
+                log::warn!("couldn't forget the saved password for {who}: {e}");
+                owe(&news_owed, file.as_deref(), &who, true);
+                refused_delete(e);
+            }
+        },
+        // The name's own saved password is another, or there is none: an
+        // entry an older version kept for the name in a zone may still hold
+        // the refused one, and a later start would adopt it.
+        Ok(_) => {
+            if let Err(e) = oss_credstore::forget_older_holding(s, &who, &is_refused) {
+                log::warn!("couldn't forget an older saved password for {who}: {e}");
+                refused_delete(e);
             }
         }
-        Ok(_) => {}
         Err(e) => {
             log::warn!("couldn't read the saved password for {who}: {e}");
             refused_delete(e);

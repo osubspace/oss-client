@@ -669,6 +669,12 @@ struct Model {
     /// the listing, then its older entries. Whether any part failed decides
     /// whether the delete is owed.
     forget_job: Option<ForgetJob>,
+    /// The store's next listing is the start's adopting of older entries:
+    /// it is the first job once the store is found.
+    adopt_next: bool,
+    /// Older entries a refusal as wrong allows deleted: they hold the
+    /// password refused for their name.
+    older_may_go: BTreeSet<String>,
     /// Owed deletes this start has not asked for again yet.
     retry_due: BTreeSet<String>,
     /// A form frame has run with a store since this start.
@@ -807,6 +813,21 @@ impl Model {
             if goes {
                 self.older_goes
                     .extend(entries.into_iter().map(|(e, _)| e.clone()));
+            }
+        }
+    }
+
+    /// A listing after a refusal as wrong of a typed password: the older
+    /// entries holding a password refused for their name may go.
+    fn refused_older(&mut self, kept: &BTreeMap<String, String>) {
+        for (e, p) in kept {
+            let Some(n) = older_name(e) else {
+                continue;
+            };
+            if self.refused.iter().any(|r| {
+                r.acct == n && !r.redirected && p.chars().take(BOX_MAX).eq(r.password.chars())
+            }) {
+                self.older_may_go.insert(e.clone());
             }
         }
     }
@@ -1242,6 +1263,8 @@ impl World {
                 forgot_name: None,
                 delete_owed: BTreeSet::new(),
                 forget_job: None,
+                adopt_next: false,
+                older_may_go: BTreeSet::new(),
                 retry_due: BTreeSet::new(),
                 framed_with_store: false,
                 older_goes: BTreeSet::new(),
@@ -1294,6 +1317,7 @@ impl World {
         self.m.allowed_forgets.clear();
         self.m.unconfirmed_save = None;
         self.m.retry_due = self.m.delete_owed.clone();
+        self.m.adopt_next = matches!(vault_at, VaultAt::Ready);
         self.m.framed_with_store = false;
         match start {
             Start::Plain(_) => {
@@ -1372,12 +1396,20 @@ impl World {
                     }
                 },
                 Op::List { got } => {
+                    // A deletion that cannot list may leave older entries for
+                    // a later start to adopt: it is owed.
                     if let Some(job) = &mut self.m.forget_job {
                         job.listed = true;
+                        job.failed |= got.is_err();
                     }
                     let deleting = self.m.forgot_name.take();
+                    let adopting = deleting.is_none() && std::mem::take(&mut self.m.adopt_next);
                     if let Ok(kept) = got {
-                        self.m.listed(&kept, deleting.as_deref());
+                        if deleting.is_some() || adopting {
+                            self.m.listed(&kept, deleting.as_deref());
+                        } else {
+                            self.m.refused_older(&kept);
+                        }
                     }
                 }
                 Op::Save { who, password, ok } => {
@@ -1435,7 +1467,7 @@ impl World {
                         if !ok && let Some(job) = &mut self.m.forget_job {
                             job.failed = true;
                         }
-                        if !self.m.older_goes.remove(&who) {
+                        if !self.m.older_goes.remove(&who) && !self.m.older_may_go.remove(&who) {
                             return viol(
                                 "I9",
                                 format!(
@@ -1478,6 +1510,7 @@ impl World {
         }
         if !blocked {
             self.m.end_forget_job(None);
+            self.m.older_may_go.clear();
             if self.on_form()
                 && self.m.framed_with_store
                 && let Some(w) = self.m.retry_due.first()
@@ -2347,6 +2380,8 @@ impl World {
             Ev::VaultAnswer(yes) => {
                 if let Some(tx) = self.vault_answer.take() {
                     let _ = tx.send(yes.then(|| self.dyn_store()));
+                    // Found, the store adopts older entries first.
+                    self.m.adopt_next |= *yes;
                 }
                 Ok(())
             }

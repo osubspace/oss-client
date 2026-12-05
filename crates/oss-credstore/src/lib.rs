@@ -231,18 +231,41 @@ fn one_password(store: &dyn PasswordStore, entries: &[&str]) -> Result<Same, ()>
 /// entries an older build kept for that name in each zone, so that a later
 /// start cannot adopt one of them back ([`adopt_zone_entries`]). The name's
 /// own entry goes first; if it cannot, nothing else is tried. A store that
-/// will not list its entries cannot adopt any either, so that is no failure.
+/// will not list its entries is a failed delete too: the older entries it
+/// could not find may still be there for a later start to adopt.
 pub fn forget_name(store: &dyn PasswordStore, account: &str) -> Result<(), StoreError> {
     store.forget(account)?;
-    let Ok(all) = store.accounts() else {
-        return Ok(());
-    };
+    let all = store.accounts()?;
     let mut failed = None;
     for e in all {
         if zone_entry_name(&e).and_then(self::account).as_deref() == Some(account)
             && let Err(e) = store.forget(&e)
         {
             failed = Some(e);
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// Deletes the entries an older build kept for `account` ([`account`]) in
+/// each zone that hold a password `refused` says a zone has just refused as
+/// wrong, so that a later start cannot adopt it back
+/// ([`adopt_zone_entries`]). Entries holding anything else are left. An entry
+/// that cannot be read stops it, as an error.
+pub fn forget_older_holding(
+    store: &dyn PasswordStore,
+    account: &str,
+    refused: &dyn Fn(&str) -> bool,
+) -> Result<(), StoreError> {
+    let mut failed = None;
+    for e in store.accounts()? {
+        if zone_entry_name(&e).and_then(self::account).as_deref() != Some(account) {
+            continue;
+        }
+        if store.load(&e)?.is_some_and(|p| refused(&p))
+            && let Err(x) = store.forget(&e)
+        {
+            failed = Some(x);
         }
     }
     failed.map_or(Ok(()), Err)
@@ -670,6 +693,63 @@ mod tests {
             kept(&s),
             vec![("other@a.example:1".to_string(), "Invented3".to_string())]
         );
+    }
+
+    /// A store that deletes but will not list.
+    struct WillNotList(MemoryStore);
+
+    impl PasswordStore for WillNotList {
+        fn save(&self, account: &str, password: &str) -> Result<(), StoreError> {
+            self.0.save(account, password)
+        }
+        fn load(&self, account: &str) -> Result<Option<String>, StoreError> {
+            self.0.load(account)
+        }
+        fn forget(&self, account: &str) -> Result<(), StoreError> {
+            self.0.forget(account)
+        }
+        fn accounts(&self) -> Result<Vec<String>, StoreError> {
+            let locked = MemoryStore::default();
+            locked.lock(true);
+            locked.accounts()
+        }
+    }
+
+    /// Deleting a name in a store that will not list cannot find its older
+    /// entries, which a later start could adopt: that is a failed delete.
+    #[test]
+    fn a_deletion_that_cannot_list_has_failed() {
+        let s = WillNotList(store(&[
+            ("pilot", "Invented1"),
+            ("pilot@a.example:1", "Invented1"),
+        ]));
+        assert!(forget_name(&s, "pilot").is_err());
+        assert_eq!(s.0.load("pilot").expect("read"), None, "its own went");
+    }
+
+    /// After a refusal as wrong, the older entries for that name holding the
+    /// refused password go; those holding another, and another name's, stay.
+    #[test]
+    fn older_entries_holding_a_refused_password_go() {
+        let s = store(&[
+            ("pilot", "Invented2"),
+            ("pilot@a.example:1", "Invented1"),
+            ("pilot@b.example:2", "Invented1"),
+            ("pilot@c.example:3", "Invented2"),
+            ("other@a.example:1", "Invented1"),
+        ]);
+        forget_older_holding(&s, "pilot", &|p| p == "Invented1").expect("done");
+        assert_eq!(
+            kept(&s),
+            vec![
+                ("other@a.example:1".to_string(), "Invented1".to_string()),
+                ("pilot".to_string(), "Invented2".to_string()),
+                ("pilot@c.example:3".to_string(), "Invented2".to_string()),
+            ]
+        );
+        let locked = store(&[("pilot@a.example:1", "Invented1")]);
+        locked.lock(true);
+        assert!(forget_older_holding(&locked, "pilot", &|_| true).is_err());
     }
 
     #[cfg(target_os = "windows")]
