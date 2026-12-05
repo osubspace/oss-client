@@ -275,7 +275,8 @@ pub mod windows_1252 {
 pub struct SessionConfig {
     pub name: String,
     pub password: String,
-    /// Arena to enter; `None` for any public arena.
+    /// Arena to enter; `None` for any public arena. A number is that public
+    /// arena, as `?go` reads one.
     pub arena: Option<String>,
     /// Ship to enter in: 0..=7, or [`SPECTATOR`].
     pub ship: u8,
@@ -1390,11 +1391,10 @@ impl Session {
         self.send(&login, true);
     }
 
+    /// Enters the arena given at start ([`SessionConfig::arena`]), read as
+    /// [`Session::change_arena`] reads `?go`'s: a number is that public arena.
     fn go_arena(&mut self) {
-        let (arena_type, arena) = match &self.cfg.arena {
-            Some(a) if !a.is_empty() => (c2s::arena_type::NAMED, FixedStr::new(a.as_bytes())),
-            _ => (c2s::arena_type::ANY_PUBLIC, FixedStr::default()),
-        };
+        let (arena_type, arena) = arena_target(self.cfg.arena.as_deref().unwrap_or("").trim());
         let go = GoArena {
             ship: self.cfg.ship.min(SPECTATOR),
             allow_audio: 0,
@@ -4832,6 +4832,27 @@ mod tests {
 
     #[test]
     fn go_arena_targets_follow_continuum() {
+        // The first entry reads an arena given at start the same way: a
+        // number is that public arena, not an arena named with digits.
+        for (given, want_type, want_name) in [
+            (Some("4"), 4, ""),
+            (Some(" duel "), c2s::arena_type::NAMED, "duel"),
+            (Some(""), c2s::arena_type::ANY_PUBLIC, ""),
+            (None, c2s::arena_type::ANY_PUBLIC, ""),
+        ] {
+            let cfg = SessionConfig {
+                arena: given.map(str::to_string),
+                ..Default::default()
+            };
+            let mut s = Session::new(cfg, 0, 1);
+            s.go_arena();
+            let go = c2s::GoArena::decode(&s.buf).expect("an arena entry");
+            assert_eq!(
+                (go.arena_type, go.arena.to_str()),
+                (want_type, Some(want_name)),
+                "{given:?}"
+            );
+        }
         let (t, n) = arena_target("");
         assert_eq!((t, n.to_str()), (c2s::arena_type::ANY_PUBLIC, Some("")));
         // Digits name a public arena by number, in the type field itself.

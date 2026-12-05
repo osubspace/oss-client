@@ -39,7 +39,8 @@ Play online:
                             name and zone is used; with none saved, the start-up
                             screen opens filled in for you to type it. An empty
                             password is refused: the client never sends one
-  --arena <name>            Arena to enter (default: any public arena)
+  --arena <name>            Arena to enter (default: any public arena). A
+                            number is that public arena, as ?go reads it
   --new-user                Accepted and ignored: when a zone offers to create
                             a name it does not know, the client always asks in
                             a box first, with the name in it
