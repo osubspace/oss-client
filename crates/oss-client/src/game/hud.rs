@@ -862,6 +862,10 @@ fn draw_messages(s: &Sandbox, c: &Canvas, r: &mut Renderer) {
             msg,
         );
     }
+    // Off by default: nothing is put into words for a line that is not shown.
+    if s.fps_view == FpsView::Off {
+        return;
+    }
     let present = format!("{:?}", r.present_mode);
     if let Some(line) = fps_line(
         s.fps_view,
