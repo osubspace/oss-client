@@ -20,7 +20,7 @@
 //! The screen code talks to [`PasswordStore`], so it can be tested against
 //! [`MemoryStore`] without touching a real vault.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -121,6 +121,131 @@ pub trait PasswordStore: Send + Sync {
     /// Removes any password kept for `account`. Removing one that is not there is
     /// not an error.
     fn forget(&self, account: &str) -> Result<(), StoreError>;
+    /// The names of every entry kept under [`SERVICE`]: entry names only,
+    /// never a password. Older builds' entries ([`zone_entry_name`]) are
+    /// among them, so they can be adopted ([`adopt_zone_entries`]).
+    fn accounts(&self) -> Result<Vec<String>, StoreError>;
+}
+
+/// What [`adopt_zone_entries`] did, in counts of names: never a name or a
+/// password, so it can be logged as it is.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Adopted {
+    /// Names whose older entries all held one password, now the name's entry.
+    pub adopted: usize,
+    /// Names that already had an entry of their own: the older ones go.
+    pub superseded: usize,
+    /// Names whose older entries held different passwords: none adopted, and
+    /// they stay until the name has an entry of its own.
+    pub differing: usize,
+    /// Names the store would not read, save or delete for: left as they
+    /// were, for the next start.
+    pub failed: usize,
+}
+
+/// Adopts the entries older builds kept for each name in each zone,
+/// `name@host:port`, into one entry for the name ([`account`]).
+///
+/// A name's older entries are adopted only when every one of them holds the
+/// same password: the name's entry is saved first, then the older ones are
+/// deleted, so a start cut short adopts again next time. When they differ,
+/// none is adopted, and the player types the password once. A name that
+/// already has an entry of its own keeps it: never overwritten, its older
+/// entries are deleted. Nothing here reads a password except to compare and
+/// save it, and nothing is logged but counts.
+pub fn adopt_zone_entries(store: &dyn PasswordStore) -> Result<Adopted, StoreError> {
+    let all = store.accounts()?;
+    let own: BTreeSet<&str> = all
+        .iter()
+        .filter(|e| zone_entry_name(e).is_none())
+        .map(String::as_str)
+        .collect();
+    let mut older: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for e in &all {
+        if let Some(name) = zone_entry_name(e) {
+            older.entry(name).or_default().push(e);
+        }
+    }
+    let mut done = Adopted::default();
+    for (name, entries) in older {
+        let Some(key) = account(name) else {
+            continue;
+        };
+        if !own.contains(key.as_str()) {
+            match one_password(store, &entries) {
+                Err(()) => {
+                    done.failed += 1;
+                    continue;
+                }
+                Ok(Same::Differ) => {
+                    done.differing += 1;
+                    continue;
+                }
+                Ok(Same::One(password)) => {
+                    if store.save(&key, &password).is_err() {
+                        done.failed += 1;
+                        continue;
+                    }
+                    done.adopted += 1;
+                }
+                Ok(Same::None) => {}
+            }
+        } else {
+            done.superseded += 1;
+        }
+        // Every one is tried, even after one fails.
+        let forgot = entries.iter().map(|e| store.forget(e)).collect::<Vec<_>>();
+        if forgot.iter().any(Result::is_err) {
+            done.failed += 1;
+        }
+    }
+    Ok(done)
+}
+
+enum Same {
+    /// Every entry holds this password.
+    One(String),
+    /// They do not all hold the same one.
+    Differ,
+    /// None holds any: they went while being read.
+    None,
+}
+
+fn one_password(store: &dyn PasswordStore, entries: &[&str]) -> Result<Same, ()> {
+    let mut first: Option<String> = None;
+    for e in entries {
+        match store.load(e) {
+            Ok(Some(p)) => match &first {
+                None => first = Some(p),
+                Some(f) if *f == p => {}
+                Some(_) => return Ok(Same::Differ),
+            },
+            Ok(None) => {}
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(first.map_or(Same::None, Same::One))
+}
+
+/// Deletes the saved password for a name, `account` ([`account`]), and any
+/// entries an older build kept for that name in each zone, so that a later
+/// start cannot adopt one of them back ([`adopt_zone_entries`]). The name's
+/// own entry goes first; if it cannot, nothing else is tried. A store that
+/// will not list its entries cannot adopt any either, so that is no failure.
+pub fn forget_name(store: &dyn PasswordStore, account: &str) -> Result<(), StoreError> {
+    store.forget(account)?;
+    let Ok(all) = store.accounts() else {
+        return Ok(());
+    };
+    let mut failed = None;
+    for e in all {
+        if zone_entry_name(&e).and_then(self::account).as_deref() == Some(account)
+            && let Err(e) = store.forget(&e)
+        {
+            failed = Some(e);
+        }
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 /// The operating system's own vault.
@@ -185,7 +310,28 @@ impl PasswordStore for OsStore {
             Err(e) => Err(e.into()),
         }
     }
+
+    fn accounts(&self) -> Result<Vec<String>, StoreError> {
+        let (key, value) = SEARCH;
+        let spec = HashMap::from([(key, value)]);
+        Ok(self
+            .store
+            .search(&spec)?
+            .iter()
+            .filter_map(|e| e.get_specifiers())
+            .filter(|(service, _)| service == SERVICE)
+            .map(|(_, account)| account)
+            .collect())
+    }
 }
+
+/// How this machine's vault is asked for every entry under [`SERVICE`].
+/// Windows matches a pattern against `account.service`; the Keychain and
+/// the Secret Service match the service itself.
+#[cfg(target_os = "windows")]
+const SEARCH: (&str, &str) = ("pattern", r"\.Open SubSpace$");
+#[cfg(not(target_os = "windows"))]
+const SEARCH: (&str, &str) = ("service", SERVICE);
 
 #[cfg(target_os = "windows")]
 fn open_platform_store() -> keyring_core::Result<Option<Arc<keyring_core::CredentialStore>>> {
@@ -311,6 +457,10 @@ impl PasswordStore for OpensWhenUsed {
     fn forget(&self, account: &str) -> Result<(), StoreError> {
         self.store()?.forget(account)
     }
+
+    fn accounts(&self) -> Result<Vec<String>, StoreError> {
+        self.store()?.accounts()
+    }
 }
 
 /// A store that keeps passwords in memory, for tests. It can be told to behave
@@ -374,6 +524,13 @@ impl PasswordStore for MemoryStore {
         self.kept().remove(account);
         Ok(())
     }
+
+    fn accounts(&self) -> Result<Vec<String>, StoreError> {
+        self.check()?;
+        let mut all: Vec<String> = self.kept().keys().cloned().collect();
+        all.sort();
+        Ok(all)
+    }
 }
 
 #[cfg(test)]
@@ -413,6 +570,117 @@ mod tests {
         assert_eq!(s.load("a@z:1"), Ok(None));
         s.lock(true);
         assert!(s.load("a@z:1").expect_err("locked").is_locked());
+    }
+
+    fn kept(s: &MemoryStore) -> Vec<(String, String)> {
+        let mut all: Vec<(String, String)> = s
+            .accounts()
+            .expect("listed")
+            .into_iter()
+            .map(|a| {
+                let p = s.load(&a).expect("read").expect("there");
+                (a, p)
+            })
+            .collect();
+        all.sort();
+        all
+    }
+
+    fn store(entries: &[(&str, &str)]) -> MemoryStore {
+        let s = MemoryStore::default();
+        for (a, p) in entries {
+            s.save(a, p).expect("saved");
+        }
+        s
+    }
+
+    /// A name whose older entries all hold one password gets it as its own
+    /// entry, and the older ones go. Where they differ, none is adopted and
+    /// they stay. A name with an entry of its own keeps it, never
+    /// overwritten, and its older entries go. Other names are left alone.
+    #[test]
+    fn older_entries_are_adopted_only_when_they_agree() {
+        let s = store(&[
+            ("same@a.example:1", "Invented1"),
+            ("same@b.example:2", "Invented1"),
+            ("differ@a.example:1", "InventedX"),
+            ("differ@b.example:2", "InventedY"),
+            ("owned@a.example:1", "OldInvented"),
+            ("owned", "NewInvented"),
+            ("alone", "Invented3"),
+        ]);
+        let done = adopt_zone_entries(&s).expect("adopted");
+        assert_eq!(
+            done,
+            Adopted {
+                adopted: 1,
+                superseded: 1,
+                differing: 1,
+                failed: 0
+            }
+        );
+        let want: Vec<(String, String)> = [
+            ("alone", "Invented3"),
+            ("differ@a.example:1", "InventedX"),
+            ("differ@b.example:2", "InventedY"),
+            ("owned", "NewInvented"),
+            ("same", "Invented1"),
+        ]
+        .iter()
+        .map(|(a, p)| (a.to_string(), p.to_string()))
+        .collect();
+        assert_eq!(kept(&s), want);
+        assert_eq!(
+            adopt_zone_entries(&s).expect("again"),
+            Adopted {
+                differing: 1,
+                ..Adopted::default()
+            },
+            "a second start finds only the ones that differ"
+        );
+        assert_eq!(kept(&s), want);
+    }
+
+    /// A store that will not be read adopts nothing and deletes nothing.
+    #[test]
+    fn a_locked_store_adopts_nothing() {
+        let s = store(&[("same@a.example:1", "Invented1")]);
+        s.lock(true);
+        assert!(adopt_zone_entries(&s).expect_err("locked").is_locked());
+        s.lock(false);
+        assert_eq!(
+            kept(&s),
+            vec![("same@a.example:1".to_string(), "Invented1".to_string())]
+        );
+    }
+
+    /// Deleting a name's password takes its older entries with it, so a
+    /// later start cannot adopt a password the player or a zone has just
+    /// thrown out; other names' entries stay.
+    #[test]
+    fn forgetting_a_name_takes_its_older_entries_too() {
+        let s = store(&[
+            ("pilot", "Invented1"),
+            ("pilot@a.example:1", "Invented1"),
+            ("pilot@b.example:2", "Invented2"),
+            ("other@a.example:1", "Invented3"),
+        ]);
+        forget_name(&s, "pilot").expect("forgot");
+        assert_eq!(
+            kept(&s),
+            vec![("other@a.example:1".to_string(), "Invented3".to_string())]
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_windows_search_names_the_service() {
+        assert_eq!(SEARCH.0, "pattern");
+        assert!(
+            SEARCH.1.ends_with(&format!(r"\.{SERVICE}$")),
+            "{}",
+            SEARCH.1
+        );
     }
 
     /// A vault locked at start is opened when first used, and at each use

@@ -2835,6 +2835,9 @@ mod saved_password_on_the_form {
     }
 
     impl PasswordStore for Gated {
+        fn accounts(&self) -> Result<Vec<String>, StoreError> {
+            self.inner.accounts()
+        }
         fn save(&self, who: &str, password: &str) -> Result<(), StoreError> {
             self.inner.save(who, password)
         }
@@ -2955,7 +2958,7 @@ mod saved_password_on_the_form {
                 hold: None,
                 held: false,
                 drawn: None,
-                vault: Vault::Ready(store),
+                vault: Vault::ready(store),
                 now: Instant::now(),
                 guard: EnterGuard::default(),
             }
@@ -4680,6 +4683,9 @@ mod saved_password_on_the_form {
     }
 
     impl PasswordStore for Counting {
+        fn accounts(&self) -> Result<Vec<String>, StoreError> {
+            self.inner.accounts()
+        }
         fn save(&self, who: &str, password: &str) -> Result<(), StoreError> {
             self.saves.lock().expect("s").push(who.to_string());
             self.inner.save(who, password)
@@ -4839,13 +4845,17 @@ mod saved_password_on_the_form {
     }
 
     /// Over the wire, the zone picked refusing the password as wrong itself:
-    /// the untouched saved password is deleted, as before.
+    /// the untouched saved password is deleted, as before, and so is an entry
+    /// an older version kept for the name in a zone.
     #[test]
     fn a_wrong_password_from_the_zone_picked_deletes_the_saved_one() {
         let mut a = Refuser::bind(oss_proto::s2c::login_code::BAD_PASSWORD);
         let addr_a = a.addr().to_string();
         let (mut f, store) = form_on(&addr_a);
         f.filled();
+        remember::finish_pending(Duration::from_secs(2));
+        let older = format!("pilot@{B}");
+        store.inner.save(&older, SAVED).expect("saved");
         let opts = f.connect_with(&[enter()]);
         let mut net =
             Online::connect(&opts, (800, 600), &Supplied::default()).expect("a local socket");
@@ -4869,14 +4879,9 @@ mod saved_password_on_the_form {
         remember::finish_pending(Duration::from_secs(2));
         assert_eq!(
             *store.forgets.lock().expect("f"),
-            vec![account("Pilot").expect("a name")]
+            vec![account("Pilot").expect("a name"), older]
         );
-        assert_eq!(
-            store
-                .load(&account("Pilot").expect("a name"))
-                .expect("read"),
-            None
-        );
+        assert_eq!(store.accounts().expect("listed"), Vec::<String>::new());
         assert!(f.login.password.is_empty());
     }
 
@@ -5563,6 +5568,9 @@ mod saved_password_on_the_form {
             }
         }
         impl PasswordStore for SlowSave {
+            fn accounts(&self) -> Result<Vec<String>, StoreError> {
+                self.inner.accounts()
+            }
             fn save(&self, who: &str, password: &str) -> Result<(), StoreError> {
                 let open = self.open.lock().expect("gate");
                 let _ = self
@@ -5966,6 +5974,69 @@ mod saved_password_on_the_form {
         f.frame(&[backspace()]);
         f.idle(2000);
         assert!(f.login.password.is_empty(), "not filled again");
+    }
+
+    /// The entries an older version kept for a name in each zone become the
+    /// name's one saved password when the store is found, if they all hold
+    /// the same password, and then go. The box fills with it at either zone.
+    #[test]
+    fn older_entries_that_agree_become_the_names_saved_password() {
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&format!("pilot@{A}"), SAVED).expect("saved");
+        mem.save(&format!("pilot@{B}"), SAVED).expect("saved");
+        let mut f = Form::new(mem.clone());
+        f.filled();
+        remember::finish_pending(Duration::from_secs(2));
+        assert_eq!(
+            mem.accounts().expect("listed"),
+            vec![account("Pilot").expect("a name")]
+        );
+        f.walk_to_zone_b();
+        f.frame(&[]);
+        f.filled();
+    }
+
+    /// When they differ, none is adopted: the box stays empty, so the player
+    /// types once, and the older entries are left until the name has a
+    /// saved password of its own.
+    #[test]
+    fn older_entries_that_differ_fill_nothing() {
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&format!("pilot@{A}"), SAVED).expect("saved");
+        mem.save(&format!("pilot@{B}"), "OtherPw9").expect("saved");
+        let mut f = Form::new(mem.clone());
+        f.wait_frames(80);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(10);
+        assert!(f.login.password.is_empty());
+        assert!(f.frame(&[enter()]).is_none(), "nothing to send");
+        f.wait_frames(40);
+        assert_eq!(
+            mem.accounts().expect("listed"),
+            vec![format!("pilot@{A}"), format!("pilot@{B}")]
+        );
+    }
+
+    /// Unticking Remember deletes the name's saved password and any entry an
+    /// older version kept for the name, so that none can be adopted back.
+    #[test]
+    fn unticking_deletes_the_names_older_entries_too() {
+        let (mut f, mem) = Form::with_saved();
+        f.filled();
+        remember::finish_pending(Duration::from_secs(2));
+        mem.save(&format!("pilot@{B}"), "OtherPw9").expect("saved");
+        mem.save(&format!("other@{B}"), "OtherPw9").expect("saved");
+        f.idle(800);
+        f.login.focus_on(Field::Remember);
+        f.frame(&[Stroke::press(KeyCode::Space).typing(' ')]);
+        assert!(!f.login.remember);
+        f.frame(&[]);
+        remember::finish_pending(Duration::from_secs(2));
+        assert_eq!(
+            mem.accounts().expect("listed"),
+            vec![format!("other@{B}")],
+            "another name's is kept"
+        );
     }
 
     /// A Remember tick carried back with the form is for the name it was

@@ -45,14 +45,20 @@
 //!   what a login carries -- by the zone picked is deleted, once the store has
 //!   it; a typed one the same as the one saved may be;
 //! * **I5** a password is saved only after the zone accepts and checks it,
-//!   under the name and zone on the form;
+//!   under the name on the form, or as I9 adopts one at a start;
 //! * **I6** a box the player typed or deleted in stays the player's for that
 //!   name and zone, however often the name or zone changes and changes back,
 //!   until the store has saved a password a login to them got in with (part
 //!   of the box check: the store may fill only a box the player has not
 //!   touched);
 //! * **I7** one Play, at most one login (in the wire test: counted at the zone);
-//! * **I8** nothing is deleted from the store except by an untick or by I4;
+//! * **I8** nothing is deleted from the store except by an untick or by I4,
+//!   besides what I9 allows;
+//! * **I9** the entries an older version kept for a name in each zone are,
+//!   at each start: adopted as the name's own, and deleted, when the name has
+//!   none and they all hold one password; deleted when the name has its own;
+//!   left alone when they differ. Deleting a name's own entry deletes them
+//!   too. Nothing else deletes one;
 //! * **BOX** the box holds exactly what the model says after every frame;
 //! * **L1** a click on Play with a name, a zone and a password that is more
 //!   than spaces does send.
@@ -132,6 +138,11 @@ enum Op {
     Forget {
         who: String,
         ok: bool,
+    },
+    /// Every entry, listed: what each held at the time, so the model can say
+    /// what adopting the older entries must do.
+    List {
+        got: Result<BTreeMap<String, String>, ()>,
     },
 }
 
@@ -238,6 +249,23 @@ impl Ctl {
 }
 
 impl PasswordStore for Ctl {
+    fn accounts(&self) -> Result<Vec<String>, StoreError> {
+        let st = self.pass();
+        // A store that cannot read cannot list either.
+        let failed = st.fail_load;
+        let kept = st.kept.clone();
+        self.finish(
+            st,
+            Op::List {
+                got: if failed { Err(()) } else { Ok(kept.clone()) },
+            },
+        );
+        if failed {
+            self.locked.accounts()
+        } else {
+            Ok(kept.into_keys().collect())
+        }
+    }
     fn save(&self, who: &str, password: &str) -> Result<(), StoreError> {
         let mut st = self.pass();
         let failed = st.fail_save;
@@ -620,6 +648,14 @@ struct Model {
     expect_save: VecDeque<(String, String)>,
     refused: BTreeSet<Refusal>,
     log_seen: usize,
+    /// The name whose own entry the store has just deleted: the listing that
+    /// follows is that deletion's, which takes the name's older entries too.
+    forgot_name: Option<String>,
+    /// Older entries (a name in a zone) whose deletion a listing has allowed:
+    /// adopted, replaced by the name's own, or their name deleted.
+    older_goes: BTreeSet<String>,
+    /// Saves adopting older entries is to make: (name, password).
+    adopt_saves: Vec<(String, String)>,
 }
 
 fn acct(name: &str, server: &str) -> Option<String> {
@@ -640,6 +676,14 @@ fn key(name: &str) -> Option<String> {
 /// The store's entry for the name in a name and zone.
 fn key_of(place: &str) -> Option<String> {
     place.rsplit_once('@').and_then(|(name, _)| key(name))
+}
+
+/// The name an older version's entry (a name in a zone) was kept for.
+fn older_name(entry: &str) -> Option<String> {
+    entry
+        .rsplit_once('@')
+        .filter(|(_, zone)| zone.contains(':'))
+        .and_then(|(name, _)| key(name))
 }
 
 fn push(s: &mut String, c: char, max: usize) {
@@ -688,6 +732,46 @@ struct Seen<'a> {
 }
 
 impl Model {
+    /// The store listed its entries, holding `kept`. Following the deletion
+    /// of `deleting`'s own entry, the listing is that deletion's: the name's
+    /// older entries go too. Otherwise it is a start's adopting: a name with
+    /// an entry of its own loses its older ones; a name without takes theirs
+    /// when they all hold one password, and they go; when they differ, they
+    /// all stay.
+    fn listed(&mut self, kept: &BTreeMap<String, String>, deleting: Option<&str>) {
+        let mut older: BTreeMap<String, Vec<(&String, &String)>> = BTreeMap::new();
+        for (e, p) in kept {
+            if let Some(n) = older_name(e) {
+                older.entry(n).or_default().push((e, p));
+            }
+        }
+        for (n, entries) in older {
+            let goes = match deleting {
+                Some(d) => d == n,
+                None if kept.contains_key(&n) => true,
+                None => {
+                    let one = entries[0].1;
+                    let agree = entries.iter().all(|(_, p)| *p == one);
+                    if agree {
+                        self.adopt_saves.push((n.clone(), one.clone()));
+                    }
+                    agree
+                }
+            };
+            if goes {
+                self.older_goes
+                    .extend(entries.into_iter().map(|(e, _)| e.clone()));
+            }
+        }
+    }
+
+    /// Adopting `name`'s older entries failed: they all stay.
+    fn older_stay(&mut self, name: &str) {
+        self.older_goes
+            .retain(|e| older_name(e).as_deref() != Some(name));
+        self.adopt_saves.retain(|(w, _)| w != name);
+    }
+
     /// The name and zone: what a password in the box belongs to.
     fn acct(&self) -> Option<String> {
         acct(&self.name, &self.server)
@@ -1101,6 +1185,9 @@ impl World {
                 expect_save: VecDeque::new(),
                 refused: BTreeSet::new(),
                 log_seen: 0,
+                forgot_name: None,
+                older_goes: BTreeSet::new(),
+                adopt_saves: Vec::new(),
             },
             stats: Stats::default(),
             wire,
@@ -1122,7 +1209,7 @@ impl World {
         };
         self.vault_answer = None;
         self.vault = match vault_at {
-            VaultAt::Ready => Vault::Ready(self.dyn_store()),
+            VaultAt::Ready => Vault::ready(self.dyn_store()),
             VaultAt::None => Vault::None,
             VaultAt::Asking => {
                 let (tx, rx) = mpsc::channel();
@@ -1211,13 +1298,38 @@ impl World {
         self.m.log_seen += ops.len();
         for op in ops {
             match op {
-                Op::Load { who, got } => {
-                    if let Ok(v) = got {
+                Op::Load { who, got } => match got {
+                    Ok(v) => {
                         self.m.answers.insert(who, v);
+                    }
+                    // Adopting a name's older entries stops at one it cannot
+                    // read, and leaves them all.
+                    Err(()) => {
+                        if let Some(n) = older_name(&who) {
+                            self.m.older_stay(&n);
+                        }
+                    }
+                },
+                Op::List { got } => {
+                    let deleting = self.m.forgot_name.take();
+                    if let Ok(kept) = got {
+                        self.m.listed(&kept, deleting.as_deref());
                     }
                 }
                 Op::Save { who, password, ok } => {
                     self.stats.saves += 1;
+                    if let Some(i) = self
+                        .m
+                        .adopt_saves
+                        .iter()
+                        .position(|(w, p)| *w == who && *p == password)
+                    {
+                        self.m.adopt_saves.remove(i);
+                        if !ok {
+                            self.m.older_stay(&who);
+                        }
+                        continue;
+                    }
                     // Saved, a box the player cleared is open to the store
                     // again; refused, it stays the player's.
                     if self.m.reopen_on_save.as_ref() == Some(&who) {
@@ -1252,9 +1364,22 @@ impl World {
                         }
                     }
                 }
-                Op::Forget { who, .. } => {
+                Op::Forget { who, ok } => {
                     self.stats.forgets += 1;
                     self.m.answers.remove(&who);
+                    if older_name(&who).is_some() {
+                        if !self.m.older_goes.remove(&who) {
+                            return viol(
+                                "I9",
+                                format!(
+                                    "the entry an older version kept for {who} was deleted, and \
+                                     neither adopting it, a saved password for its name, nor \
+                                     deleting its name asked for that"
+                                ),
+                            );
+                        }
+                        continue;
+                    }
                     if let Some(i) = self.m.owed_forgets.iter().position(|w| *w == who) {
                         self.m.owed_forgets.remove(i);
                     } else if let Some(i) = self.m.allowed_forgets.iter().position(|w| *w == who) {
@@ -1268,10 +1393,31 @@ impl World {
                             ),
                         );
                     }
+                    if ok {
+                        self.m.forgot_name = Some(who);
+                    }
                 }
             }
         }
         if !blocked {
+            if let Some(e) = self.m.older_goes.pop_first() {
+                return viol(
+                    "I9",
+                    format!(
+                        "the entry an older version kept for {e} was left, after a start or a \
+                         deletion of its name that should have taken it"
+                    ),
+                );
+            }
+            if let Some((w, _)) = self.m.adopt_saves.pop() {
+                return viol(
+                    "I9",
+                    format!(
+                        "every entry an older version kept for {w} held one password and {w} \
+                         had none of its own, and that password was not adopted"
+                    ),
+                );
+            }
             if let Some((w, _)) = self.m.expect_save.front() {
                 return viol(
                     "L2",
@@ -2192,6 +2338,32 @@ fn gen_setup(rng: &mut Rng, zones: &[String], wire: bool) -> Setup {
         && !kept.iter().any(|(who, _)| *who == k)
     {
         kept.push((k, format!("Saved{}", kept.len())));
+    }
+    // Now and then, entries an older version kept for a name in each zone:
+    // all one password, or not, beside the name's own entry or not.
+    for name in ["a", "ab", "b"] {
+        if !rng.chance(25) {
+            continue;
+        }
+        let first = rng.below(zones.len());
+        let count = 1 + rng.below(zones.len().min(3));
+        let agree = rng.chance(60);
+        let shared = if rng.chance(50) {
+            kept.iter()
+                .find(|(who, _)| who == name)
+                .map_or_else(|| format!("Older{}", kept.len()), |(_, p)| p.clone())
+        } else {
+            format!("Older{}", kept.len())
+        };
+        for j in 0..count {
+            let zone = &zones[(first + j) % zones.len()];
+            let password = if agree || j == 0 {
+                shared.clone()
+            } else {
+                format!("Older{}", kept.len())
+            };
+            kept.push((format!("{name}@{zone}"), password));
+        }
     }
     Setup {
         kept,

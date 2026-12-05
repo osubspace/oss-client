@@ -106,7 +106,7 @@ impl Vault {
         *self = match rx.try_recv() {
             Ok(Some(store)) => {
                 log::info!("password store found: Remember password is offered");
-                Vault::Ready(store)
+                Vault::ready(store)
             }
             Ok(None) | Err(TryRecvError::Disconnected) => Vault::None,
             Err(TryRecvError::Empty) if started.elapsed() > PROBE_DEADLINE => {
@@ -115,6 +115,14 @@ impl Vault {
             }
             Err(TryRecvError::Empty) => return,
         };
+    }
+
+    /// The store, found. Before anything else is asked of it, the entries
+    /// older builds kept for each name in each zone are adopted, as the
+    /// first job on the store's thread ([`adopt`]).
+    pub fn ready(store: Arc<dyn PasswordStore>) -> Self {
+        adopt(&store);
+        Vault::Ready(store)
     }
 
     pub fn store(&self) -> Option<Arc<dyn PasswordStore>> {
@@ -323,10 +331,32 @@ pub fn read_news(store: &Arc<dyn PasswordStore>, login: &mut Login) {
     }
 }
 
-/// Deletes the saved password for `who`, as unticking Remember asks.
+/// Adopts the entries older builds kept for each name in each zone into one
+/// for each name, where they all hold the same password
+/// ([`oss_credstore::adopt_zone_entries`]). The log line gives counts, never
+/// a name or a password.
+pub fn adopt(store: &Arc<dyn PasswordStore>) -> Receiver<()> {
+    in_background(store, |s| match oss_credstore::adopt_zone_entries(s) {
+        Ok(done) if done == oss_credstore::Adopted::default() => {}
+        Ok(done) => log::info!(
+            "saved passwords kept for each zone by an older version: {} name(s) adopted, \
+             {} replaced by the name's own, {} kept because they differ, \
+             {} left for the store to answer next time",
+            done.adopted,
+            done.superseded,
+            done.differing,
+            done.failed
+        ),
+        Err(e) => log::info!("couldn't look for saved passwords an older version kept: {e}"),
+    })
+}
+
+/// Deletes the saved password for `who`, as unticking Remember asks, and any
+/// an older build kept for that name in each zone
+/// ([`oss_credstore::forget_name`]).
 pub fn forget(store: &Arc<dyn PasswordStore>, who: String) -> Receiver<()> {
     let news = Arc::downgrade(store);
-    in_background(store, move |s| match s.forget(&who) {
+    in_background(store, move |s| match oss_credstore::forget_name(s, &who) {
         Ok(()) => log::info!("forgot the saved password for {who}"),
         Err(e) => {
             log::warn!("couldn't forget the saved password for {who}: {e}");
@@ -362,7 +392,7 @@ pub fn forget_if_refused(
                 .take(super::login::MAX_PASSWORD)
                 .eq(refused.chars()) =>
         {
-            match s.forget(&who) {
+            match oss_credstore::forget_name(s, &who) {
                 Ok(()) => log::info!("forgot the saved password for {who}: the zone refused it"),
                 Err(e) => {
                     log::warn!("couldn't forget the saved password for {who}: {e}");
