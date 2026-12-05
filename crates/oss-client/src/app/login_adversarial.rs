@@ -1591,6 +1591,10 @@ impl World {
                     }
                     if let Some(i) = self.m.owed_forgets.iter().position(|w| *w == who) {
                         self.m.owed_forgets.remove(i);
+                    } else if self.m.retry_due.contains(&who) {
+                        // The start's retry of an owed delete, matched before
+                        // an untick's: both may come on the first frame, and
+                        // the retry must not use the untick's allowance.
                     } else if let Some(i) = self.m.allowed_forgets.iter().position(|w| *w == who) {
                         self.m.allowed_forgets.remove(i);
                     } else if self.m.delete_owed.contains(&who) {
