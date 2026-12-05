@@ -127,8 +127,8 @@ impl Canvas {
     /// nothing changes shape as it moves.
     fn size_px(&self, region: Region) -> (f32, f32) {
         (
-            (region.w as f32 * self.scale).round(),
-            (region.h as f32 * self.scale).round(),
+            round(region.w as f32 * self.scale),
+            round(region.h as f32 * self.scale),
         )
     }
 
@@ -147,8 +147,8 @@ impl Canvas {
     pub fn world_to_ui_offset(&self, x: f32, y: f32, dx: f32, dy: f32) -> (f32, f32) {
         let (px, py) = self.to_screen(x, y);
         (
-            (px + (dx * self.scale).round()) / self.scale,
-            (py + (dy * self.scale).round()) / self.scale,
+            (px + round(dx * self.scale)) / self.scale,
+            (py + round(dy * self.scale)) / self.scale,
         )
     }
 
@@ -341,14 +341,55 @@ impl Canvas {
 /// number of pixels, and the camera is rounded the same way as the position:
 /// so the ship the camera follows is at the same screen pixel in every frame.
 fn screen_edge(at: f32, size_px: f32, scale: f32, cam_phys: f32, half: f32) -> f32 {
-    (at * scale).round() - cam_phys + half - (size_px / 2.0).floor()
+    round(at * scale) - cam_phys + half - floor(size_px / 2.0)
 }
 
 /// Where an interface piece from `at` to `at + len` game pixels lands at
 /// `scale`: its first screen pixel and how many it covers. One axis.
 fn ui_span(at: f32, len: f32, scale: f32) -> (f32, f32) {
-    let start = (at * scale).round();
-    (start, ((at + len) * scale).round() - start)
+    let start = round(at * scale);
+    (start, round((at + len) * scale) - start)
+}
+
+/// Below this size every `f32` is whole or has a fraction an integer
+/// conversion can take off exactly.
+const EXACT_BELOW: f32 = 8_388_608.0; // 2^23
+
+/// `x.round()`, bit for bit, without the call into the C library that a
+/// build for any x86-64 processor makes for it: such a processor has no
+/// rounding instruction, and every quad drawn passes through two to four of
+/// these. Below 2^23 the whole part comes from the integer conversion and the
+/// fraction it leaves is exact, so the half-way test is the true one; taking
+/// the sign of `x` last gives the same signed zero. Anything larger, and
+/// NaN, goes to `round` itself.
+#[inline]
+pub(super) fn round(x: f32) -> f32 {
+    if x.abs() < EXACT_BELOW {
+        let whole = (x as i32) as f32;
+        let fraction = x - whole;
+        let r = if fraction >= 0.5 {
+            whole + 1.0
+        } else if fraction <= -0.5 {
+            whole - 1.0
+        } else {
+            whole
+        };
+        r.copysign(x)
+    } else {
+        x.round()
+    }
+}
+
+/// `x.floor()`, bit for bit, the same way as [`round`].
+#[inline]
+pub(super) fn floor(x: f32) -> f32 {
+    if x.abs() < EXACT_BELOW {
+        let whole = (x as i32) as f32;
+        let r = if whole > x { whole - 1.0 } else { whole };
+        r.copysign(x)
+    } else {
+        x.floor()
+    }
 }
 
 /// Tiles drawn in the main tile pass (animated objects and fly-under tiles are drawn
@@ -701,6 +742,54 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`round`] and [`floor`] give exactly what `f32::round` and `f32::floor`
+    /// give, to the bit and the sign of zero: at every half and whole number
+    /// a screen can reach and the four values either side of each, and across
+    /// every magnitude in steps, past the size where they hand over to the
+    /// library and on to the infinities and NaN.
+    #[test]
+    fn rounding_in_code_matches_the_library_exactly() {
+        let check = |x: f32| {
+            assert_eq!(round(x).to_bits(), x.round().to_bits(), "round {x:e}");
+            assert_eq!(floor(x).to_bits(), x.floor().to_bits(), "floor {x:e}");
+        };
+        let mut n = 0u64;
+        for i in -40_000i32..=40_000 {
+            let at = i as f32 * 0.5;
+            let (mut below, mut above) = (at, at);
+            for _ in 0..5 {
+                check(below);
+                check(above);
+                below = below.next_down();
+                above = above.next_up();
+                n += 2;
+            }
+        }
+        let mut bits = 0u32;
+        while bits < 0x7F80_0000 {
+            let x = f32::from_bits(bits);
+            check(x);
+            check(-x);
+            bits += 1021;
+            n += 2;
+        }
+        for x in [
+            0.0,
+            -0.0,
+            8_388_607.5,
+            -8_388_607.5,
+            8_388_608.0,
+            -8_388_608.0,
+            8_388_609.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            check(x);
+        }
+        assert!(round(f32::NAN).is_nan() && floor(f32::NAN).is_nan());
+        assert!(n > 4_000_000);
+    }
 
     /// Every scale the settings offer, the middle ones among them.
     const SCALES: [f32; 7] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];

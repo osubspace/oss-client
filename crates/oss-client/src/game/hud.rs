@@ -8,7 +8,7 @@ use oss_sim::{Ship, TileMap, cap, ship::active, tile, toggle};
 use super::art::{Art, anim_frame};
 use super::lvz::ScreenRefs;
 use super::sandbox::Sandbox;
-use super::view::{Canvas, color};
+use super::view::{self, Canvas, color};
 use crate::gfx::{Region, Renderer, TextureId};
 
 /// Continuum's default `Radar:MapZoomFactor`.
@@ -749,7 +749,14 @@ fn draw_radar(s: &mut Sandbox, c: &Canvas, r: &mut Renderer) {
     let mut dot = |px: f32, py: f32, size: f32, rgba: [f32; 4]| {
         let (rx, ry) = ((to_radar(px) - min_x) / k, (to_radar(py) - min_y) / k);
         if rx >= 0.0 && ry >= 0.0 && rx < dim - 1.0 && ry < dim - 1.0 {
-            c.rect(r, x0 + rx.floor(), y0 + ry.floor(), size, size, rgba);
+            c.rect(
+                r,
+                x0 + view::floor(rx),
+                y0 + view::floor(ry),
+                size,
+                size,
+                rgba,
+            );
         }
     };
     for g in s.world.greens() {
