@@ -160,17 +160,16 @@ pub fn adopt_zone_entries(store: &dyn PasswordStore) -> Result<Adopted, StoreErr
         .filter(|e| zone_entry_name(e).is_none())
         .map(String::as_str)
         .collect();
-    let mut older: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    // Grouped by the name as the store keeps it now, so `Pilot@...` and
+    // `pilot@...` are one name, whose passwords must agree.
+    let mut older: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for e in &all {
-        if let Some(name) = zone_entry_name(e) {
-            older.entry(name).or_default().push(e);
+        if let Some(key) = zone_entry_name(e).and_then(account) {
+            older.entry(key).or_default().push(e);
         }
     }
     let mut done = Adopted::default();
-    for (name, entries) in older {
-        let Some(key) = account(name) else {
-            continue;
-        };
+    for (key, entries) in older {
         if !own.contains(key.as_str()) {
             match one_password(store, &entries) {
                 Err(()) => {
@@ -662,6 +661,24 @@ mod tests {
             "a second start finds only the ones that differ"
         );
         assert_eq!(kept(&s), want);
+    }
+
+    /// Older entries are one name however the name was written in them:
+    /// `Pilot`, ` pilot` and `pilot` holding different passwords differ, and
+    /// none is adopted; holding one, it is.
+    #[test]
+    fn older_entries_are_one_name_however_it_was_written() {
+        let s = store(&[
+            ("Pilot@a.example:1", "Invented1"),
+            ("pilot@b.example:2", "Invented2"),
+            ("Ace@a.example:1", "Invented3"),
+            (" ace@b.example:2", "Invented3"),
+        ]);
+        let done = adopt_zone_entries(&s).expect("adopted");
+        assert_eq!((done.adopted, done.differing), (1, 1));
+        assert_eq!(s.load("pilot").expect("read"), None);
+        assert_eq!(s.load("ace").expect("read").as_deref(), Some("Invented3"));
+        assert_eq!(s.load("Ace@a.example:1").expect("read"), None);
     }
 
     /// A store that will not be read adopts nothing and deletes nothing.
