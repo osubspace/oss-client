@@ -103,8 +103,8 @@ impl Sex {
 /// [`Session::send_registration`]: the questions SubSpace and Continuum ask.
 ///
 /// Only the e-mail is required, as Continuum requires only that; everything
-/// else may be left as not given. Text is trimmed as it is sent, and cut to
-/// the packet's field lengths. An age of 0 is "not given", and so is a sex of
+/// else may be left as not given. Text is trimmed as it is sent, in
+/// Windows-1252, and cut to fit the packet's fields with a NUL after it. An age of 0 is "not given", and so is a sex of
 /// `None`, which is sent as a 0 byte rather than as either letter, so the zone
 /// is not told an answer the player never gave. There is deliberately no field for the machine
 /// description the original clients added: nothing about the computer is sent.
@@ -129,6 +129,36 @@ pub struct RegistrationForm {
 impl fmt::Debug for RegistrationForm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RegistrationForm").finish_non_exhaustive()
+    }
+}
+
+/// The registration packet for `form`. Its text goes as the original clients
+/// send it: one Windows-1252 byte a character ([`windows_1252`]), each field at
+/// most its length less one, then NUL, so a zone reading it as a C string reads
+/// what was sent. A character Windows-1252 has no byte for goes as `?`, as
+/// Windows itself sends one it cannot convert.
+fn registration_packet(form: &RegistrationForm) -> Registration {
+    fn field<const N: usize>(text: &str) -> FixedStr<N> {
+        let bytes: Vec<u8> = text
+            .trim()
+            .chars()
+            .map(|c| windows_1252::byte(c).unwrap_or(b'?'))
+            .take_while(|&b| b != 0)
+            .take(N - 1)
+            .collect();
+        FixedStr::new(&bytes)
+    }
+    Registration {
+        real_name: field(&form.real_name),
+        email: field(&form.email),
+        city: field(&form.city),
+        state: field(&form.state),
+        sex: form.sex.map_or(0, Sex::byte),
+        age: form.age,
+        from_home: u8::from(form.from_home),
+        from_work: u8::from(form.from_work),
+        from_school: u8::from(form.from_school),
+        ..Default::default()
     }
 }
 
@@ -1189,18 +1219,7 @@ impl Session {
         if !std::mem::take(&mut self.awaiting_registration) {
             return false;
         }
-        let packet = Registration {
-            real_name: FixedStr::new(form.real_name.trim().as_bytes()),
-            email: FixedStr::new(form.email.trim().as_bytes()),
-            city: FixedStr::new(form.city.trim().as_bytes()),
-            state: FixedStr::new(form.state.trim().as_bytes()),
-            sex: form.sex.map_or(0, Sex::byte),
-            age: form.age,
-            from_home: u8::from(form.from_home),
-            from_work: u8::from(form.from_work),
-            from_school: u8::from(form.from_school),
-            ..Default::default()
-        };
+        let packet = registration_packet(form);
         self.send(&packet, true);
         self.go_arena();
         true
@@ -4273,6 +4292,34 @@ mod tests {
         assert_eq!(login.password.0[0], 0xA3, "one byte for the pound sign");
         assert!(login.password.0[1..31].iter().all(|&b| b == b'a'));
         assert_eq!(login.password.0[31], 0, "31 bytes, then NUL");
+    }
+
+    /// The registration form's text goes as the original client sends it: one
+    /// Windows-1252 byte a character, each field at most its length less one,
+    /// then NUL; a character with no byte goes as `?`.
+    #[test]
+    fn the_registration_form_goes_in_windows_1252_bounded() {
+        let form = RegistrationForm {
+            real_name: " Zo\u{eb} \u{dc}nvented ".into(),
+            email: "e".repeat(80),
+            city: "\u{430}b".into(),
+            state: "\u{20ac}".repeat(30),
+            age: 30,
+            from_home: true,
+            from_work: false,
+            from_school: false,
+            sex: None,
+        };
+        let p = super::registration_packet(&form);
+        assert_eq!(p.real_name.as_bytes(), b"Zo\xEB \xDCnvented");
+        assert_eq!(p.email.as_bytes(), &[b'e'; 63][..], "63 bytes");
+        assert_eq!(p.email.0[63], 0, "then NUL");
+        assert_eq!(p.city.as_bytes(), b"?b", "no byte: ?");
+        assert_eq!(p.state.as_bytes(), &[0x80; 23][..], "one byte a euro sign");
+        assert_eq!(p.state.0[23], 0, "then NUL");
+        let mut wire = Vec::new();
+        p.encode(&mut wire);
+        assert_eq!(wire.len(), Registration::LEN);
     }
 
     #[test]
