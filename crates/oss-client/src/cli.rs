@@ -38,7 +38,8 @@ Play online:
   --password <pw>           Password. Without it, the password saved for this
                             name and zone is used; with none saved, the start-up
                             screen opens filled in for you to type it. An empty
-                            password is refused: the client never sends one
+                            password is refused: the client never sends one.
+                            At most 31 characters, the most a login carries
   --arena <name>            Arena to enter (default: any public arena). A
                             number is that public arena, as ?go reads it
   --new-user                Accepted and ignored: when a zone offers to create
@@ -240,6 +241,15 @@ pub(crate) fn parse_args(
                         "--password cannot be empty: the client never sends an empty password"
                             .into(),
                     );
+                }
+                // Nor a longer one than a login carries: the zone would check
+                // only its first 31 characters, so the password typed would
+                // not be the one tried.
+                if pw.chars().count() > crate::game::login::MAX_PASSWORD {
+                    return Err(format!(
+                        "--password is longer than {} characters, the most a login can carry",
+                        crate::game::login::MAX_PASSWORD
+                    ));
                 }
                 password = Some(pw);
             }
@@ -767,6 +777,28 @@ mod tests {
             e.as_deref(),
             Some("--name: Player name cannot start with a symbol.")
         );
+    }
+
+    /// `--password` takes what a login carries, 31 characters, and refuses a
+    /// longer one rather than sending the zone only its start.
+    #[test]
+    fn a_password_longer_than_a_login_carries_is_refused() {
+        let max = crate::game::login::MAX_PASSWORD;
+        let fits = "p".repeat(max);
+        let o = parse(&format!("--server x:1 --name Bob --password {fits}"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&o.mode, app::Mode::Zone(z) if z.password == fits),
+            "straight in, with the whole password"
+        );
+        let long = "p".repeat(max + 1);
+        let e = parse(&format!("--server x:1 --name Bob --password {long}")).err();
+        assert_eq!(
+            e.as_deref(),
+            Some("--password is longer than 31 characters, the most a login can carry")
+        );
+        assert!(usage(&MechanismRegistry::builtin()).contains("At most 31 characters"));
     }
 
     /// A mechanism registered in one line is a word `--security` takes, and the

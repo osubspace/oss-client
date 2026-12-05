@@ -21,6 +21,10 @@ use oss_session::{
 use oss_sim::fixed::Rng;
 use oss_sim::{ShipInput, World};
 
+/// The most password characters a login carries, one byte each. The
+/// client's password box stops at the same length.
+const MAX_PASSWORD: usize = 31;
+
 /// The `--help` text for the mechanisms in `mechanisms`: the words `--security`
 /// accepts, and the order `auto` tries, are read from them.
 fn usage(mechanisms: &MechanismRegistry) -> String {
@@ -42,7 +46,8 @@ Usage: oss-bot --server <host:port> --password <pw> [options]
 Options:
   --server <host:port>   Zone to connect to (required)
   --name <name>          Login name (default oss-bot; numbered when --count > 1)
-  --password <pw>        Password (required: no login goes with an empty one)
+  --password <pw>        Password (required: no login goes with an empty one;
+                         at most 31 characters)
   --arena <name>         Arena to enter (default: any public arena)
   --ship <1-8|spec>      Ship to fly (default spec)
   --count <n>            Run n bots (default 1)
@@ -176,6 +181,14 @@ fn parse_args(
     // beginning with NUL is empty to a zone too.
     if o.password.is_empty() || o.password.starts_with('\0') {
         return Err("--password is required".into());
+    }
+    // Nor a longer one than a login carries: the zone would check only its
+    // first MAX_PASSWORD characters, so the password given would not be the
+    // one tried. The client's password box stops at the same length.
+    if o.password.chars().count() > MAX_PASSWORD {
+        return Err(format!(
+            "--password is longer than {MAX_PASSWORD} characters, the most a login can carry"
+        ));
     }
     // The client's name box stops at MAX_NAME, and a zone is never sent a
     // longer name. The numbered names are checked too: the number goes on the
@@ -816,6 +829,24 @@ mod tests {
         assert_eq!(empty.err().as_deref(), Some("--password is required"));
         assert!(parse("--server x:1 --password pw").unwrap().is_some());
         assert!(USAGE.contains("--password <pw>        Password (required"));
+    }
+
+    /// A password longer than a login carries is a command-line error too,
+    /// rather than one the zone would check only the start of.
+    #[test]
+    fn a_password_longer_than_a_login_carries_is_refused() {
+        let fits = "p".repeat(MAX_PASSWORD);
+        let o = parse(&format!("--server x:1 --password {fits}"))
+            .unwrap()
+            .expect("options");
+        assert_eq!(o.password, fits);
+        let long = "p".repeat(MAX_PASSWORD + 1);
+        let e = parse(&format!("--server x:1 --password {long}")).err();
+        assert_eq!(
+            e.as_deref(),
+            Some("--password is longer than 31 characters, the most a login can carry")
+        );
+        assert!(USAGE.contains("at most 31 characters"));
     }
 
     #[test]
