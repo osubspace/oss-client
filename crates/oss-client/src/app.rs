@@ -239,10 +239,11 @@ pub struct Options {
     /// the lead's own settings, twice over, leaving the next ordinary start
     /// with a local directory and no zone list.
     pub saved: crate::config::Config,
-    /// `--server` with no `--password`: the start-up screen opens filled in and
-    /// plays by itself once the password store has looked up the password saved
-    /// for that name, or waits for one to be typed when there is none.
-    pub form_plays_itself: bool,
+    /// `--server` with no `--password`: the start-up screen opens filled in as
+    /// the command line asked, with the password saved for that name in the
+    /// box when there is one, and waits for Enter or Play like any start.
+    /// Nothing is sent before a key is pressed.
+    pub form_from_command_line: bool,
     /// `--bench`: time the game's frames with no window, then exit.
     pub bench: Option<crate::bench::Bench>,
 }
@@ -279,9 +280,6 @@ struct LoginScreen {
     /// list then, and its zone's address. A click finds its zone here, not by
     /// the row's index in the list now, which pings may have re-sorted since.
     drawn_zones: Vec<(usize, String)>,
-    /// The held Play was the command line's rather than the player's: the
-    /// form is not saved as the player's last choice when it goes through.
-    held_for_command_line: bool,
     /// Enter held back for a moment after the form appears.
     guard: EnterGuard,
 }
@@ -518,7 +516,6 @@ impl App {
             spots: Spots::default(),
             recall,
             hold: None,
-            held_for_command_line: false,
             drawn_zones: Vec::new(),
             guard: EnterGuard::new(std::time::Instant::now(), enter_held(&self.input)),
         }));
@@ -648,20 +645,14 @@ impl ApplicationHandler for App {
                 if self.options.open_zones {
                     login.focus_zones();
                 }
-                // A zone named on the command line with no password: play as
-                // soon as the saved one is found, and wait for one to be typed
-                // when there is none. The form carries what the command line
-                // sent, as straight in, and nothing left over from the last
-                // time the form was used.
-                let hold = self.options.form_plays_itself.then(|| {
+                // A zone named on the command line with no password: the form
+                // carries what the command line sent, as straight in, and
+                // nothing left over from the last time the form was used. The
+                // store fills the box as on any start, and nothing goes until
+                // the player presses Enter or clicks Play.
+                if self.options.form_from_command_line {
                     login.as_command_line(z);
-                    crate::game::remember::Hold::new(
-                        std::time::Instant::now(),
-                        crate::game::remember::IfNone::Stay,
-                        login.place(),
-                    )
-                });
-                let held_for_command_line = hold.is_some();
+                }
                 Screen::Login(Box::new(LoginScreen {
                     login,
                     art,
@@ -669,8 +660,7 @@ impl ApplicationHandler for App {
                     browser: crate::game::zones::ZoneBrowser::open(&self.options.directories),
                     spots: Spots::default(),
                     recall: Default::default(),
-                    hold,
-                    held_for_command_line,
+                    hold: None,
                     drawn_zones: Vec::new(),
                     guard: EnterGuard::new(std::time::Instant::now(), enter_held(&self.input)),
                 }))
@@ -962,13 +952,12 @@ impl App {
             } else {
                 None
             };
-            let (choice, from_command_line) = form_frame(
+            let choice = form_frame(
                 FormParts {
                     login: &mut ls.login,
                     recall: &mut ls.recall,
                     browser: &mut ls.browser,
                     hold: &mut ls.hold,
-                    held_for_command_line: &mut ls.held_for_command_line,
                     guard: &mut ls.guard,
                 },
                 &self.vault,
@@ -1018,11 +1007,9 @@ impl App {
                 }
                 Some(Choice::Connect(mut opts)) => {
                     apply_settings(&self.options, &mut opts);
-                    // The command line is for this run: what it named is not
-                    // kept as the player's last zone and name.
-                    if let Some(path) = &self.options.login_file
-                        && !from_command_line
-                    {
+                    // Every Play is the player's: the form is kept as their
+                    // last choice, a form the command line filled in included.
+                    if let Some(path) = &self.options.login_file {
                         ls.login.save(path);
                     }
                     let size = run.window.inner_size();
@@ -1165,7 +1152,6 @@ impl App {
                             spots: Spots::default(),
                             recall,
                             hold: None,
-                            held_for_command_line: false,
                             drawn_zones: Vec::new(),
                             guard: EnterGuard::new(
                                 std::time::Instant::now(),
@@ -1987,7 +1973,6 @@ struct FormParts<'a> {
     recall: &'a mut remember::Recall,
     browser: &'a mut crate::game::zones::ZoneBrowser,
     hold: &'a mut Option<remember::Hold>,
-    held_for_command_line: &'a mut bool,
     guard: &'a mut EnterGuard,
 }
 
@@ -2009,20 +1994,16 @@ struct FormInput<'a> {
 /// One frame of the start-up screen, in the order it must happen: the
 /// password store's side, the zone list's keys, the click, the form's keys,
 /// then everything that stands between a Play and the zone. Says what the
-/// player chose, and whether a Play that went ahead was the command line's.
+/// player chose. A Play waits for the saved password only when the player
+/// pressed Enter or clicked Play for it: nothing else makes one.
 ///
 /// A function of its own so that tests drive the real order, not a copy of it.
-fn form_frame(
-    f: FormParts<'_>,
-    vault: &remember::Vault,
-    input: FormInput<'_>,
-) -> (Option<Choice>, bool) {
+fn form_frame(f: FormParts<'_>, vault: &remember::Vault, input: FormInput<'_>) -> Option<Choice> {
     let FormParts {
         login,
         recall,
         browser,
         hold,
-        held_for_command_line,
         guard,
     } = f;
     let FormInput {
@@ -2140,7 +2121,6 @@ fn form_frame(
     // not a next key, or a held Enter would cancel its own Play.
     if hold.is_some() && remember::Hold::interrupted(clicked, strokes) {
         *hold = None;
-        *held_for_command_line = false;
         login.error = None;
     }
     // A Play waiting for the saved password, made for one name and zone,
@@ -2156,7 +2136,6 @@ fn form_frame(
     {
         log::info!("the name or zone changed while Play waited: Play is dropped");
         *hold = None;
-        *held_for_command_line = false;
         login.error = None;
     }
     // A password filled in for one zone never goes to another: the zone
@@ -2169,57 +2148,21 @@ fn form_frame(
     // looking up a saved password for this name: wait for it.
     if matches!(choice, Some(Choice::Connect(_))) && remember::Hold::needed(login, recall, vault) {
         log::info!("Play waits for the password store to look up a saved password");
-        *hold = Some(remember::Hold::new(
-            now,
-            remember::IfNone::Play,
-            login.place(),
-        ));
-        *held_for_command_line = false;
+        *hold = Some(remember::Hold::new(now, login.place()));
         login.error = Some("Looking for a saved password...".into());
         choice = None;
     }
-    let mut from_command_line = false;
     let mut waited = false;
     if choice.is_none()
         && let Some(waiting) = hold.clone()
+        && waiting.verdict(login, recall, vault, now) == remember::Verdict::Play
     {
-        match waiting.verdict(login, recall, vault, now) {
-            remember::Verdict::Wait => {}
-            // The command line's Play does not send a saved password cut to
-            // fit the box by itself: the form has just said so, and the
-            // player decides. Enter sends it.
-            remember::Verdict::Play
-                if waiting.if_none == remember::IfNone::Stay && login.cut_in_box =>
-            {
-                log::info!("the saved password was cut to fit the box: waiting for Enter");
-                *hold = None;
-                *held_for_command_line = false;
-                login.focus_on(crate::game::login::Field::Password);
-            }
-            remember::Verdict::Play => {
-                waited = true;
-                *hold = None;
-                from_command_line = std::mem::take(held_for_command_line);
-                // As for a Play pressed this frame: a password filled in for
-                // another name or zone leaves the box before anything goes.
-                recall.follow(login);
-                choice = login.play();
-            }
-            remember::Verdict::Stay => {
-                *hold = None;
-                *held_for_command_line = false;
-                // A missing name or a zone with no port says so, as
-                // Play would; otherwise the password box is waiting.
-                if login.play().is_some() {
-                    log::info!(
-                        "no password saved for this name: waiting for one to be \
-                         typed"
-                    );
-                    login.focus_on(crate::game::login::Field::Password);
-                    login.error = Some("Type the zone's password, then press Enter".into());
-                }
-            }
-        }
+        waited = true;
+        *hold = None;
+        // As for a Play pressed this frame: a password filled in for
+        // another name or zone leaves the box before anything goes.
+        recall.follow(login);
+        choice = login.play();
     }
     // The client never sends an empty password: a zone counts one as a wrong
     // try towards its lock-out, and an account with a saved password has a
@@ -2239,7 +2182,6 @@ fn form_frame(
         });
         login.focus_on(crate::game::login::Field::Password);
         choice = None;
-        from_command_line = false;
     }
     // Where the password about to go came from -- never the password, nor
     // its length -- so a log of refusals says which password each one was.
@@ -2251,7 +2193,7 @@ fn form_frame(
     // this screen would not run again -- and before the store can next be
     // asked, so a lookup can never be queued ahead of the delete.
     hand_deletes_to_the_store(login, Some(recall), vault);
-    (choice, from_command_line)
+    choice
 }
 
 /// Hands the store any delete the form has asked for -- an untick, or a
@@ -2936,7 +2878,6 @@ mod saved_password_on_the_form {
         recall: Recall,
         browser: crate::game::zones::ZoneBrowser,
         hold: Option<remember::Hold>,
-        held: bool,
         /// The zone rows as the last frame drew them; `None` draws the list
         /// as it is now, every frame.
         drawn: Option<Vec<(usize, String)>>,
@@ -2959,7 +2900,6 @@ mod saved_password_on_the_form {
                 recall: Recall::default(),
                 browser,
                 hold: None,
-                held: false,
                 drawn: None,
                 vault: Vault::ready(store),
                 now: Instant::now(),
@@ -2993,13 +2933,12 @@ mod saved_password_on_the_form {
                     .map(|(i, z)| (i, z.address.clone()))
                     .collect()
             });
-            let (choice, _) = form_frame(
+            form_frame(
                 FormParts {
                     login: &mut self.login,
                     recall: &mut self.recall,
                     browser: &mut self.browser,
                     hold: &mut self.hold,
-                    held_for_command_line: &mut self.held,
                     guard: &mut self.guard,
                 },
                 &self.vault,
@@ -3012,8 +2951,7 @@ mod saved_password_on_the_form {
                     enter_held: false,
                     now: self.now,
                 },
-            );
-            choice
+            )
         }
 
         /// Frames with no keys, each with a moment for the store's thread.
@@ -3828,48 +3766,55 @@ mod saved_password_on_the_form {
         assert_eq!(l.password, "y".repeat(31), "the command line's, cut too");
     }
 
-    /// A zone and name on the command line with no password play by
-    /// themselves once the saved password is found -- but not a saved
-    /// password cut to fit the box: the form waits, says why, and the player
-    /// decides. Enter then sends it.
+    /// The form a zone and name on the command line open with no password, as
+    /// `App` lays it out, its Enter held back for a moment as `App` does.
+    fn command_line_form(store: Arc<dyn PasswordStore>) -> Form {
+        let mut f = Form::new(store);
+        let z = ServerOptions {
+            server: A.into(),
+            name: "Pilot".into(),
+            ..Login::default().into_base()
+        };
+        f.login.as_command_line(&z);
+        f.guard = EnterGuard::new(f.now, false);
+        f
+    }
+
+    /// A zone and name on the command line with no password never log in by
+    /// themselves: the saved password fills the box, and nothing goes until
+    /// Enter -- a saved password that fits, one cut to fit the box, and none
+    /// at all, for which Enter asks for one.
     #[test]
-    fn the_command_line_does_not_play_a_cut_saved_password_by_itself() {
+    fn a_zone_named_with_no_password_fills_the_box_and_waits_for_enter() {
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&account("Pilot").expect("a name"), SAVED)
+            .expect("saved");
+        let mut f = command_line_form(mem);
+        f.wait_frames(300);
+        assert_eq!(f.login.password, SAVED, "filled in");
+        assert!(f.hold.is_none(), "and nothing waiting to go");
+        assert_eq!(
+            f.play(&[enter()]),
+            (A.into(), SAVED.into()),
+            "Enter sends it"
+        );
+
         let mem = Arc::new(MemoryStore::default());
         mem.save(&account("Pilot").expect("a name"), &"x".repeat(40))
             .expect("saved");
-        let mut f = Form::new(mem.clone());
-        f.login.focus_on(Field::Name);
-        f.hold = Some(remember::Hold::new(
-            f.now,
-            remember::IfNone::Stay,
-            f.login.place(),
-        ));
-        f.held = true;
-        f.wait_frames(60);
-        assert!(f.hold.is_none(), "answered");
-        assert!(!f.held);
-        assert_eq!(f.login.password, "x".repeat(31), "filled, not sent");
-        assert_eq!(f.login.focused(), Field::Password);
-        let said = f.login.error.clone().unwrap_or_default();
-        assert!(said.contains("longer"), "and says why: {said:?}");
+        let mut f = command_line_form(mem);
+        f.wait_frames(300);
+        assert_eq!(f.login.password, "x".repeat(31), "filled, cut to fit");
         assert_eq!(f.play(&[enter()]), (A.into(), "x".repeat(31)));
 
-        // The control: a saved password that fits plays by itself.
-        let (mut f, _) = Form::with_saved();
-        f.hold = Some(remember::Hold::new(
-            f.now,
-            remember::IfNone::Stay,
-            f.login.place(),
-        ));
-        f.held = true;
-        let mut sent = None;
-        for _ in 0..300 {
-            if let Some(Choice::Connect(o)) = f.frame_and_wait(&[]) {
-                sent = Some(o.password);
-                break;
-            }
-        }
-        assert_eq!(sent.as_deref(), Some(SAVED));
+        let mut f = command_line_form(Arc::new(MemoryStore::default()));
+        f.wait_frames(300);
+        assert!(f.login.password.is_empty(), "nothing saved, nothing filled");
+        assert_eq!(f.login.focused(), Field::Password, "the box waits");
+        assert!(f.frame(&[enter()]).is_none(), "Enter on it sends nothing");
+        assert_eq!(f.login.error.as_deref(), Some("Enter your password"));
+        f.type_text("typed");
+        assert_eq!(f.play(&[enter()]), (A.into(), "typed".into()));
     }
 
     /// A password typed before the store had filled the box, the same as the
@@ -5363,26 +5308,6 @@ mod saved_password_on_the_form {
         gated.open();
         f.wait_frames(60);
         assert_eq!(f.login.password, "x", "typed, and not sent");
-    }
-
-    /// The command line's Play with no password, and nothing saved: the form
-    /// stays, the cursor goes to the password box, and nothing is sent.
-    #[test]
-    fn the_command_lines_play_stays_when_nothing_is_saved() {
-        let mem = Arc::new(MemoryStore::default());
-        let mut f = Form::new(mem.clone());
-        f.login.focus_on(Field::Name);
-        f.hold = Some(remember::Hold::new(
-            f.now,
-            remember::IfNone::Stay,
-            f.login.place(),
-        ));
-        f.held = true;
-        f.wait_frames(60);
-        assert!(f.hold.is_none(), "answered");
-        assert!(!f.held);
-        assert_eq!(f.login.focused(), Field::Password);
-        assert!(f.login.password.is_empty(), "nothing sent, nothing filled");
     }
 
     /// The saved password in the box, Remember ticked, and the player clears

@@ -35,11 +35,11 @@ Usage: oss-client [options]                (login screen)
 Play online:
   --server <host:port>      Zone to join
   --name <name>             Player name (default: from the settings file)
-  --password <pw>           Password. Without it, the password saved for this
-                            name is used, at whichever zone it was saved; with
-                            none saved, the start-up screen opens filled in for
-                            you to type it. An empty password is refused:
-                            the client never sends one.
+  --password <pw>           Password. Without it, the start-up screen opens
+                            filled in, with the password saved for this name in
+                            the box (whichever zone it was saved at), and waits
+                            for Enter; with none saved, you type it. An empty
+                            password is refused: the client never sends one.
                             At most 31 characters, the most a login carries
   --arena <name>            Arena to enter (default: any public arena). A
                             number is that public arena, as ?go reads it
@@ -514,11 +514,11 @@ pub(crate) fn parse_args(
             player_name: None,
             login_file: None,
             saved: Default::default(),
-            form_plays_itself: false,
+            form_from_command_line: false,
             bench,
         }));
     }
-    let mut form_plays_itself = false;
+    let mut form_from_command_line = false;
     let mode = match (sandbox, server) {
         (true, Some(_)) => return Err("use either --sandbox or --server, not both".into()),
         (true, None) => {
@@ -551,16 +551,15 @@ pub(crate) fn parse_args(
                 new_user,
             });
             // A zone named with no password goes by way of the start-up screen,
-            // filled in, which plays by itself once the password store has
-            // looked up the one saved for that name -- and stays put
-            // for it to be typed when there is none. Straight in, it sent an
-            // empty password unasked: a refusal at best, and a wrong try towards
-            // the zone's lock-out at worst. An empty `--password ""` is refused
-            // above.
+            // filled in, with the password saved for that name in the box when
+            // there is one, and waits for Enter as any start does: nothing is
+            // sent unasked. Straight in, it sent an empty password unasked: a
+            // refusal at best, and a wrong try towards the zone's lock-out at
+            // worst. An empty `--password ""` is refused above.
             if opts.server.is_empty() {
                 app::Mode::Login(opts)
             } else if password.is_none() {
-                form_plays_itself = true;
+                form_from_command_line = true;
                 app::Mode::Login(opts)
             } else {
                 app::Mode::Zone(opts)
@@ -603,7 +602,7 @@ pub(crate) fn parse_args(
         player_name: None,
         login_file: None,
         saved: Default::default(),
-        form_plays_itself,
+        form_from_command_line,
         bench,
     }))
 }
@@ -715,14 +714,14 @@ fn finish_options(opts: &mut app::Options, cfg: config::Config) -> Result<(), St
     }
     // The same for a zone named with no password, which goes by way of the
     // form: the settings file's name, as straight in, and with no name
-    // anywhere the form asks for one rather than playing by itself.
-    if opts.form_plays_itself
+    // anywhere the form asks for one and is not laid out as the command line's.
+    if opts.form_from_command_line
         && let app::Mode::Login(z) = &mut opts.mode
         && z.name.is_empty()
     {
         match opts.player_name.clone() {
             Some(name) => z.name = name,
-            None => opts.form_plays_itself = false,
+            None => opts.form_from_command_line = false,
         }
     }
     Ok(())
@@ -1030,7 +1029,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(&o.mode, app::Mode::Zone(z) if z.name == "Bob" && z.ship == 3));
-        assert!(!o.form_plays_itself);
+        assert!(!o.form_from_command_line);
         let mut o = parse("--server x:1").unwrap().unwrap();
         finish_options(&mut o, config::Config::default()).unwrap();
         assert!(
@@ -1060,9 +1059,9 @@ mod tests {
 
     /// A zone named with no password went straight in and sent an empty one,
     /// unasked: a refusal, and a wrong try towards the zone's lock-out. Now it
-    /// goes by way of the start-up screen, filled in, which plays by itself
-    /// once the saved password is found. `--password ""` is refused: a zone
-    /// that checks no password is given a throwaway one, such as `x`.
+    /// goes by way of the start-up screen, filled in, which waits for Enter.
+    /// `--password ""` is refused: a zone that checks no password is given a
+    /// throwaway one, such as `x`.
     #[test]
     fn a_zone_with_no_password_goes_by_way_of_the_form() {
         let mut o = parse("--server x:1 --name Bob --ship 2").unwrap().unwrap();
@@ -1071,14 +1070,17 @@ mod tests {
             matches!(&o.mode, app::Mode::Login(z) if z.server == "x:1" && z.name == "Bob" && z.ship == 1),
             "the form, filled in with what the command line named"
         );
-        assert!(o.form_plays_itself, "and it plays by itself");
+        assert!(
+            o.form_from_command_line,
+            "laid out as the command line asked"
+        );
 
         let mut o = parse("--server x:1 --name Bob --password pw")
             .unwrap()
             .unwrap();
         finish_options(&mut o, config::Config::default()).unwrap();
         assert!(matches!(&o.mode, app::Mode::Zone(z) if z.password == "pw"));
-        assert!(!o.form_plays_itself);
+        assert!(!o.form_from_command_line);
 
         let refused = parse_args(
             ["--server", "x:1", "--name", "Bob", "--password", ""]
@@ -1089,10 +1091,13 @@ mod tests {
         assert!(refused.is_err(), "an empty password is refused, never sent");
 
         let o = parse("").unwrap().unwrap();
-        assert!(!o.form_plays_itself, "no zone named: the form, as ever");
+        assert!(
+            !o.form_from_command_line,
+            "no zone named: the form, as ever"
+        );
 
         // No --name: the settings file's, as straight in; with none there
-        // either, the form asks for one and does not play by itself.
+        // either, the form asks for one.
         let cfg = config::Config {
             name: Some("Ace".into()),
             ..Default::default()
@@ -1100,9 +1105,9 @@ mod tests {
         let mut o = parse("--server x:1").unwrap().unwrap();
         finish_options(&mut o, cfg).unwrap();
         assert!(matches!(&o.mode, app::Mode::Login(z) if z.name == "Ace"));
-        assert!(o.form_plays_itself);
+        assert!(o.form_from_command_line);
         let mut o = parse("--server x:1").unwrap().unwrap();
         finish_options(&mut o, config::Config::default()).unwrap();
-        assert!(!o.form_plays_itself, "no name anywhere: ask for one");
+        assert!(!o.form_from_command_line, "no name anywhere: ask for one");
     }
 }

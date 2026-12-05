@@ -28,8 +28,8 @@ The client is built not to add wrong tries of its own:
 ## When a password is sent
 
 A password is sent when you press **Enter** or click **Play** on the start-up screen, when a
-`--server` start goes straight in or plays the form by itself (below), and when you answer
-yes to creating a new name. It goes to the zone you picked, and to a server that zone sends
+`--server` start with `--password` goes straight in (below), and when you answer yes to
+creating a new name. Nothing else sends one. It goes to the zone you picked, and to a server that zone sends
 the connection on to.
 
 - **Typed in the box**: what you typed is sent.
@@ -39,9 +39,10 @@ the connection on to.
   second or so, rather than sending nothing. If it cannot be read, the form says so and waits
   for you to type it.
 - **On the command line**: `--server` with `--password` goes straight in with that password.
-  `--server` with no `--password` uses the saved password for that name, if there is one,
-  and plays by itself once it is found, whichever zone it was saved at. With none saved, the
-  start-up screen opens filled in and waits for you to type the password.
+  `--server` with no `--password` opens the start-up screen filled in as the command line
+  asked, with the password saved for that name in the box if there is one, whichever zone it
+  was saved at. It waits for you to press Enter or click Play, as any start does: nothing is
+  sent before you do. With none saved, you type the password.
 
 **The saved password goes to any zone you press Play at**, including one you have never
 visited and one where you have never used it: that zone receives it. Under older versions,

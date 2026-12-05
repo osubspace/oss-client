@@ -749,19 +749,8 @@ fn account_of(login: &Login) -> Option<String> {
 /// is there, plus the pause before a lookup and the lookup itself.
 pub const HOLD_LIMIT: Duration = Duration::from_secs(8);
 
-/// What to do with a Play once the store has said there is no saved password.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IfNone {
-    /// Go ahead with the form as it is, as the player pressed Play themself.
-    /// An empty box is then refused by the form, which never sends one.
-    Play,
-    /// Stay on the form with the password box waiting. Nobody pressed anything:
-    /// the command line named a zone and no password, and sending an empty one
-    /// unasked is a wrong try that can count towards a zone's lock-out.
-    Stay,
-}
-
-/// A Play held back until the saved password has been looked up.
+/// A Play the player pressed, held back until the saved password has been
+/// looked up. Nothing else makes one: no Play goes without a key or a click.
 ///
 /// Without it, Play pressed in the moment between the form appearing and the
 /// store answering -- the store is asked off the drawing thread, after the name
@@ -770,19 +759,19 @@ pub enum IfNone {
 #[derive(Debug, Clone)]
 pub struct Hold {
     pub until: Instant,
-    pub if_none: IfNone,
     /// The name and zone the Play was made for ([`Login::place`]). A Play
     /// waiting for the saved password does not go to another zone or name:
     /// if they change, the Play is dropped and the player presses it again.
     pub account: Option<String>,
 }
 
-/// What a held Play does this frame.
+/// What a held Play does this frame. Once the store has answered, or has
+/// been waited for long enough, it goes ahead with the form as it is: an
+/// empty box is then refused by the form, which never sends one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Wait,
     Play,
-    Stay,
 }
 
 impl Hold {
@@ -801,10 +790,9 @@ impl Hold {
             })
     }
 
-    pub fn new(now: Instant, if_none: IfNone, account: Option<String>) -> Self {
+    pub fn new(now: Instant, account: Option<String>) -> Self {
         Self {
             until: now + HOLD_LIMIT,
-            if_none,
             account,
         }
     }
@@ -821,23 +809,19 @@ impl Hold {
 
     /// Decides, from the store and the form as they are now.
     pub fn verdict(&self, login: &Login, recall: &Recall, vault: &Vault, now: Instant) -> Verdict {
-        let none = match self.if_none {
-            IfNone::Play => Verdict::Play,
-            IfNone::Stay => Verdict::Stay,
-        };
         // A password in the box, recalled or typed, is what Play wanted.
         if !login.password.is_empty() {
             return Verdict::Play;
         }
         // Nothing to look up, or nowhere to look it up: there is no saved one.
         if account_of(login).is_none() || matches!(vault, Vault::None) {
-            return none;
+            return Verdict::Play;
         }
         match recall.answer_for(login) {
-            Some(_) => none,
+            Some(_) => Verdict::Play,
             None if now >= self.until => {
                 log::info!("the password store did not answer in time");
-                none
+                Verdict::Play
             }
             None => Verdict::Wait,
         }
@@ -999,11 +983,8 @@ mod tests {
             Hold::needed(&l, &recall, &vault),
             "Play with an empty box before the store has answered is held"
         );
-        for if_none in [IfNone::Play, IfNone::Stay] {
-            let hold = Hold::new(start, if_none, None);
-            assert_eq!(hold.verdict(&l, &recall, &vault, start), Verdict::Wait);
-        }
-        let hold = Hold::new(start, IfNone::Stay, None);
+        let hold = Hold::new(start, None);
+        assert_eq!(hold.verdict(&l, &recall, &vault, start), Verdict::Wait);
         tick_until(&mut recall, &mut l, &store, |l| !l.password.is_empty());
         assert_eq!(hold.verdict(&l, &recall, &vault, start), Verdict::Play);
         assert_eq!(l.password, SECRET, "and plays with the saved password");
@@ -1011,9 +992,9 @@ mod tests {
     }
 
     /// Nothing saved: a Play the player pressed goes ahead with the box as it
-    /// is, and the command line's waits on the form for a password to be typed.
+    /// is, which the form then refuses as empty.
     #[test]
-    fn with_nothing_saved_the_player_plays_and_the_command_line_stays() {
+    fn with_nothing_saved_the_player_plays() {
         let mem = Arc::new(MemoryStore::default());
         let store: Arc<dyn PasswordStore> = mem.clone();
         let vault = Vault::Ready(Arc::clone(&store));
@@ -1035,14 +1016,11 @@ mod tests {
             !Hold::needed(&l, &recall, &vault),
             "nothing left to wait for"
         );
-        let play = Hold::new(start, IfNone::Play, None);
-        let stay = Hold::new(start, IfNone::Stay, None);
+        let play = Hold::new(start, None);
         assert_eq!(play.verdict(&l, &recall, &vault, start), Verdict::Play);
-        assert_eq!(stay.verdict(&l, &recall, &vault, start), Verdict::Stay);
     }
 
-    /// No store on this machine: nothing is held, and the command line's Play
-    /// stays on the form rather than sending an empty password.
+    /// No store on this machine: nothing is held.
     #[test]
     fn with_no_store_nothing_is_held() {
         let l = form(false);
@@ -1050,11 +1028,7 @@ mod tests {
         let now = Instant::now();
         assert!(!Hold::needed(&l, &recall, &Vault::None));
         assert_eq!(
-            Hold::new(now, IfNone::Stay, None).verdict(&l, &recall, &Vault::None, now),
-            Verdict::Stay
-        );
-        assert_eq!(
-            Hold::new(now, IfNone::Play, None).verdict(&l, &recall, &Vault::None, now),
+            Hold::new(now, None).verdict(&l, &recall, &Vault::None, now),
             Verdict::Play
         );
     }
@@ -1068,7 +1042,7 @@ mod tests {
         let recall = Recall::default();
         let start = Instant::now();
         assert!(Hold::needed(&l, &recall, &vault));
-        let hold = Hold::new(start, IfNone::Play, None);
+        let hold = Hold::new(start, None);
         assert_eq!(hold.verdict(&l, &recall, &vault, start), Verdict::Wait);
         assert_eq!(
             hold.verdict(&l, &recall, &vault, start + HOLD_LIMIT),

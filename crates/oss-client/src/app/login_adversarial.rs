@@ -30,8 +30,8 @@
 //!
 //! The invariants, checked after every step:
 //!
-//! * **I1** nothing is sent unless the player pressed Enter or Play for it (or
-//!   the command line named a zone, which is the one exception);
+//! * **I1** nothing is sent unless the player pressed Enter or Play for it, on
+//!   a form the command line opened with no password as on any other;
 //! * **I2** what is sent is exactly the password in the box: never a saved
 //!   one after the player cleared or edited the box, never another name's or
 //!   zone's, never empty, NUL-led, nothing but spaces, or longer than a login
@@ -79,7 +79,7 @@
 
 use super::*;
 use crate::game::login::Field;
-use crate::game::remember::{Hold, IfNone, Recall, Vault};
+use crate::game::remember::{Hold, Recall, Vault};
 use oss_credstore::{MemoryStore, PasswordStore, StoreError};
 use oss_session::directory::ZoneInfo;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -425,8 +425,8 @@ enum VaultAt {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Start {
     Plain(VaultAt),
-    /// `--server zone --name a`, no password: the form plays by itself once
-    /// the saved password is found.
+    /// `--server zone --name a`, no password: the form, filled in as the
+    /// command line asked, waiting for Enter or Play.
     CommandLine(VaultAt, usize, &'static str),
     /// `--server zone --name a --password x`: straight in, no form.
     Straight(usize, &'static str),
@@ -607,7 +607,6 @@ enum Kind {
 #[derive(Clone, Debug)]
 struct Pending {
     acct: Option<String>,
-    command_line: bool,
 }
 
 /// A password a zone refused as wrong.
@@ -1118,7 +1117,8 @@ struct Stats {
     plays: u64,
     connects: u64,
     held_plays_sent: u64,
-    /// Of those, the command line's own Play.
+    /// Logins from a form the command line filled in with no password, each
+    /// after an Enter or a click on Play.
     command_line_plays: u64,
     fills: u64,
     refused_wrong: u64,
@@ -1158,7 +1158,8 @@ struct World {
     recall: Recall,
     browser: crate::game::zones::ZoneBrowser,
     hold: Option<Hold>,
-    held_for_command_line: bool,
+    /// The form on screen is the one a command line with no password opened.
+    command_line_form: bool,
     guard: EnterGuard,
     vault: Vault,
     vault_answer: Option<mpsc::Sender<Option<Arc<dyn PasswordStore>>>>,
@@ -1235,7 +1236,7 @@ impl World {
             recall: Recall::default(),
             browser,
             hold: None,
-            held_for_command_line: false,
+            command_line_form: false,
             guard: EnterGuard::default(),
             vault: Vault::None,
             vault_answer: None,
@@ -1308,7 +1309,7 @@ impl World {
         self.enter_down = false;
         self.recall = Recall::default();
         self.hold = None;
-        self.held_for_command_line = false;
+        self.command_line_form = false;
         self.browser.selected = 0;
         self.drawn.clear();
         self.guard = EnterGuard::new(self.now, false);
@@ -1334,9 +1335,10 @@ impl World {
                 z.name = name.into();
                 let z = Box::new(z);
                 self.login = Login::load(Some(&self.file), None, z.clone());
+                // As `App` lays it out: no Play is made for it, and nothing
+                // goes until the player presses Enter or clicks Play.
                 self.login.as_command_line(&z);
-                self.hold = Some(Hold::new(self.now, IfNone::Stay, self.login.place()));
-                self.held_for_command_line = true;
+                self.command_line_form = true;
                 self.scr = Scr::Form;
             }
             Start::Straight(zone, name) => {
@@ -1349,12 +1351,6 @@ impl World {
             }
         }
         self.sync_model_to_form();
-        if matches!(start, Start::CommandLine(..)) {
-            self.m.pending = Some(Pending {
-                acct: self.m.acct(),
-                command_line: true,
-            });
-        }
     }
 
     /// A new form has been read from the file: the model takes what it shows.
@@ -1639,13 +1635,12 @@ impl World {
             Some(Click::Sandbox) => Some(Spot::Sandbox),
             Some(Click::Nothing) | None => None,
         };
-        let (choice, from_command_line) = form_frame(
+        let choice = form_frame(
             FormParts {
                 login: &mut self.login,
                 recall: &mut self.recall,
                 browser: &mut self.browser,
                 hold: &mut self.hold,
-                held_for_command_line: &mut self.held_for_command_line,
                 guard: &mut self.guard,
             },
             &self.vault,
@@ -1751,21 +1746,18 @@ impl World {
                 let waited = !asked;
                 if waited {
                     match &self.m.pending {
-                        Some(p) => {
+                        Some(_) => {
                             if !matches!(self.m.kind, Kind::Saved { .. }) {
                                 return viol(
                                     "I1",
                                     format!(
                                         "a Play that was waiting for the saved password went with \
-                                         something else in the box ({:?}); command line: {}",
-                                        self.m.kind, p.command_line
+                                         something else in the box ({:?})",
+                                        self.m.kind
                                     ),
                                 );
                             }
                             self.stats.held_plays_sent += 1;
-                            if p.command_line {
-                                self.stats.command_line_plays += 1;
-                            }
                         }
                         None => {
                             return viol(
@@ -1785,10 +1777,11 @@ impl World {
                 self.m.follow();
                 self.check_sent(&o)?;
                 self.m.pending = None;
-                // As `App` has it: the form is kept as the last choice.
-                if !from_command_line {
-                    self.login.save(&self.file);
+                if self.command_line_form {
+                    self.stats.command_line_plays += 1;
                 }
+                // As `App` has it: the form is kept as the last choice.
+                self.login.save(&self.file);
                 self.connect(*o, no_socket);
             }
             _ => {
@@ -1813,7 +1806,6 @@ impl World {
                 if asked && at_play.pw.is_empty() {
                     self.m.pending = Some(Pending {
                         acct: self.m.acct(),
-                        command_line: false,
                     });
                 }
             }
@@ -1982,7 +1974,7 @@ impl World {
             .and_then(|a| self.store.st().kept.get(&a).cloned());
         self.recall = back_on_the_form(&mut self.login, ended, &self.vault);
         self.hold = None;
-        self.held_for_command_line = false;
+        self.command_line_form = false;
         self.guard = EnterGuard::new(self.now, self.enter_down);
         self.drawn.clear();
         if from_game {

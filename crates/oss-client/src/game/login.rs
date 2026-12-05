@@ -168,8 +168,7 @@ pub struct Login {
     /// untouched but cut to what a login carries: an older build kept up to 64
     /// characters. This client can never send more of it than that, so a
     /// wrong-password refusal of what it sent deletes it, as for
-    /// [`Login::saved_in_box`]; and the command line does not play it by
-    /// itself.
+    /// [`Login::saved_in_box`].
     pub cut_in_box: bool,
     /// The name and zone ([`Login::place`]) the form named when a key last
     /// went into the password box, Backspace included. While the form still
@@ -416,9 +415,9 @@ impl Login {
     /// last time the form was used.
     ///
     /// [`Login::load`] lays the command line over `login.ini`, which is right for
-    /// a form the player fills in but not for one that plays by itself: an arena
-    /// typed last time for another zone would be entered here without anyone
-    /// asking for it.
+    /// a form the player fills in but not for one the command line opened: Enter
+    /// on it goes where a `--password` start would have gone, not to an arena
+    /// typed last time for another zone.
     pub fn as_command_line(&mut self, z: &ServerOptions) {
         self.server = z.server.chars().take(MAX_FIELD).collect();
         self.name = z.name.chars().take(MAX_FIELD).collect();

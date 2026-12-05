@@ -94,9 +94,9 @@ password straight away. Older versions kept one entry for each name in each zone
 to the settings file, `login.ini` or any file of the client's own, and never to a log.
 
 Play pressed before the saved password has been looked up waits for it, for a second or so,
-rather than sending an empty one. A zone named with `--server` and no `--password` uses the
-saved password for that name; with none saved, the start-up screen opens filled in
-and waits for you to type it. An empty `--password ""` is refused: the client never sends an
+rather than sending an empty one. A zone named with `--server` and no `--password` opens
+the start-up screen filled in, with the saved password for that name in the box, and waits
+for you to press Enter; with none saved, you type it. An empty `--password ""` is refused: the client never sends an
 empty password, which a zone counts as a wrong try. For a zone that checks none, give a
 throwaway one such as `--password x`. [login.md](login.md) says when a password is sent,
 saved, offered and deleted, and what each refusal does.
