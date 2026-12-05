@@ -1042,6 +1042,8 @@ struct Stats {
     plays: u64,
     connects: u64,
     held_plays_sent: u64,
+    /// Of those, the command line's own Play.
+    command_line_plays: u64,
     fills: u64,
     refused_wrong: u64,
     refused_other: u64,
@@ -1060,6 +1062,7 @@ impl Stats {
         self.plays += o.plays;
         self.connects += o.connects;
         self.held_plays_sent += o.held_plays_sent;
+        self.command_line_plays += o.command_line_plays;
         self.fills += o.fills;
         self.refused_wrong += o.refused_wrong;
         self.refused_other += o.refused_other;
@@ -1247,7 +1250,7 @@ impl World {
                 let z = Box::new(z);
                 self.login = Login::load(Some(&self.file), None, z.clone());
                 self.login.as_command_line(&z);
-                self.hold = Some(Hold::new(self.now, IfNone::Stay, self.login.account()));
+                self.hold = Some(Hold::new(self.now, IfNone::Stay, self.login.place()));
                 self.held_for_command_line = true;
                 self.scr = Scr::Form;
             }
@@ -1636,6 +1639,9 @@ impl World {
                                 );
                             }
                             self.stats.held_plays_sent += 1;
+                            if p.command_line {
+                                self.stats.command_line_plays += 1;
+                            }
                         }
                         None => {
                             return viol(
