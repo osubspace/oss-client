@@ -162,6 +162,10 @@ pub struct Sandbox {
     /// reports, their places sprung. Drawing only; the world keeps what the
     /// reports said.
     drawn: std::collections::HashMap<u16, DrawnShip>,
+    /// One bit per ship id, set for the ships drawn apart this tick, so that
+    /// `drawn` can drop the others in one pass. Kept so it is not made afresh
+    /// every tick; all clear between ticks.
+    drawn_ids: Vec<u64>,
     /// The log has said this machine can't run the simulation at full speed.
     said_slow: bool,
     brick_count: usize,
@@ -232,6 +236,36 @@ pub struct Sandbox {
     pub(super) labels: std::cell::Cell<ShipLabels>,
     /// The stat box as last laid out, with what it was laid out from.
     statbox_cache: Option<StatboxCache>,
+}
+
+/// Drops from `drawn` every ship that is not drawn apart this tick
+/// ([`drawn_apart`]), in one pass over `ships` and one over `drawn`. `ids` holds
+/// a bit per ship id, all clear going in and coming out.
+///
+/// The same as keeping an id when the ship the world holds under it is drawn
+/// apart. Another player's ship has an id no other ship in the world has: it
+/// enters only through [`World::add_remote_ship`], which first takes out any
+/// ship with that id. Only your own id can be held twice, and a ship with your
+/// id is never drawn apart.
+fn keep_drawn(
+    drawn: &mut std::collections::HashMap<u16, DrawnShip>,
+    ids: &mut Vec<u64>,
+    ships: &[Ship],
+    me: u16,
+) {
+    ids.resize(1 << 10, 0);
+    let bit = |id: u16| (usize::from(id >> 6), 1u64 << (id & 63));
+    for ship in ships.iter().filter(|s| drawn_apart(s, me)) {
+        let (word, mask) = bit(ship.id);
+        ids[word] |= mask;
+    }
+    drawn.retain(|&id, _| {
+        let (word, mask) = bit(id);
+        ids[word] & mask != 0
+    });
+    for ship in ships.iter().filter(|s| drawn_apart(s, me)) {
+        ids[usize::from(ship.id >> 6)] = 0;
+    }
 }
 
 /// The names drawn beside other ships in one frame: where each goes, in what
@@ -530,6 +564,7 @@ impl Sandbox {
             slew_tick: 0,
             slew: 0,
             drawn: Default::default(),
+            drawn_ids: Vec::new(),
             said_slow: false,
             brick_count: 0,
             last: crate::clock::now(),
@@ -2524,15 +2559,12 @@ impl Sandbox {
         let Self {
             world,
             drawn,
+            drawn_ids,
             me_id,
             attached_to,
             ..
         } = self;
-        drawn.retain(|id, _| {
-            world
-                .ship_index(*id)
-                .is_some_and(|i| drawn_apart(&world.ships[i], *me_id))
-        });
+        keep_drawn(drawn, drawn_ids, &world.ships, *me_id);
         for ship in world.ships.iter().filter(|s| drawn_apart(s, *me_id)) {
             let turn = world.settings.ships[ship.kind as usize % 8].initial_rotation;
             let step = drawn_step(ship, events, *attached_to == Some(ship.id));
@@ -3252,6 +3284,75 @@ mod tests {
         detach_from(&mut t, &mut me, 1, 1);
         assert_eq!(me, None, "you, killed or changing, let go");
         assert!(!t.contains_key(&1));
+    }
+
+    /// The drawn ships kept each tick are exactly those the world's own ship
+    /// under each id says to keep, found as before by searching the ships for
+    /// it: through ships arriving, leaving, dying, coming back, your own id held
+    /// twice as a replay can, and ids across the whole range.
+    #[test]
+    fn drawn_ships_kept_are_those_the_world_says() {
+        use oss_session::sim::{DrawnShip, drawn_apart};
+        use oss_sim::{ArenaSettings, ShipState, TileMap, World};
+        let (map, _) = TileMap::from_entries(std::iter::empty());
+        let mut world = World::new(map, ArenaSettings::sandbox(), 1);
+        let me = 40_000u16;
+        world.add_remote_ship(me, 0, 0);
+        world.add_ship(me, 1, 0);
+        let mut drawn = std::collections::HashMap::new();
+        let mut ids = Vec::new();
+        let mut seed = 99u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            seed >> 8
+        };
+        for step in 0..3000 {
+            let r = next();
+            let id = match r % 4 {
+                0 => me,
+                1 => (r >> 4) as u16,
+                _ => (r >> 4) as u16 % 64,
+            };
+            match r >> 20 & 3 {
+                0 => {
+                    world.add_remote_ship(id, 0, 0);
+                }
+                1 if id != me => world.remove_ship(id),
+                _ => {
+                    if let Some(i) = world.ship_index(id) {
+                        world.ships[i].state = if r & 1 == 0 {
+                            ShipState::Alive
+                        } else {
+                            ShipState::Dead { respawn_tick: 0 }
+                        };
+                    }
+                }
+            }
+            for _ in 0..3 {
+                drawn.insert((next() >> 4) as u16 % 70, DrawnShip::new(0));
+            }
+            drawn.insert(me, DrawnShip::new(0));
+            let mut searched = drawn.clone();
+            searched.retain(|id, _| {
+                world
+                    .ship_index(*id)
+                    .is_some_and(|i| drawn_apart(&world.ships[i], me))
+            });
+            super::keep_drawn(&mut drawn, &mut ids, &world.ships, me);
+            let mut kept: Vec<u16> = drawn.keys().copied().collect();
+            let mut want: Vec<u16> = searched.keys().copied().collect();
+            kept.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(kept, want, "step {step}");
+            assert!(
+                ids.iter().all(|&w| w == 0),
+                "step {step}: the bits are clear"
+            );
+        }
+        assert!(
+            world.ships.iter().filter(|s| s.id == me).count() >= 1,
+            "your own id is held"
+        );
     }
 
     /// A frame with ticks still to run draws at the last tick, never past it.
