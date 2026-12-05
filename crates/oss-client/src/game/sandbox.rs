@@ -166,9 +166,6 @@ pub struct Sandbox {
     /// `drawn` can drop the others in one pass. Kept so it is not made afresh
     /// every tick; all clear between ticks.
     drawn_ids: Vec<u64>,
-    /// The ships' inputs for a tick, kept so the list is not made afresh every
-    /// tick; filled anew each time.
-    inputs: Vec<ShipInput>,
     /// The log has said this machine can't run the simulation at full speed.
     said_slow: bool,
     brick_count: usize,
@@ -571,7 +568,6 @@ impl Sandbox {
             slew: 0,
             drawn: Default::default(),
             drawn_ids: Vec::new(),
-            inputs: Vec::new(),
             said_slow: false,
             brick_count: 0,
             last: crate::clock::now(),
@@ -1070,11 +1066,7 @@ impl Sandbox {
             if input.is_some() {
                 edges.clear();
             }
-            // One input per ship, all idle but yours: the list is kept from tick
-            // to tick rather than made afresh.
-            let mut inputs = std::mem::take(&mut self.inputs);
-            inputs.clear();
-            inputs.resize(self.world.ships.len(), ShipInput::default());
+            let mut inputs = vec![ShipInput::default(); self.world.ships.len()];
             let me = self.me_index();
             if let Some(slot) = inputs.get_mut(me) {
                 *slot = ship_input;
@@ -1086,18 +1078,12 @@ impl Sandbox {
             if let Some(i) = self.world.ship_index(self.me_id) {
                 self.world.ships[i].flagger = flagger;
             }
-            // Ship:Turret*Penalty: hosts carrying turrets. With nobody riding
-            // anyone, as is usual, every count is nought without asking each ship.
+            // Ship:Turret*Penalty: hosts carrying turrets.
             for ship in &mut self.world.ships {
-                let riders = if self.attachments.is_empty() {
-                    0
-                } else {
-                    self.attachments.values().filter(|h| **h == ship.id).count()
-                };
+                let riders = self.attachments.values().filter(|h| **h == ship.id).count();
                 ship.turrets = riders.min(u8::MAX as usize) as u8;
             }
             let events = self.world.step(&inputs);
-            self.inputs = inputs;
             self.ease_remote_ships(&events);
             self.turret_and_crown();
             self.step_balls();
