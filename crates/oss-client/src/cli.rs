@@ -36,9 +36,10 @@ Play online:
   --server <host:port>      Zone to join
   --name <name>             Player name (default: from the settings file)
   --password <pw>           Password. Without it, the password saved for this
-                            name and zone is used; with none saved, the start-up
-                            screen opens filled in for you to type it. An empty
-                            password is refused: the client never sends one.
+                            name is used, at whichever zone it was saved; with
+                            none saved, the start-up screen opens filled in for
+                            you to type it. An empty password is refused:
+                            the client never sends one.
                             At most 31 characters, the most a login carries
   --arena <name>            Arena to enter (default: any public arena). A
                             number is that public arena, as ?go reads it
@@ -551,7 +552,7 @@ pub(crate) fn parse_args(
             });
             // A zone named with no password goes by way of the start-up screen,
             // filled in, which plays by itself once the password store has
-            // looked up the one saved for that name and zone -- and stays put
+            // looked up the one saved for that name -- and stays put
             // for it to be typed when there is none. Straight in, it sent an
             // empty password unasked: a refusal at best, and a wrong try towards
             // the zone's lock-out at worst. An empty `--password ""` is refused

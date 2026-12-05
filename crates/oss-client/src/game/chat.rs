@@ -184,7 +184,7 @@ pub fn private_sender(kind: u8, name: Option<&str>, text: &str) -> Option<String
 /// Whether a chat line sent as `kind` gives this zone a new password for the
 /// player: `?password=new`, as a billing server takes it, or `?passwd new` or
 /// `?local_password new` on a zone that keeps its own (`*` for `?` too). The
-/// password saved for this name and zone is then no longer the right one.
+/// password saved for this name is then no longer the right one.
 /// Nothing for the command with no new password, which only asks how to use it,
 /// nor for one sent to a player in another zone or to a chat channel.
 pub fn changes_own_password(kind: u8, text: &str) -> bool {

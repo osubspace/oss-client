@@ -40,7 +40,8 @@
 //!   error line ([`read_news`]); a password counts as saved only once the
 //!   store has saved it.
 //!
-//! Log lines name the entry (`pilot@zone:5000`) and never the password.
+//! Log lines name the entry (the player name, `pilot`) and never the
+//! password.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -765,7 +766,7 @@ pub enum IfNone {
 /// Without it, Play pressed in the moment between the form appearing and the
 /// store answering -- the store is asked off the drawing thread, after the name
 /// and zone have stood still for a moment -- connected with an empty password
-/// although one was saved for that very name and zone, and the zone refused it.
+/// although one was saved for that very name, and the zone refused it.
 #[derive(Debug, Clone)]
 pub struct Hold {
     pub until: Instant,
@@ -809,7 +810,7 @@ impl Hold {
     }
 
     /// Whether a Play with this form would be held back at all: only with the
-    /// password box empty, a name and zone to look up, and a store that is
+    /// password box empty, a name to look up and a zone picked, and a store that is
     /// there or still saying whether it is.
     pub fn needed(login: &Login, recall: &Recall, vault: &Vault) -> bool {
         login.password.is_empty()
@@ -981,7 +982,7 @@ mod tests {
     }
 
     /// Play pressed before the store has answered waited for nothing and sent
-    /// an empty password, although one was saved for that very name and zone.
+    /// an empty password, although one was saved for that very name.
     /// It now waits for the saved one and plays with it.
     #[test]
     fn play_waits_for_the_saved_password() {

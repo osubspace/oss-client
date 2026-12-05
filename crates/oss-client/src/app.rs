@@ -241,7 +241,7 @@ pub struct Options {
     pub saved: crate::config::Config,
     /// `--server` with no `--password`: the start-up screen opens filled in and
     /// plays by itself once the password store has looked up the password saved
-    /// for that name and zone, or waits for one to be typed when there is none.
+    /// for that name, or waits for one to be typed when there is none.
     pub form_plays_itself: bool,
     /// `--bench`: time the game's frames with no window, then exit.
     pub bench: Option<crate::bench::Bench>,
@@ -271,7 +271,7 @@ struct LoginScreen {
     /// Filled by [`draw_start_screen`] as it draws; see
     /// [`crate::game::start_spots`].
     spots: Spots,
-    /// Fills in a saved password when the name and zone have one.
+    /// Fills in a saved password when the name has one and a zone is picked.
     recall: crate::game::remember::Recall,
     /// A Play waiting for the store to look up the saved password.
     hold: Option<crate::game::remember::Hold>,
@@ -1152,8 +1152,8 @@ impl App {
                 match (login, failed) {
                     (Some(mut login), err) => {
                         login.error = err.or(give_up);
-                        // Did not get in: a saved password offered for this
-                        // name and zone is not offered again on this form.
+                        // Refused as wrong: the saved password for this name
+                        // is not offered again on this form, at any zone.
                         let recall = back_on_the_form(&mut login, net.login_end(), &self.vault);
                         run.screen = Screen::Login(Box::new(LoginScreen {
                             login,
@@ -2166,7 +2166,7 @@ fn form_frame(
         choice = login.play();
     }
     // Play with the password box empty while the store may still be
-    // looking up a saved password for this name and zone: wait for it.
+    // looking up a saved password for this name: wait for it.
     if matches!(choice, Some(Choice::Connect(_))) && remember::Hold::needed(login, recall, vault) {
         log::info!("Play waits for the password store to look up a saved password");
         *hold = Some(remember::Hold::new(
@@ -2212,8 +2212,8 @@ fn form_frame(
                 // Play would; otherwise the password box is waiting.
                 if login.play().is_some() {
                     log::info!(
-                        "no password saved for this name and zone: waiting for one \
-                         to be typed"
+                        "no password saved for this name: waiting for one to be \
+                         typed"
                     );
                     login.focus_on(crate::game::login::Field::Password);
                     login.error = Some("Type the zone's password, then press Enter".into());
@@ -2340,9 +2340,9 @@ fn refused_with_no_form(
 }
 
 /// The game has sent the zone a new password for the player: the form's box
-/// empties, and the password saved for its name and zone is deleted at once.
+/// empties, and the password saved for its name is deleted at once.
 fn a_new_password_was_sent(login: &mut Login, vault: &remember::Vault) {
-    log::info!("a new password went to the zone: the saved one for this name and zone is deleted");
+    log::info!("a new password went to the zone: the saved one for this name is deleted");
     login.password_changed();
     hand_deletes_to_the_store(login, None, vault);
 }
@@ -4050,9 +4050,8 @@ mod saved_password_on_the_form {
     }
 
     /// A new password sent to the zone from the game deletes the saved one
-    /// for this name and zone, and empties the box: back on the form, Play
-    /// takes neither the old password nor the saved one. Another zone's saved
-    /// password is kept.
+    /// for this name, for every zone, and empties the box: back on the form,
+    /// Play takes neither the old password nor the saved one.
     #[test]
     fn a_new_password_sent_from_the_game_deletes_the_saved_one() {
         use oss_proto::s2c::login_code;
@@ -4109,7 +4108,7 @@ mod saved_password_on_the_form {
 
     /// A `?password=` line typed in the game goes the whole way: the chat
     /// line parses, is sent, says it changed the player's password, and the
-    /// app deletes the saved one for the name and zone. A line that changes
+    /// app deletes the saved one for the name. A line that changes
     /// nothing deletes nothing. The run went straight in, so the form is made
     /// as the change arrives.
     #[test]

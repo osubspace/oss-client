@@ -85,15 +85,17 @@ offer off entirely.
 The start-up screen has a **Remember** line under the password. It starts unticked. Tick it,
 and once the zone has accepted the password it is kept in your operating system's own
 password store: **Windows Credential Manager** on Windows, the **Keychain** on macOS. There is
-one entry for each name in each zone: Credential Manager lists it as
-`name@zone:port.Open SubSpace`, and the Keychain as `Open SubSpace` with the account
-`name@zone:port`, so you can see it and delete it there with the tools you already have. Next time, the same name and zone fill the password in for
-you. Untick the line to delete the saved password straight away. The password is never written
+one entry for each name, in lower case, used for whichever zone you pick: Credential Manager
+lists it as `name.Open SubSpace`, and the Keychain as `Open SubSpace` with the account
+`name`, so you can see it and delete it there with the tools you already have. Next time, the
+same name fills the password in for you, at any zone. Untick the line to delete the saved
+password straight away. Older versions kept one entry for each name in each zone, listed as
+`name@zone:port.Open SubSpace`; [login.md](login.md) says what happens to those. The password is never written
 to the settings file, `login.ini` or any file of the client's own, and never to a log.
 
 Play pressed before the saved password has been looked up waits for it, for a second or so,
 rather than sending an empty one. A zone named with `--server` and no `--password` uses the
-saved password for that name and zone; with none saved, the start-up screen opens filled in
+saved password for that name; with none saved, the start-up screen opens filled in
 and waits for you to type it. An empty `--password ""` is refused: the client never sends an
 empty password, which a zone counts as a wrong try. For a zone that checks none, give a
 throwaway one such as `--password x`. [login.md](login.md) says when a password is sent,

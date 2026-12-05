@@ -82,8 +82,8 @@ oss-client --server 127.0.0.1:5000 --name Pilot --password x --ship 1 \
 ```
 
 A scripted run names its password, a throwaway one such as `x` for a zone that checks none:
-with no `--password`, the client looks for the one saved for that name and zone, and stops on
-the start-up screen when there is none. An empty `--password ""` is refused, since the client
+with no `--password`, the client looks for the one saved for that name, and stops on the
+start-up screen when there is none. An empty `--password ""` is refused, since the client
 never sends an empty password.
 
 The screenshots in [the README](../README.md) were taken this way, against the zone that

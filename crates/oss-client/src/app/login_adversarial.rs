@@ -43,14 +43,16 @@
 //!   deliberate Enter sends it, as both original clients do;
 //! * **I4** a saved password refused as wrong, untouched -- whole, or cut to
 //!   what a login carries -- by the zone picked is deleted, once the store has
-//!   it; a typed one the same as the one saved may be;
+//!   it; a typed one the same as the one saved may be. A delete the store
+//!   refuses is owed: the name's box is never filled while it is, and the
+//!   next start's first form with a store asks again (**I4/owed**);
 //! * **I5** a password is saved only after the zone accepts and checks it,
 //!   under the name on the form, or as I9 adopts one at a start;
 //! * **I6** a box the player typed or deleted in stays the player's for that
-//!   name and zone, however often the name or zone changes and changes back,
-//!   until the store has saved a password a login to them got in with (part
-//!   of the box check: the store may fill only a box the player has not
-//!   touched);
+//!   name, in every zone, however often the name or zone changes and changes
+//!   back, until the store has saved a password a login with that name got in
+//!   with (part of the box check: the store may fill only a box the player has
+//!   not touched);
 //! * **I7** one Play, at most one login (in the wire test: counted at the zone);
 //! * **I8** nothing is deleted from the store except by an untick or by I4,
 //!   besides what I9 allows;
@@ -590,7 +592,7 @@ struct Setup {
 /// What the box's content is.
 #[derive(Clone, Debug, PartialEq)]
 enum Kind {
-    /// Empty and not touched by the player for this name and zone.
+    /// Empty and not touched by the player for this name.
     Fresh,
     /// The player's: typed, or cleared.
     Player,
@@ -633,10 +635,10 @@ struct Model {
     server: String,
     pw: String,
     kind: Kind,
-    /// Names and zones the player has put a key in the box for on this run's
-    /// form, and not saved since: the store never fills the box for them.
+    /// Names the player has put a key in the box for on this run's form, in
+    /// any zone, and not saved since: the store never fills the box for them.
     typed_in: BTreeSet<String>,
-    /// A login to this name and zone got in with Remember ticked and a
+    /// A login with this name got in with Remember ticked and a
     /// checked password: once the store has saved it, it comes off
     /// `typed_in`. A key into the box for it first cancels that.
     reopen_on_save: Option<String>,

@@ -3083,7 +3083,7 @@ fn detach_from(
 /// Sends a chat line the player typed, and says whether it changed their own
 /// password at the zone ([`chat::changes_own_password`]). The game sets
 /// [`Sandbox::password_changed`] from the answer, and the app deletes the
-/// saved password for this name and zone when it sees that.
+/// saved password for this name when it sees that.
 pub(crate) fn send_chat_line(net: &mut Online, kind: u8, target: i16, text: &str) -> bool {
     net.session.send_chat(kind, target, text);
     net.flush();
