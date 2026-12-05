@@ -450,7 +450,7 @@ mod tests {
         assert_eq!(b.zones[b.selected].name, "Quiet");
     }
 
-    /// What the lead saw: a saved password filled in for the zone in the field,
+    /// The fault: a saved password filled in for the zone in the field,
     /// then Tab round the form, through the list and off it -- and the password
     /// gone. The Tab leaving the list wrote the list's top row over the Zone
     /// field, the account changed, and the filled-in password went with it.

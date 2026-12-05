@@ -178,8 +178,7 @@ impl Sandbox {
         self.menu_spots.clear();
         // Spectator is a row under the eight ships, and it is there whether or
         // not there is a zone: "there's no spectator mode anywhere in the game
-        // options menu" was the row being hidden offline, which is where the
-        // lead was.
+        // options menu" was the row being hidden offline, in the sandbox.
         let rows = keys.len().max(ships.len() + 1);
 
         // 40 characters across, as the original's longest line is, and up at the
@@ -340,8 +339,7 @@ mod tests {
 
     /// "There's no spectator mode anywhere in the game options menu." Offline,
     /// that was exactly true: the menu hid the row and the ship change refused
-    /// spectator outright, so the sandbox -- where the lead was -- could not
-    /// stop flying.
+    /// spectator outright, so a player in the sandbox could not stop flying.
     #[test]
     fn the_menu_offers_spectator_with_or_without_a_zone() {
         // `false` here is "no news", which offline always is. S used to be

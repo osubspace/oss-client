@@ -93,7 +93,7 @@ password straight away. Older versions kept one entry for each name in each zone
 `name@zone:port.Open SubSpace`; [login.md](login.md) says what happens to those. The password is never written
 to the settings file, `login.ini` or any file of the client's own, and never to a log.
 
-Play pressed before the saved password has been looked up waits for it, for a second or so,
+Play pressed before the saved password has been looked up waits for it, for up to eight seconds,
 rather than sending an empty one. A zone named with `--server` and no `--password` opens
 the start-up screen filled in, with the saved password for that name in the box, and waits
 for you to press Enter; with none saved, you type it. An empty `--password ""` is refused: the client never sends an

@@ -250,7 +250,7 @@ struct Gauge {
 ///
 /// With nothing in the way the bar is the measured 480, as wide as the view
 /// allows and never below [`BAR_HALF_MIN`]: that is every ordinary view, including
-/// the lead's own fullscreen 1080p, where the layout was confirmed to look right.
+/// a fullscreen 1080p view, where the layout was confirmed to look right.
 /// Continuum was only ever measured at a view wide enough that its list cannot
 /// reach the centre, so it never had to decide what to do when it does, and there
 /// is no reference for it; everything below is ours.
@@ -882,8 +882,8 @@ fn draw_messages(s: &Sandbox, c: &Canvas, r: &mut Renderer) {
 /// What the frame-rate key shows. Each press moves to the next.
 ///
 /// The line used to be one thing: `260 fps  scale 1x  Mailbox  tick 842498`.
-/// Two of those four words mean something only to whoever wrote the renderer,
-/// and the lead, reading it as a player, asked what "Mailbox tick" was. So a
+/// Two of those four words are renderer internals, and a player reading the
+/// line has no way to know what "Mailbox tick" means. So a
 /// first press now shows what a player can act on -- how smooth the game is
 /// running and how far away the zone is -- and the rest waits behind a second
 /// press, where whoever is chasing a fault will look for it. A key rather than
@@ -1321,8 +1321,8 @@ mod tests {
         assert_eq!(hidden[3], (0.0, 0.0), "3 S stat box, hidden");
     }
 
-    /// "260 fps scale 1x Mailbox tick 842498": the lead asked what a mailbox
-    /// tick was. The first press is for a player; the detail is the second.
+    /// "260 fps scale 1x Mailbox tick 842498": a player cannot tell what a
+    /// mailbox tick is. The first press is for a player; the detail is the second.
     #[test]
     fn the_frame_rate_line_is_plain_until_pressed_again() {
         use super::{FpsView, fps_line};
