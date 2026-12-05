@@ -16,8 +16,8 @@ busy straight after a wrong password, wait a while before the next try.
 
 The client is built not to add wrong tries of its own:
 
-- It never sends an empty password, or one of nothing but spaces. A zone counts an empty
-  password as a wrong try.
+- Play with an empty password box, or one of nothing but spaces, sends nothing, and an empty
+  `--password` is refused. A zone counts an empty password as a wrong try.
 - It never sends a password the zone refused as wrong a second time by itself. The password
   box empties, and only what you type next is sent.
 - A saved password the zone refused as wrong is deleted, so it is not offered again.
@@ -26,9 +26,10 @@ The client is built not to add wrong tries of its own:
 
 ## When a password is sent
 
-A password is sent when you press **Enter** or click **Play** on the start-up screen, and
-only then. It goes to the zone you picked, and to a server that zone sends the connection on
-to.
+A password is sent when you press **Enter** or click **Play** on the start-up screen, when a
+`--server` start goes straight in or plays the form by itself (below), and when you answer
+yes to creating a new name. It goes to the zone you picked, and to a server that zone sends
+the connection on to.
 
 - **Typed in the box**: what you typed is sent.
 - **Saved**: with a name and a zone filled in and the password box empty, the client looks for
@@ -112,11 +113,13 @@ playing, and on the start-up screen's error line.
 
 ## What recordings keep
 
-A recording made with `--record` never holds your password. The password in the login is
-replaced by a marker, and a chat command that can carry a password keeps its name with the
-words after it blanked: your own (`?password`, `?passwd`, `?local_password`), a squad's
-(`?squadcreate`, `?squadjoin`, `?squadpassword`) and a staff group's (`?grplogin`). Log lines
-name the entry (`name@zone:port`), never the password.
+A recording made with `--record` blanks the passwords it can recognise. The password in the
+login is replaced by a marker, and a chat command that can carry a password keeps its name
+with the words after it blanked: your own (`?password`, `?passwd`, `?local_password`), a
+squad's (`?squadcreate`, `?squadjoin`, `?squadpassword`) and a staff group's (`?grplogin`).
+Anything else you type is kept as typed, so a password sent as ordinary chat by mistake is
+in the recording: check one before you share it. Log lines name the entry
+(`name@zone:port`), never the password.
 
 ## Encryption
 
