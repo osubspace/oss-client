@@ -29,13 +29,16 @@
 //!   is never kept -- [`settle`] saves the password if Remember is ticked. An
 //!   unticked box deletes nothing: only the player unticking it does.
 //! * **Unticking** deletes the saved password at once.
+//! * **When the store refuses** a save or a delete, the form says so on its
+//!   error line ([`read_news`]); a password counts as saved only once the
+//!   store has saved it.
 //!
 //! Log lines name the entry (`pilot@zone:5000`) and never the password.
 
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use oss_credstore::{OsStore, PasswordStore};
@@ -180,11 +183,75 @@ pub fn finish_pending(within: Duration) {
     }
 }
 
+/// What a store job has to tell the form, for the store it ran on.
+enum News {
+    /// The password was saved for the account.
+    Saved { who: String, password: String },
+    /// The store refused what was asked of it: the words for the form.
+    Refused(String),
+}
+
+/// News from store jobs not yet read, each with the store it came from, so a
+/// form reads only its own. A `Weak` rather than an address: it keeps the
+/// address from being handed to another store while the news waits.
+static NEWS: Mutex<Vec<(Weak<dyn PasswordStore>, News)>> = Mutex::new(Vec::new());
+
+fn tell(store: &Weak<dyn PasswordStore>, news: News) {
+    let mut all = NEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    all.retain(|(s, _)| s.strong_count() > 0);
+    all.push((store.clone(), news));
+}
+
+/// Brings the form up to date with what `store`'s jobs have done since it last
+/// looked: a refused save or delete goes on the form's error line, and a
+/// password saved is marked as the saved one if the box still holds it for
+/// the same name and zone. Until then it is not: a wrong-password refusal of
+/// it deletes the saved one only if it is the same ([`forget_if_refused`]).
+pub fn read_news(store: &Arc<dyn PasswordStore>, login: &mut Login) {
+    let mine = Arc::downgrade(store);
+    let news: Vec<News> = {
+        let mut all = NEWS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (mine, others) = std::mem::take(&mut *all)
+            .into_iter()
+            .partition(|(s, _)| Weak::ptr_eq(s, &mine));
+        *all = others;
+        mine.into_iter().map(|(_, n)| n).collect()
+    };
+    for n in news {
+        match n {
+            News::Saved { who, password } => {
+                if login.account().as_ref() == Some(&who) && login.password == password {
+                    login.saved_in_box = true;
+                    login.cut_in_box = false;
+                }
+            }
+            News::Refused(said) => {
+                login.error = Some(match login.error.take() {
+                    Some(e) if e.ends_with('.') => format!("{e} {said}"),
+                    Some(e) => format!("{e}. {said}"),
+                    None => said,
+                });
+            }
+        }
+    }
+}
+
 /// Deletes the saved password for `who`, as unticking Remember asks.
 pub fn forget(store: &Arc<dyn PasswordStore>, who: String) -> Receiver<()> {
+    let news = Arc::downgrade(store);
     in_background(store, move |s| match s.forget(&who) {
         Ok(()) => log::info!("forgot the saved password for {who}"),
-        Err(e) => log::warn!("couldn't forget the saved password for {who}: {e}"),
+        Err(e) => {
+            log::warn!("couldn't forget the saved password for {who}: {e}");
+            tell(
+                &news,
+                News::Refused(format!("Couldn't delete the saved password: {e}.")),
+            );
+        }
     })
 }
 
@@ -196,6 +263,15 @@ pub fn forget_if_refused(
     who: String,
     refused: String,
 ) -> Receiver<()> {
+    let news = Arc::downgrade(store);
+    let refused_delete = move |e: oss_credstore::StoreError| {
+        tell(
+            &news,
+            News::Refused(format!(
+                "Couldn't delete the saved password the zone refused: {e}."
+            )),
+        );
+    };
     in_background(store, move |s| match s.load(&who) {
         Ok(Some(saved))
             if saved
@@ -205,11 +281,17 @@ pub fn forget_if_refused(
         {
             match s.forget(&who) {
                 Ok(()) => log::info!("forgot the saved password for {who}: the zone refused it"),
-                Err(e) => log::warn!("couldn't forget the saved password for {who}: {e}"),
+                Err(e) => {
+                    log::warn!("couldn't forget the saved password for {who}: {e}");
+                    refused_delete(e);
+                }
             }
         }
         Ok(_) => {}
-        Err(e) => log::warn!("couldn't read the saved password for {who}: {e}"),
+        Err(e) => {
+            log::warn!("couldn't read the saved password for {who}: {e}");
+            refused_delete(e);
+        }
     })
 }
 
@@ -225,10 +307,20 @@ pub fn settle(store: &Arc<dyn PasswordStore>, login: &Login) -> Option<Receiver<
     }
     let who = login.account()?;
     let password = login.password.clone();
+    let news = Arc::downgrade(store);
     Some(in_background(store, move |s| {
         match s.save(&who, &password) {
-            Ok(()) => log::info!("saved the password for {who}"),
-            Err(e) => log::warn!("couldn't save the password for {who}: {e}"),
+            Ok(()) => {
+                log::info!("saved the password for {who}");
+                tell(&news, News::Saved { who, password });
+            }
+            Err(e) => {
+                log::warn!("couldn't save the password for {who}: {e}");
+                tell(
+                    &news,
+                    News::Refused(format!("Couldn't save the password: {e}.")),
+                );
+            }
         }
     }))
 }

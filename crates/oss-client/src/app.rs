@@ -2011,6 +2011,7 @@ fn form_frame(
     // they change, whether or not this machine has a password store.
     recall.follow(login);
     if let Some(store) = vault.store() {
+        remember::read_news(&store, login);
         recall.tick(login, &store, now);
     }
     // What the player saw when they clicked or pressed Space on Remember.
@@ -2366,14 +2367,11 @@ fn entered(
     login.accepted();
     match store {
         Some(store) if password_was_checked(admitted, shown) => {
-            let saving = remember::settle(store, login);
-            // What is in the box is now the saved password: refused as wrong
-            // later, it is deleted like one the store had filled in.
-            if saving.is_some() {
-                login.saved_in_box = true;
-                login.cut_in_box = false;
-            }
-            saving
+            // Once the store has saved it, what is in the box is the saved
+            // password, and the form marks it so when it next reads the
+            // store's news ([`remember::read_news`]). Until then a refusal
+            // of it deletes the saved one only if it is the same.
+            remember::settle(store, login)
         }
         _ => None,
     }
@@ -3817,6 +3815,91 @@ mod saved_password_on_the_form {
                 "typed: {typed}"
             );
         }
+    }
+
+    /// A save the store refuses is said on the form, and what is in the box
+    /// is not marked as the saved password; one it makes is marked, once made.
+    #[test]
+    fn a_save_is_marked_only_once_made_and_a_refused_one_is_shown() {
+        use oss_proto::s2c::login_code;
+        for refuse in [false, true] {
+            let (mut f, mem) = Form::with_both();
+            f.filled();
+            f.login.password.clear();
+            f.type_text("Right9");
+            assert_eq!(f.play(&[enter()]), (A.into(), "Right9".into()));
+            mem.lock(refuse);
+            let store: Arc<dyn PasswordStore> = mem.clone();
+            entered(
+                &mut f.login,
+                Some(&store),
+                Some(login_code::OK),
+                Some("Pilot"),
+            );
+            remember::finish_pending(Duration::from_secs(2));
+            mem.lock(false);
+            f.back(None);
+            let error = f.login.error.clone().unwrap_or_default();
+            assert_eq!(f.login.saved_in_box, !refuse, "refused: {refuse}");
+            assert_eq!(
+                error.contains("Couldn't save the password"),
+                refuse,
+                "refused: {refuse}: {error:?}"
+            );
+            let kept = mem.load(&account("Pilot", A)).expect("read");
+            assert_eq!(kept.as_deref(), Some(if refuse { SAVED } else { "Right9" }));
+        }
+    }
+
+    /// A delete the store refuses -- of a saved password the zone refused,
+    /// or on unticking Remember -- is said on the form.
+    #[test]
+    fn a_delete_the_store_refuses_is_shown() {
+        // The zone refuses the saved password.
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        mem.lock(true);
+        f.back_at_once(WRONG);
+        remember::finish_pending(Duration::from_secs(2));
+        mem.lock(false);
+        f.wait_frames(2);
+        let error = f.login.error.clone().unwrap_or_default();
+        assert!(error.starts_with("Wrong password"), "{error:?}");
+        assert!(
+            error.contains("Couldn't delete the saved password"),
+            "{error:?}"
+        );
+        // A typed password equal to the saved one, refused.
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        f.login.password.clear();
+        f.type_text(SAVED);
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        mem.lock(true);
+        f.back_at_once(WRONG);
+        remember::finish_pending(Duration::from_secs(2));
+        mem.lock(false);
+        f.wait_frames(2);
+        let error = f.login.error.clone().unwrap_or_default();
+        assert!(
+            error.contains("Couldn't delete the saved password"),
+            "{error:?}"
+        );
+        // Remember unticked.
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        mem.lock(true);
+        f.login.toggle_remember();
+        f.frame(&[]);
+        remember::finish_pending(Duration::from_secs(2));
+        mem.lock(false);
+        f.wait_frames(2);
+        let error = f.login.error.clone().unwrap_or_default();
+        assert!(
+            error.contains("Couldn't delete the saved password"),
+            "{error:?}"
+        );
     }
 
     /// A new password sent to the zone from the game deletes the saved one
