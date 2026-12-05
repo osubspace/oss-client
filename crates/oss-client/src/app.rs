@@ -475,14 +475,6 @@ impl App {
         event_loop.exit();
     }
 
-    /// Leaves the game for the front end, which is where SubSpace and Continuum
-    /// put you when you pick Quit on the menu: the program only ends when you quit
-    /// the front end itself.
-    ///
-    /// The form comes back as it was on the way in. A run that started straight in
-    /// a zone (`--server`) or in the sandbox never saw one, so one is made from the
-    /// settings and from what that run was playing -- the originals always have a
-    /// front end to come back to, and vanishing is the thing being fixed.
     /// Every login form the run holds: on screen, behind the connecting
     /// screen, or kept for the way back from the game.
     fn forms(running: &mut Option<Running>) -> Vec<&mut Login> {
@@ -499,6 +491,14 @@ impl App {
         forms
     }
 
+    /// Leaves the game for the front end, which is where SubSpace and Continuum
+    /// put you when you pick Quit on the menu: the program only ends when you quit
+    /// the front end itself.
+    ///
+    /// The form comes back as it was on the way in. A run that started straight in
+    /// a zone (`--server`) or in the sandbox never saw one, so one is made from the
+    /// settings and from what that run was playing -- the originals always have a
+    /// front end to come back to, and vanishing is the thing being fixed.
     fn back_to_front_end(&mut self, ended: LoginEnd) -> Result<(), String> {
         let Some(run) = self.running.as_mut() else {
             return Ok(());
@@ -1173,7 +1173,15 @@ impl App {
                             ),
                         }));
                     }
-                    (None, Some(err)) => return self.fail(event_loop, err),
+                    (None, Some(err)) => {
+                        refused_with_no_form(
+                            &mut run.front_end,
+                            net.login_end(),
+                            &self.options,
+                            &self.vault,
+                        );
+                        return self.fail(event_loop, err);
+                    }
                     (None, None) => {
                         if let Some(why) = give_up {
                             log::info!("{why}");
@@ -1289,6 +1297,11 @@ impl App {
                     &self.options,
                     &self.vault,
                 );
+                if let Some(store) = self.vault.store() {
+                    for said in remember::refusals_for_the_game(&store) {
+                        game.message(said, color::YELLOW);
+                    }
+                }
                 if game.leave {
                     let ended = game.login_end();
                     game.disconnect();
@@ -2300,6 +2313,22 @@ fn password_changed_in_the_game(
         let login = front_end.get_or_insert_with(|| form_for_run(options));
         a_new_password_was_sent(login, vault);
     }
+}
+
+/// A run that went straight into a zone did not get in, and ends: there is
+/// no form to go back to. A wrong password from the zone it picked still
+/// deletes a saved password that is the same one, as the form would
+/// ([`back_on_the_form`]), so a later start without `--password` does not
+/// send it once more. The form made for that is kept with the run, so a
+/// delete waiting for the store is handed over before the program ends.
+fn refused_with_no_form(
+    front_end: &mut Option<Login>,
+    ended: LoginEnd,
+    options: &Options,
+    vault: &remember::Vault,
+) {
+    let login = front_end.get_or_insert_with(|| form_for_run(options));
+    back_on_the_form(login, ended, vault);
 }
 
 /// The game has sent the zone a new password for the player: the form's box
@@ -4090,6 +4119,82 @@ mod saved_password_on_the_form {
             mem.load(&account("Pilot", B)).expect("read").as_deref(),
             Some(SAVED_B),
             "another zone's is kept"
+        );
+    }
+
+    /// A run that went straight into a zone with `--password` and was refused
+    /// as a wrong password ends with no form. The saved password for the name
+    /// and zone is deleted all the same when it is the one refused -- not
+    /// when another was given, and not when the refusal came from a server
+    /// the zone redirected to.
+    #[test]
+    fn a_straight_in_start_refused_as_wrong_deletes_the_same_saved_password() {
+        for (given, redirected, deleted) in [
+            (SAVED, false, true),
+            ("Other1", false, false),
+            (SAVED, true, false),
+        ] {
+            let (f, mem) = Form::with_both();
+            let options = crate::cli::parse_args(
+                ["--server", A, "--name", "Pilot", "--password", given]
+                    .into_iter()
+                    .map(String::from),
+                &oss_session::security::MechanismRegistry::builtin(),
+            )
+            .expect("parsed")
+            .expect("options");
+            let mut front_end = None;
+            refused_with_no_form(
+                &mut front_end,
+                LoginEnd {
+                    refused: WRONG,
+                    redirected,
+                },
+                &options,
+                &f.vault,
+            );
+            remember::finish_pending(Duration::from_secs(2));
+            let case = format!("{given:?}, redirected {redirected}");
+            assert_eq!(
+                mem.load(&account("Pilot", A)).expect("read").is_none(),
+                deleted,
+                "{case}"
+            );
+            assert!(front_end.is_some(), "kept with the run: {case}");
+            assert_eq!(
+                mem.load(&account("Pilot", B)).expect("read").as_deref(),
+                Some(SAVED_B),
+                "another zone's is kept: {case}"
+            );
+        }
+    }
+
+    /// A store job refused while the game is on screen is said in the game,
+    /// once, and still waits for the form: a player who leaves from the game
+    /// has seen it, and one who goes back to the form finds it there.
+    #[test]
+    fn a_store_refusal_is_said_in_the_game_and_kept_for_the_form() {
+        let (mut f, mem) = Form::with_both();
+        let store = f.vault.store().expect("a store");
+        mem.lock(true);
+        let _ = remember::forget(&store, account("Pilot", A));
+        remember::finish_pending(Duration::from_secs(2));
+        mem.lock(false);
+        let said = remember::refusals_for_the_game(&store);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].contains("Couldn't delete the saved password"),
+            "{said:?}"
+        );
+        assert!(
+            remember::refusals_for_the_game(&store).is_empty(),
+            "said once"
+        );
+        f.wait_frames(2);
+        let error = f.login.error.clone().unwrap_or_default();
+        assert!(
+            error.contains("Couldn't delete the saved password"),
+            "{error:?}"
         );
     }
 

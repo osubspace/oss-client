@@ -230,17 +230,51 @@ enum News {
     Refused(String),
 }
 
-/// News from store jobs not yet read, each with the store it came from, so a
-/// form reads only its own. A `Weak` rather than an address: it keeps the
-/// address from being handed to another store while the news waits.
-static NEWS: Mutex<Vec<(Weak<dyn PasswordStore>, News)>> = Mutex::new(Vec::new());
+/// News from a store job not yet read by a form.
+struct Waiting {
+    /// The store it came from, so a form reads only its own. A `Weak` rather
+    /// than an address: it keeps the address from being handed to another
+    /// store while the news waits.
+    store: Weak<dyn PasswordStore>,
+    news: News,
+    /// A refusal already said in the game ([`refusals_for_the_game`]).
+    said_in_game: bool,
+}
+
+static NEWS: Mutex<Vec<Waiting>> = Mutex::new(Vec::new());
 
 fn tell(store: &Weak<dyn PasswordStore>, news: News) {
     let mut all = NEWS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    all.retain(|(s, _)| s.strong_count() > 0);
-    all.push((store.clone(), news));
+    all.retain(|w| w.store.strong_count() > 0);
+    all.push(Waiting {
+        store: store.clone(),
+        news,
+        said_in_game: false,
+    });
+}
+
+/// The words of each refusal from `store`'s jobs not yet said in the game,
+/// each given once. A player who leaves from the game never sees the form,
+/// so a save refused as the game was entered is said there too. The news
+/// stays for the form ([`read_news`]): coming back to it, the player finds
+/// it on the error line as well.
+pub fn refusals_for_the_game(store: &Arc<dyn PasswordStore>) -> Vec<String> {
+    let mine = Arc::downgrade(store);
+    let mut all = NEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    all.iter_mut()
+        .filter(|w| Weak::ptr_eq(&w.store, &mine))
+        .filter_map(|w| match &w.news {
+            News::Refused(said) if !w.said_in_game => {
+                w.said_in_game = true;
+                Some(said.clone())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Brings the form up to date with what `store`'s jobs have done since it last
@@ -256,9 +290,9 @@ pub fn read_news(store: &Arc<dyn PasswordStore>, login: &mut Login) {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (mine, others) = std::mem::take(&mut *all)
             .into_iter()
-            .partition(|(s, _)| Weak::ptr_eq(s, &mine));
+            .partition(|w| Weak::ptr_eq(&w.store, &mine));
         *all = others;
-        mine.into_iter().map(|(_, n)| n).collect()
+        mine.into_iter().map(|w| w.news).collect()
     };
     for n in news {
         match n {
