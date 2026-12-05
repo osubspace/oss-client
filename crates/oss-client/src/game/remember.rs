@@ -38,7 +38,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Mutex, OnceLock, Weak};
+use std::sync::{Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use oss_credstore::{OpensWhenUsed, OsStore, PasswordStore, StoreError};
@@ -142,23 +142,41 @@ type Job = Box<dyn FnOnce() + Send>;
 /// arriving last and the password gone. On Linux, where each call is a question
 /// to the desktop's keyring that may take a while, two threads could finish
 /// either way round.
-fn queue() -> Option<&'static Mutex<Sender<Job>>> {
-    static QUEUE: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
-    QUEUE
-        .get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<Job>();
-            std::thread::Builder::new()
-                .name("password-store".into())
-                .spawn(move || {
-                    while let Ok(job) = rx.recv() {
-                        job();
-                    }
-                })
-                .map_err(|e| log::warn!("couldn't start the password store's thread: {e}"))
-                .ok()?;
-            Some(Mutex::new(tx))
+///
+/// Under test each test's thread has its own, so a test that holds its store's
+/// answers -- a slow keyring, on purpose -- does not hold up another test's.
+fn send(job: Job) -> bool {
+    #[cfg(not(test))]
+    {
+        static QUEUE: std::sync::OnceLock<Option<Mutex<Sender<Job>>>> = std::sync::OnceLock::new();
+        QUEUE
+            .get_or_init(|| start().map(Mutex::new))
+            .as_ref()
+            .is_some_and(|q| q.lock().is_ok_and(|tx| tx.send(job).is_ok()))
+    }
+    #[cfg(test)]
+    {
+        thread_local! {
+            static QUEUE: Option<Sender<Job>> = start();
+        }
+        QUEUE.with(|q| q.as_ref().is_some_and(|tx| tx.send(job).is_ok()))
+    }
+}
+
+/// Starts the store's thread: it runs each job sent to it, in order, until
+/// the sender is gone.
+fn start() -> Option<Sender<Job>> {
+    let (tx, rx) = mpsc::channel::<Job>();
+    std::thread::Builder::new()
+        .name("password-store".into())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                job();
+            }
         })
-        .as_ref()
+        .map_err(|e| log::warn!("couldn't start the password store's thread: {e}"))
+        .ok()?;
+    Some(tx)
 }
 
 /// Runs `job` with the store on the store's own thread, after any job asked for
@@ -174,9 +192,8 @@ fn in_background(
         job(store.as_ref());
         let _ = done.send(());
     });
-    match queue().map(|q| q.lock().map(|tx| tx.send(job))) {
-        Some(Ok(Ok(()))) => {}
-        _ => log::warn!("couldn't reach the password store"),
+    if !send(job) {
+        log::warn!("couldn't reach the password store");
     }
     finished
 }
@@ -189,9 +206,7 @@ pub fn finish_pending(within: Duration) {
     let job: Job = Box::new(move || {
         let _ = done.send(());
     });
-    if let Some(Ok(tx)) = queue().map(|q| q.lock())
-        && tx.send(job).is_ok()
-    {
+    if send(job) {
         let _ = finished.recv_timeout(within);
     }
 }
