@@ -177,7 +177,7 @@ pub fn options_with(
     Ok(Some(opts))
 }
 
-fn parse_args(
+pub(crate) fn parse_args(
     args: impl Iterator<Item = String>,
     mechanisms: &MechanismRegistry,
 ) -> Result<Option<app::Options>, String> {

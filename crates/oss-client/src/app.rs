@@ -481,27 +481,10 @@ impl App {
         let Some(run) = self.running.as_mut() else {
             return Ok(());
         };
-        let mut login = match run.front_end.take() {
-            Some(login) => login,
-            // This run never passed through the form, so one is made from the
-            // settings and from what the run was playing -- which `Login::load`
-            // lays over the file for us, the same way it does at start-up.
-            None => {
-                let base = match &self.options.mode {
-                    Mode::Zone(z) | Mode::Login(z) => z.clone(),
-                    _ => Box::new(Login::default().into_base()),
-                };
-                let mut l = Login::load(
-                    self.options.login_file.as_deref(),
-                    self.options.player_name.as_deref(),
-                    base,
-                );
-                if let Mode::Zone(opts) = &self.options.mode {
-                    l.ship = opts.ship;
-                }
-                l
-            }
-        };
+        let mut login = run
+            .front_end
+            .take()
+            .unwrap_or_else(|| form_for_run(&self.options));
         login.error = None;
         let recall = back_on_the_form(&mut login, ended, &self.vault);
         let (art, atlas) = load_art(&self.dir, &mut run.renderer)?;
@@ -1278,9 +1261,13 @@ impl App {
                     let mut idle = InputState::new(Default::default());
                     game.update(&mut idle);
                 }
-                if std::mem::take(&mut game.password_changed)
-                    && let Some(login) = run.front_end.as_mut()
-                {
+                // A run that went straight into the zone has no form yet:
+                // the one it will come back to is made now, so the change
+                // reaches it, and the store, all the same.
+                if std::mem::take(&mut game.password_changed) {
+                    let login = run
+                        .front_end
+                        .get_or_insert_with(|| form_for_run(&self.options));
                     a_new_password_was_sent(login, &self.vault);
                 }
                 if game.leave {
@@ -2249,6 +2236,26 @@ fn hand_deletes_to_the_store(
     {
         remember::forget_if_refused(&store, who, refused);
     }
+}
+
+/// The form a run comes back to when it never passed through one -- started
+/// straight into a zone from the command line: made from the settings and
+/// from what the run was playing, which [`Login::load`] lays over the file,
+/// the same way it does at start-up.
+fn form_for_run(options: &Options) -> Login {
+    let base = match &options.mode {
+        Mode::Zone(z) | Mode::Login(z) => z.clone(),
+        _ => Box::new(Login::default().into_base()),
+    };
+    let mut l = Login::load(
+        options.login_file.as_deref(),
+        options.player_name.as_deref(),
+        base,
+    );
+    if let Mode::Zone(opts) = &options.mode {
+        l.ship = opts.ship;
+    }
+    l
 }
 
 /// The game has sent the zone a new password for the player: the form's box
@@ -3934,6 +3941,37 @@ mod saved_password_on_the_form {
         f.wait_frames(20);
         assert_eq!(f.login.password, "", "the box is empty");
         assert!(f.frame(&[enter()]).is_none(), "Play sends nothing");
+        assert_eq!(
+            mem.load(&account("Pilot", B)).expect("read").as_deref(),
+            Some(SAVED_B),
+            "another zone's is kept"
+        );
+    }
+
+    /// A run that went straight into a zone from the command line has no form;
+    /// a new password sent from its game deletes the saved one for its name
+    /// and zone all the same, and the form it comes back to has an empty box,
+    /// not the old password the command line gave.
+    #[test]
+    fn a_new_password_sent_from_a_game_with_no_form_deletes_the_saved_one() {
+        let (f, mem) = Form::with_both();
+        let options = crate::cli::parse_args(
+            ["--server", A, "--name", "Pilot", "--password", "Old1"]
+                .into_iter()
+                .map(String::from),
+            &oss_session::security::MechanismRegistry::builtin(),
+        )
+        .expect("parsed")
+        .expect("options");
+        let mut front_end = None;
+        a_new_password_was_sent(
+            front_end.get_or_insert_with(|| form_for_run(&options)),
+            &f.vault,
+        );
+        assert!(gone_from(&mem, &account("Pilot", A)), "deleted");
+        let login = front_end.expect("a form");
+        assert_eq!((login.name.as_str(), login.server.as_str()), ("Pilot", A));
+        assert_eq!(login.password, "", "the box is empty");
         assert_eq!(
             mem.load(&account("Pilot", B)).expect("read").as_deref(),
             Some(SAVED_B),
