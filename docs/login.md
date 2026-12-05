@@ -35,13 +35,17 @@ the connection on to.
 - **Typed in the box**: what you typed is sent.
 - **Saved**: with a name and a zone filled in and the password box empty, the client looks for
   the password saved for that name and puts it in the box, unless you have typed or deleted
-  in the box for that name (below). Play pressed before it has been found
-  waits for it, for a second or so, rather than sending nothing. If it cannot be read, the
-  form says so and waits for you to type it.
+  in the box for that name (below). Play pressed before it has been found waits for it, for a
+  second or so, rather than sending nothing. If it cannot be read, the form says so and waits
+  for you to type it.
 - **On the command line**: `--server` with `--password` goes straight in with that password.
   `--server` with no `--password` uses the saved password for that name, if there is one,
-  and plays by itself once it is found, whichever zone it was saved at. With none saved, the start-up screen opens
-  filled in and waits for you to type the password.
+  and plays by itself once it is found, whichever zone it was saved at. With none saved, the
+  start-up screen opens filled in and waits for you to type the password.
+
+**The saved password goes to any zone you press Play at**, including one you have never
+visited and one where you have never used it: that zone receives it. Under older versions,
+which kept one for each zone, this could not happen.
 
 The box holds at most **31 characters**, the most a login can carry: one byte for each
 character, as the original clients send it. A `--password` longer than that is refused at
@@ -62,8 +66,11 @@ log. A machine with no password store has no Remember line.
 
 Zones on different account servers can know the same name with different passwords. The
 saved one is then sent to a zone that may not know it, which that zone counts as a wrong
-try. It costs only that one try: when the zone you picked refuses it as wrong, it is deleted
-(below), and it is not sent again until you type it.
+try. That costs one try: when the zone you picked refuses it as wrong, it is deleted (below),
+and it is not sent again until you type it. If the password store will not delete it, the
+client says so, never offers it while the delete is owed, and asks the store again at the
+next start, before anything is looked up. A wrong password from a server the zone sent the
+connection on to is different: see below.
 
 Older versions kept one saved password for each name in each zone. At each start, once the
 password store is found, the client makes those one: if every password an older version
@@ -91,10 +98,11 @@ saved password.
 
 A saved password comes back for that name in only two cases:
 
-- **A login to it gets in with Remember ticked, and the password is saved.** What is offered
-  then is the password that just got in. A login that gets in with Remember unticked, or that
-  a zone lets in without checking the password, saves nothing, so the box stays yours.
-- **You start the client again.** As at every start, the saved password is offered.
+- **A login with that name gets in with Remember ticked, and the password is saved.** What is
+  offered then is the password that just got in. A login that gets in with Remember unticked,
+  or that a zone lets in without checking the password, saves nothing, so the box stays yours.
+- **You start the client again.** As at every start, the saved password is offered, unless a
+  delete of it is owed (below).
 
 A saved password longer than 31 characters, kept by an older version, is cut to fit, and the
 form says that only its first 31 characters will be sent.
@@ -104,13 +112,16 @@ form says that only its first 31 characters will be sent.
 **Wrong password.** The box empties and the form says "Wrong password". The saved password
 for that name is not offered again on this form, at any zone. If the password refused was the
 saved one, the saved one is deleted, for every zone, with any an older version kept for that
-name. If it was typed, the saved one is deleted only when it
-is the same password. The same happens to a `--password` start that the zone refuses as
-wrong: the client ends, and a saved password that is the same one is deleted.
+name. If it was typed, the saved one is deleted only when it is the same password, and so is
+any an older version kept for that name holding it. The same happens to a `--password` start
+that the zone refuses as wrong: the client ends, and a saved password that is the same one is
+deleted.
 
 A wrong password from a server the zone sent the connection on to also empties the box, and
 the saved password is not offered again on this form. It is not deleted: only the zone you
-picked can say its saved password is wrong.
+picked can say its saved password is wrong. So the next time you start the client it is
+offered again, at every zone, one Enter from another try: untick Remember if you know it is
+wrong.
 
 **Any other refusal** (the zone is full, busy, or does not let this name in), and a login
 that times out, is cancelled or loses its connection, says nothing about the password. What
@@ -133,7 +144,9 @@ clients do. Nothing more is sent until you answer.
   to keep it.
 
 If the password store refuses to save or delete, the client says so: in the game if you are
-playing, and on the start-up screen's error line.
+playing, and on the start-up screen's error line. A delete it refuses is owed: `login.ini`
+keeps the name (never the password) until a delete goes through, the name's saved password
+is not offered meanwhile, and each start asks the store again.
 
 ## Bots
 
