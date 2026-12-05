@@ -199,6 +199,9 @@ pub struct Sandbox {
     pub open_settings: bool,
     /// The player asked for a screenshot; the app saves the next frame.
     pub screenshot_request: bool,
+    /// A new password for the player went to the zone
+    /// ([`chat::changes_own_password`]); the app deletes the saved one.
+    pub password_changed: bool,
     /// Pixel scale (game pixel → physical pixels), a quarter from 1 to 8.
     pub scale: f32,
     audio: Option<Audio>,
@@ -475,6 +478,7 @@ impl Sandbox {
             leave: false,
             open_settings: false,
             screenshot_request: false,
+            password_changed: false,
             scale: crate::config::to_quarter(scale).clamp(1.0, crate::config::SCALE_MAX),
             audio,
             net,
@@ -1249,6 +1253,7 @@ impl Sandbox {
                 };
                 net.session.send_chat(kind, target, &text);
                 net.flush();
+                self.password_changed |= chat::changes_own_password(kind, &text);
                 // Servers don't echo your own messages; commands get their reply.
                 // Your own line is shown as the type it was sent as, so it takes
                 // the same colours and the same name column as everyone else's.

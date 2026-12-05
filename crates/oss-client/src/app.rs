@@ -1270,6 +1270,11 @@ impl App {
                     let mut idle = InputState::new(Default::default());
                     game.update(&mut idle);
                 }
+                if std::mem::take(&mut game.password_changed)
+                    && let Some(login) = run.front_end.as_mut()
+                {
+                    a_new_password_was_sent(login, &self.vault);
+                }
                 if game.leave {
                     let ended = game.login_end();
                     game.disconnect();
@@ -2235,6 +2240,14 @@ fn hand_deletes_to_the_store(
     {
         remember::forget_if_refused(&store, who, refused);
     }
+}
+
+/// The game has sent the zone a new password for the player: the form's box
+/// empties, and the password saved for its name and zone is deleted at once.
+fn a_new_password_was_sent(login: &mut Login, vault: &remember::Vault) {
+    log::info!("a new password went to the zone: the saved one for this name and zone is deleted");
+    login.password_changed();
+    hand_deletes_to_the_store(login, None, vault);
 }
 
 /// The form comes back after a login made from it: what it carries is
@@ -3804,6 +3817,37 @@ mod saved_password_on_the_form {
                 "typed: {typed}"
             );
         }
+    }
+
+    /// A new password sent to the zone from the game deletes the saved one
+    /// for this name and zone, and empties the box: back on the form, Play
+    /// takes neither the old password nor the saved one. Another zone's saved
+    /// password is kept.
+    #[test]
+    fn a_new_password_sent_from_the_game_deletes_the_saved_one() {
+        use oss_proto::s2c::login_code;
+        let (mut f, mem) = Form::with_both();
+        f.filled();
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        let store: Arc<dyn PasswordStore> = mem.clone();
+        entered(
+            &mut f.login,
+            Some(&store),
+            Some(login_code::OK),
+            Some("Pilot"),
+        );
+        // In the game: ?password=New
+        a_new_password_was_sent(&mut f.login, &f.vault);
+        assert!(gone_from(&mem, &account("Pilot", A)), "deleted");
+        f.back(None);
+        f.wait_frames(20);
+        assert_eq!(f.login.password, "", "the box is empty");
+        assert!(f.frame(&[enter()]).is_none(), "Play sends nothing");
+        assert_eq!(
+            mem.load(&account("Pilot", B)).expect("read").as_deref(),
+            Some(SAVED_B),
+            "another zone's is kept"
+        );
     }
 
     /// Entering the game reopens the account to the store: a password typed

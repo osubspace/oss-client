@@ -181,6 +181,26 @@ pub fn private_sender(kind: u8, name: Option<&str>, text: &str) -> Option<String
     }
 }
 
+/// Whether a chat line sent as `kind` gives this zone a new password for the
+/// player: `?password=new`, as a billing server takes it, or `?passwd new` or
+/// `?local_password new` on a zone that keeps its own (`*` for `?` too). The
+/// password saved for this name and zone is then no longer the right one.
+/// Nothing for the command with no new password, which only asks how to use it,
+/// nor for one sent to a player in another zone or to a chat channel.
+pub fn changes_own_password(kind: u8, text: &str) -> bool {
+    if matches!(kind, chat_type::REMOTE_PRIVATE | chat_type::CHANNEL) {
+        return false;
+    }
+    let Some(command) = text.strip_prefix(['?', '*']) else {
+        return false;
+    };
+    let (name, new) = command.split_once(['=', ' ']).unwrap_or((command, ""));
+    ["password", "passwd", "local_password"]
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(name))
+        && !new.trim().is_empty()
+}
+
 /// Tab completion of the player name in `:partial` (or `::`-less `:name:` lines):
 /// the `cycle`-th match, alphabetically, as a complete `:name:` prefix. `None` when
 /// the line isn't a name being typed or nothing matches.
@@ -575,6 +595,37 @@ fn cycle_private(privates: &[String], current: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new password sent to this zone, by any of the commands for it.
+    #[test]
+    fn a_line_that_changes_the_players_own_password() {
+        for (kind, line) in [
+            (chat_type::PUBLIC, "?password=Invented12"),
+            (chat_type::PUBLIC, "?PASSWORD=Invented12"),
+            (chat_type::PUBLIC_MACRO, "*password=Invented12"),
+            (chat_type::PUBLIC, "?passwd Invented12"),
+            (chat_type::PUBLIC, "?local_password Invented12"),
+            (chat_type::PRIVATE, "?password=Invented12"),
+            (chat_type::FREQ, "?password=Invented12"),
+        ] {
+            assert!(changes_own_password(kind, line), "{kind} {line:?}");
+        }
+        for (kind, line) in [
+            // No new password: the zone answers with how to use it.
+            (chat_type::PUBLIC, "?password"),
+            (chat_type::PUBLIC, "?password="),
+            (chat_type::PUBLIC, "?passwd   "),
+            // Other commands, and chat.
+            (chat_type::PUBLIC, "?squadpassword=Invented12"),
+            (chat_type::PUBLIC, "?passwords"),
+            (chat_type::PUBLIC, "password=Invented12"),
+            // To a player in another zone, or a chat channel: not this zone.
+            (chat_type::REMOTE_PRIVATE, ":Someone:?password=Invented12"),
+            (chat_type::CHANNEL, "?password=Invented12"),
+        ] {
+            assert!(!changes_own_password(kind, line), "{kind} {line:?}");
+        }
+    }
 
     fn players() -> Vec<ChatPlayer> {
         [(1, "Alpha", 0), (2, "alfred", 1), (3, "Bravo", 1)]

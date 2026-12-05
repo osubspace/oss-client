@@ -623,6 +623,20 @@ impl Login {
         self.vault
     }
 
+    /// The player has given the zone a new password from the game: the one
+    /// in the box, and any saved for this name and zone, are no longer right.
+    /// The box empties, and the saved one is to be deleted.
+    pub fn password_changed(&mut self) {
+        self.password.clear();
+        self.recalled = None;
+        self.saved_in_box = false;
+        self.cut_in_box = false;
+        self.given_for_zone = None;
+        if let Some(who) = self.account() {
+            self.forget = Some(who);
+        }
+    }
+
     /// The account whose saved password should be deleted now, once.
     pub fn take_forget(&mut self) -> Option<String> {
         self.forget.take()
