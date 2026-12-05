@@ -11,6 +11,7 @@
 
 pub mod client;
 pub mod directory;
+pub mod lookup;
 pub mod machine;
 pub mod map;
 pub mod replay;

@@ -140,11 +140,22 @@ pub struct DirectoryClient {
 }
 
 impl DirectoryClient {
-    /// Starts asking `server` ("host:port", normally port 4990).
+    /// What a directory's name that resolves to no address is reported as.
+    pub const NOT_FOUND: &'static str = "directory address did not resolve";
+
+    /// Starts asking `server` ("host:port", normally port 4990). Looks the name
+    /// up on this thread: [`DirectoryClient::connect_to`] takes an address
+    /// found elsewhere, such as by a [`crate::lookup::Lookup`].
     pub fn connect(server: &str, min_players: u32) -> std::io::Result<Self> {
-        let addr = server.to_socket_addrs()?.next().ok_or_else(|| {
-            std::io::Error::new(ErrorKind::NotFound, "directory address did not resolve")
-        })?;
+        let addr = server
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| std::io::Error::new(ErrorKind::NotFound, Self::NOT_FOUND))?;
+        Self::connect_to(addr, min_players)
+    }
+
+    /// Starts asking the directory at `addr`.
+    pub fn connect_to(addr: SocketAddr, min_players: u32) -> std::io::Result<Self> {
         let socket = UdpSocket::bind(any_for(addr))?;
         socket.connect(addr)?;
         socket.set_nonblocking(true)?;
