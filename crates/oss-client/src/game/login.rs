@@ -206,9 +206,12 @@ pub struct Login {
     pub labels_when_saved: Option<String>,
     /// Names whose saved password the store was asked to delete and would
     /// not: an untick, a refusal as wrong, or a new password given in the
-    /// game. Kept in `login.ini` ([`mark_delete_owed`]) until a delete goes
-    /// through. While a name is here the store never fills its box, and the
-    /// first form with a store asks it to delete them again
+    /// game. So are those it could not be asked, or could not check against a
+    /// typed password refused as wrong. Kept in `login.ini`
+    /// ([`mark_delete_owed`]) until a delete goes through, or a password is
+    /// saved for the name after a login with it gets in. While a name is here
+    /// the store never fills its box, and the first form with a store, or the
+    /// first login to get in, asks it to delete them again
     /// ([`super::remember::retry_owed`]). A refused password the store would
     /// not delete would otherwise be back in the box at the next start, one
     /// Enter from a second wrong try.
@@ -789,6 +792,18 @@ impl Login {
     /// the password given with it: one the zone picked has just refused.
     pub fn take_forget_if(&mut self) -> Option<(String, String)> {
         self.forget_if.take()
+    }
+
+    /// A delete of `who`'s saved password with no password store this run to
+    /// ask: owed, here and in `login.ini`, for the first start with one
+    /// ([`Login::delete_owed`]).
+    pub fn owe_delete(&mut self, who: &str) {
+        if !self.delete_owed.iter().any(|w| w == who) {
+            self.delete_owed.push(who.to_string());
+        }
+        if let Some(path) = &self.file {
+            mark_delete_owed(path, who, true);
+        }
     }
 
     fn text_mut(&mut self) -> Option<&mut String> {

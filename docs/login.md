@@ -114,9 +114,9 @@ form says that only its first 31 characters will be sent.
 for that name is not offered again on this form, at any zone. If the password refused was the
 saved one, the saved one is deleted, for every zone, with any an older version kept for that
 name. If it was typed, the saved one is deleted only when it is the same password, and so is
-any an older version kept for that name holding it. The same happens to a `--password` start
-that the zone refuses as wrong: the client ends, and a saved password that is the same one is
-deleted.
+any an older version kept for that name holding it; when the password store cannot tell, the
+delete is owed (below). The same happens to a `--password` start that the zone refuses as
+wrong: the client ends, and a saved password that is the same one is deleted.
 
 A wrong password from a server the zone sent the connection on to also empties the box, and
 the saved password is not offered again on this form. It is not deleted: only the zone you
@@ -146,8 +146,13 @@ clients do. Nothing more is sent until you answer.
 
 If the password store refuses to save or delete, the client says so: in the game if you are
 playing, and on the start-up screen's error line. A delete it refuses is owed: `login.ini`
-keeps the name (never the password) until a delete goes through, the name's saved password
-is not offered meanwhile, and each start asks the store again.
+keeps the name (never the password), the name's saved password is not offered meanwhile,
+and each start asks the store again. So is a check it cannot make, for a typed password
+refused as wrong: the store is locked or did not answer in time, or an older version's entry
+holding that password will not go. The next start then deletes the name's saved password,
+which may have been the right one: you type it once more, rather than send a refused one a
+second time. The note ends when a delete goes through, or when a password is saved for the
+name after a login with it gets in.
 
 ## Bots
 

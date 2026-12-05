@@ -44,9 +44,11 @@
 //! * **I4** a saved password refused as wrong, untouched -- whole, or cut to
 //!   what a login carries -- by the zone picked is deleted, once the store has
 //!   it; a typed one the same as the one saved may be. A delete the store
-//!   refuses is owed: the name's box is never filled while it is, and the
-//!   next start's first form with a store asks again (**I4/owed**), unless a
-//!   password has been saved for the name since;
+//!   refuses is owed, and so is a typed one's check the store cannot make
+//!   (it cannot read, list or delete, or there is no store): the name's box
+//!   is never filled while it is, and the next start's first form with a
+//!   store asks again (**I4/owed**), unless a password has been saved for the
+//!   name since;
 //! * **I5** a password is saved only after the zone accepts and checks it,
 //!   under the name on the form, or as I9 adopts one at a start;
 //! * **I6** a box the player typed or deleted in stays the player's for that
@@ -686,6 +688,39 @@ struct Model {
     older_goes: BTreeSet<String>,
     /// Saves adopting older entries is to make: (name, password).
     adopt_saves: Vec<(String, String)>,
+    /// A refusal's check -- delete the saved password if it is the one
+    /// refused -- not yet handed to the store.
+    check_pending: Option<Check>,
+    /// Checks handed to the store, in the order it runs them. One the store
+    /// could not make is owed.
+    checks_out: Vec<Check>,
+    /// The check looking at its name's older entries: one that will not
+    /// list, read or go makes it owed, and those holding its password may go,
+    /// whatever the player has typed since.
+    older_check: Option<Check>,
+}
+
+/// A refusal's check, as the form hands it to the store
+/// (`remember::forget_if_refused`).
+#[derive(Clone, Debug)]
+struct Check {
+    name: String,
+    password: String,
+    /// A read of the name's entry was seen to fail, or to succeed, since the
+    /// check was handed over.
+    failed: bool,
+    read: bool,
+}
+
+/// Whether `login.ini` notes a delete owed for `who`.
+fn owed_in_file(file: &std::path::Path, who: &str) -> bool {
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .any(|l| {
+            l.split_once('=')
+                .is_some_and(|(k, v)| k.trim() == "delete owed" && v.trim() == who)
+        })
 }
 
 fn acct(name: &str, server: &str) -> Option<String> {
@@ -824,13 +859,20 @@ impl Model {
     /// A listing after a refusal as wrong of a typed password: the older
     /// entries holding a password refused for their name may go.
     fn refused_older(&mut self, kept: &BTreeMap<String, String>) {
+        let check = self.older_check.clone();
         for (e, p) in kept {
             let Some(n) = older_name(e) else {
                 continue;
             };
-            if self.refused.iter().any(|r| {
-                r.acct == n && !r.redirected && p.chars().take(BOX_MAX).eq(r.password.chars())
-            }) {
+            let holds = |pw: &str| p.chars().take(BOX_MAX).eq(pw.chars());
+            if self
+                .refused
+                .iter()
+                .any(|r| r.acct == n && !r.redirected && holds(&r.password))
+                || check
+                    .as_ref()
+                    .is_some_and(|c| c.name == n && holds(&c.password))
+            {
                 self.older_may_go.insert(e.clone());
             }
         }
@@ -1121,6 +1163,9 @@ struct Stats {
     /// Logins from a form the command line filled in with no password, each
     /// after an Enter or a click on Play.
     command_line_plays: u64,
+    /// Refusal checks whose name the store was seen both to read and to fail
+    /// to read, from a lookup still on its way: `login.ini` says which.
+    mixed_checks: u64,
     fills: u64,
     refused_wrong: u64,
     refused_other: u64,
@@ -1140,6 +1185,7 @@ impl Stats {
         self.connects += o.connects;
         self.held_plays_sent += o.held_plays_sent;
         self.command_line_plays += o.command_line_plays;
+        self.mixed_checks += o.mixed_checks;
         self.fills += o.fills;
         self.refused_wrong += o.refused_wrong;
         self.refused_other += o.refused_other;
@@ -1275,6 +1321,9 @@ impl World {
                 framed_with_store: false,
                 older_goes: BTreeSet::new(),
                 adopt_saves: Vec::new(),
+                check_pending: None,
+                checks_out: Vec::new(),
+                older_check: None,
             },
             stats: Stats::default(),
             wire,
@@ -1285,6 +1334,21 @@ impl World {
 
     fn dyn_store(&self) -> Arc<dyn PasswordStore> {
         self.store.clone()
+    }
+
+    /// As `hand_deletes_to_the_store`: once the vault has answered, a
+    /// refusal's check goes to the store, and with no store it is owed.
+    fn handed_over(&mut self) {
+        if matches!(self.vault, Vault::Asking(..)) {
+            return;
+        }
+        if let Some(c) = self.m.check_pending.take() {
+            if self.vault.store().is_some() {
+                self.m.checks_out.push(c);
+            } else {
+                self.m.delete_owed.insert(c.name);
+            }
+        }
     }
 
     /// The program starts: `App::resumed`, `Mode::Login`, or
@@ -1325,6 +1389,9 @@ impl World {
         self.m.retry_due = self.m.delete_owed.clone();
         self.m.adopt_next = matches!(vault_at, VaultAt::Ready);
         self.m.framed_with_store = false;
+        self.m.check_pending = None;
+        self.m.checks_out.clear();
+        self.m.older_check = None;
         match start {
             Start::Plain(_) => {
                 self.login = Login::load(Some(&self.file), None, Box::new(base_options()));
@@ -1384,18 +1451,43 @@ impl World {
         for op in ops {
             self.m.end_forget_job(Some(&op));
             match op {
-                Op::Load { who, got } => match got {
-                    Ok(v) => {
-                        self.m.answers.insert(who, v);
-                    }
-                    // Adopting a name's older entries stops at one it cannot
-                    // read, and leaves them all.
-                    Err(()) => {
-                        if let Some(n) = older_name(&who) {
-                            self.m.older_stay(&n);
+                Op::Load { who, got } => {
+                    // A refusal's check that cannot read the name's entry is
+                    // owed, in order with the rest: a save that follows ends it.
+                    // Each read is the first of that name's checks not yet
+                    // seen to read, or, with none left, a lookup's.
+                    let at = self
+                        .m
+                        .checks_out
+                        .iter()
+                        .position(|c| c.name == who && !c.failed && !c.read)
+                        .or_else(|| self.m.checks_out.iter().rposition(|c| c.name == who));
+                    if let Some(c) = at.map(|i| &mut self.m.checks_out[i]) {
+                        if got.is_ok() {
+                            c.read = true;
+                            self.m.older_check = Some(c.clone());
+                        } else {
+                            c.failed = true;
+                            self.m.delete_owed.insert(who.clone());
                         }
                     }
-                },
+                    match got {
+                        Ok(v) => {
+                            self.m.answers.insert(who, v);
+                        }
+                        // Adopting a name's older entries stops at one it
+                        // cannot read, and leaves them all; a refusal's check
+                        // that cannot read one is owed.
+                        Err(()) => {
+                            if let Some(n) = older_name(&who) {
+                                if self.m.older_check.as_ref().is_some_and(|c| c.name == n) {
+                                    self.m.delete_owed.insert(n.clone());
+                                }
+                                self.m.older_stay(&n);
+                            }
+                        }
+                    }
+                }
                 Op::List { got } => {
                     // A deletion that cannot list may leave older entries for
                     // a later start to adopt: it is owed.
@@ -1405,6 +1497,14 @@ impl World {
                     }
                     let deleting = self.m.forgot_name.take();
                     let adopting = deleting.is_none() && std::mem::take(&mut self.m.adopt_next);
+                    // A refusal's check that cannot list is owed.
+                    if got.is_err()
+                        && deleting.is_none()
+                        && !adopting
+                        && let Some(c) = &self.m.older_check
+                    {
+                        self.m.delete_owed.insert(c.name.clone());
+                    }
                     if let Ok(kept) = got {
                         if deleting.is_some() || adopting {
                             self.m.listed(&kept, deleting.as_deref());
@@ -1470,9 +1570,12 @@ impl World {
                 Op::Forget { who, ok } => {
                     self.stats.forgets += 1;
                     self.m.answers.remove(&who);
-                    if older_name(&who).is_some() {
+                    if let Some(n) = older_name(&who) {
                         if !ok && let Some(job) = &mut self.m.forget_job {
                             job.failed = true;
+                        }
+                        if !ok && self.m.older_check.as_ref().is_some_and(|c| c.name == n) {
+                            self.m.delete_owed.insert(n);
                         }
                         if !self.m.older_goes.remove(&who) && !self.m.older_may_go.remove(&who) {
                             return viol(
@@ -1518,6 +1621,25 @@ impl World {
         if !blocked {
             self.m.end_forget_job(None);
             self.m.older_may_go.clear();
+            // Every check handed over has run. One whose name was both read
+            // and not read -- a lookup on its way read it too, as the store
+            // failed or recovered -- is as `login.ini` says.
+            for c in std::mem::take(&mut self.m.checks_out) {
+                let a = c.name.clone();
+                match (c.failed, c.read) {
+                    (true, false) | (false, true) => {}
+                    (true, true) => {
+                        self.stats.mixed_checks += 1;
+                        if owed_in_file(&self.file, &a) {
+                            self.m.delete_owed.insert(a);
+                        } else {
+                            self.m.delete_owed.remove(&a);
+                        }
+                    }
+                    (false, false) => self.m.checks_out.push(c),
+                }
+            }
+            self.m.older_check = None;
             if self.on_form()
                 && self.m.framed_with_store
                 && let Some(w) = self.m.retry_due.first()
@@ -1700,6 +1822,9 @@ impl World {
                 );
             }
         }
+        // The frame handed the store any check a refusal left, once the vault
+        // had answered: recorded on the model the frame chose.
+        self.handed_over();
         if self.login.password != self.m.pw {
             self.m.follow();
         }
@@ -2017,16 +2142,32 @@ impl World {
                     if saved_untouched && self.m.unconfirmed_save.as_ref() != Some(a) {
                         self.m.owed_forgets.push(a.clone());
                         self.m.framed_since_owed = false;
-                    } else if saved_untouched || refused_is_saved {
-                        // Deleted if the store holds what was refused when
-                        // it gets to it: a save still on its way, or a typed
-                        // password equal to the saved one.
-                        self.m.allowed_forgets.push(a.clone());
+                    } else {
+                        // Anything else refused -- typed, or a save still on
+                        // its way -- the form asks the store to check against
+                        // the saved one, handed over as the form comes back
+                        // once the vault has answered.
+                        if !self.m.pw.is_empty() {
+                            self.m.check_pending = Some(Check {
+                                name: a.clone(),
+                                password: self.m.pw.clone(),
+                                failed: false,
+                                read: false,
+                            });
+                        }
+                        if saved_untouched || refused_is_saved {
+                            // Deleted if the store holds what was refused
+                            // when it gets to it: a save still on its way, or
+                            // a typed password equal to the saved one.
+                            self.m.allowed_forgets.push(a.clone());
+                        }
                     }
                 }
             }
             self.m.pw.clear();
             self.m.kind = Kind::Fresh;
+            // `back_on_the_form` hands the check over as the form comes back.
+            self.handed_over();
         } else {
             if ended.refused.is_some() {
                 self.stats.refused_other += 1;
@@ -2309,6 +2450,7 @@ impl World {
         }
         self.vault.wait(Duration::from_secs(2));
         hand_deletes_to_the_store(&mut self.login, None, &self.vault);
+        self.handed_over();
         // `remember::finish_pending` at exit: here every job asked for is
         // let finish, which is the kindest reading of a two-second wait.
         self.store.set_gate(false);

@@ -2212,18 +2212,26 @@ fn hand_deletes_to_the_store(
     if matches!(vault, remember::Vault::Asking(..)) {
         return;
     }
+    // With no store this run -- none on this machine, or one that did not
+    // answer in time -- a delete is owed, for the first start with one.
     if let Some(who) = login.take_forget() {
         if let Some(recall) = recall {
             recall.forgot(&who);
         }
-        if let Some(store) = vault.store() {
-            remember::forget(&store, who, login.file.clone());
+        match vault.store() {
+            Some(store) => {
+                remember::forget(&store, who, login.file.clone());
+            }
+            None => login.owe_delete(&who),
         }
     }
-    if let Some((who, refused)) = login.take_forget_if()
-        && let Some(store) = vault.store()
-    {
-        remember::forget_if_refused(&store, who, refused, login.file.clone());
+    if let Some((who, refused)) = login.take_forget_if() {
+        match vault.store() {
+            Some(store) => {
+                remember::forget_if_refused(&store, who, refused, login.file.clone());
+            }
+            None => login.owe_delete(&who),
+        }
     }
 }
 
@@ -6298,6 +6306,92 @@ mod saved_password_on_the_form {
         );
         let file = std::fs::read_to_string(&ini).unwrap_or_default();
         assert!(!file.contains("delete owed"), "{file:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The saved password typed from memory and refused as wrong, where the
+    /// store cannot check it: locked all run, no store this run, or an older
+    /// entry holding it that will not go. Each is owed, and the next start
+    /// deletes the name's saved password rather than offer it, one Enter from
+    /// a second wrong try.
+    #[test]
+    fn a_refusal_the_store_could_not_check_is_owed() {
+        use std::sync::atomic::Ordering;
+        let next_start_offers_nothing = |store: Arc<dyn PasswordStore>, ini: &std::path::Path| {
+            let mut f = form_from_file(store, ini);
+            f.wait_frames(60);
+            remember::finish_pending(Duration::from_secs(2));
+            f.wait_frames(10);
+            assert!(
+                f.login.password.is_empty(),
+                "the refused password is not offered"
+            );
+            assert!(f.login.delete_owed.is_empty(), "the delete went");
+            let file = std::fs::read_to_string(ini).unwrap_or_default();
+            assert!(!file.contains("delete owed"), "{file:?}");
+        };
+        let type_and_refuse = |f: &mut Form| {
+            f.login.focus_on(Field::Password);
+            f.type_text(SAVED);
+            assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+            f.back(WRONG);
+            remember::finish_pending(Duration::from_secs(2));
+            f.wait_frames(5);
+            assert!(!f.login.delete_owed.is_empty(), "owed");
+        };
+
+        // Locked all run.
+        let (dir, ini) = ini_for("unchecked-locked");
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&account("Pilot").expect("a name"), SAVED)
+            .expect("saved");
+        mem.lock(true);
+        let mut f = form_from_file(mem.clone(), &ini);
+        type_and_refuse(&mut f);
+        mem.lock(false);
+        next_start_offers_nothing(mem.clone(), &ini);
+        assert_eq!(
+            mem.load(&account("Pilot").expect("a name")).expect("read"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // No store this run.
+        let (dir, ini) = ini_for("unchecked-none");
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&account("Pilot").expect("a name"), SAVED)
+            .expect("saved");
+        let mut f = form_from_file(mem.clone(), &ini);
+        f.vault = Vault::None;
+        type_and_refuse(&mut f);
+        next_start_offers_nothing(mem.clone(), &ini);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Older entries holding it, which the store will not delete.
+        let (dir, ini) = ini_for("unchecked-older");
+        let store = Arc::new(RefusesDeletes::default());
+        store
+            .inner
+            .save(&format!("pilot@{A}"), SAVED)
+            .expect("saved");
+        store
+            .inner
+            .save(&format!("pilot@{B}"), SAVED)
+            .expect("saved");
+        store.inner.lock(true);
+        let mut f = form_from_file(store.clone(), &ini);
+        remember::finish_pending(Duration::from_secs(2));
+        store.inner.lock(false);
+        store.refuse.store(true, Ordering::SeqCst);
+        f.wait_frames(40);
+        assert!(f.login.password.is_empty(), "nothing of its own to offer");
+        type_and_refuse(&mut f);
+        store.refuse.store(false, Ordering::SeqCst);
+        next_start_offers_nothing(store.clone(), &ini);
+        assert!(
+            store.inner.accounts().expect("listed").is_empty(),
+            "the older entries went"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

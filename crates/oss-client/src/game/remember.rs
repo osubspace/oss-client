@@ -431,6 +431,12 @@ pub fn retry_owed(
 /// Deletes the saved password for `who` if it is `refused` -- whole, or cut to
 /// what the box holds -- which the zone picked has just refused as wrong. A
 /// different saved password is left: the zone said nothing about it.
+///
+/// A check the store cannot make -- it cannot read the saved password, or an
+/// older entry holding the refused one will not go -- is owed, as a refused
+/// delete is ([`forget`]): the next start deletes the name's saved password
+/// rather than offer one that may be the refused one, a second wrong try. If
+/// it was the right one, it is typed once more.
 pub fn forget_if_refused(
     store: &Arc<dyn PasswordStore>,
     who: String,
@@ -471,11 +477,13 @@ pub fn forget_if_refused(
         Ok(_) => {
             if let Err(e) = oss_credstore::forget_older_holding(s, &who, &is_refused) {
                 log::warn!("couldn't forget an older saved password for {who}: {e}");
+                owe(&news_owed, file.as_deref(), &who, true);
                 refused_delete(e);
             }
         }
         Err(e) => {
             log::warn!("couldn't read the saved password for {who}: {e}");
+            owe(&news_owed, file.as_deref(), &who, true);
             refused_delete(e);
         }
     })
