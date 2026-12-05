@@ -16,11 +16,15 @@ use winit::window::Window;
 pub use atlas::{AtlasBuilder, Region};
 pub use perf::{FrameWork, Perf, Stage};
 
+/// One sprite as the card reads it: drawn as an instance of two triangles,
+/// whose six corners the vertex shader takes from these numbers.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct Vertex {
-    pub pos: [f32; 2],
-    pub uv: [f32; 2],
+pub struct Sprite {
+    /// Left, top, right and bottom edges, in physical pixels.
+    pub rect: [f32; 4],
+    /// The texture's left, top, right and bottom, from 0 to 1.
+    pub uv: [f32; 4],
     pub color: [f32; 4],
 }
 
@@ -158,6 +162,7 @@ impl<T> Slots<T> {
     }
 }
 
+/// A run of sprites in the queue drawn from one texture: the first and how many.
 struct Batch {
     texture: TextureId,
     start: u32,
@@ -302,8 +307,9 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     textures: Slots<GpuTexture>,
     vbuf: wgpu::Buffer,
+    /// How many sprites `vbuf` holds.
     vbuf_capacity: usize,
-    vertices: Vec<Vertex>,
+    sprites: Vec<Sprite>,
     batches: Vec<Batch>,
     pub present_mode: wgpu::PresentMode,
     /// When set, the next rendered frame is also saved to this PNG file.
@@ -603,7 +609,7 @@ impl Renderer {
             blend: Some(wgpu::BlendState::ALPHA_BLENDING),
             write_mask: wgpu::ColorWrites::ALL,
         })];
-        let vertex_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
+        let sprite_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
         let sprite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sprite"),
             layout: Some(&sprite_layout),
@@ -612,9 +618,9 @@ impl Renderer {
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &vertex_attrs,
+                    array_stride: std::mem::size_of::<Sprite>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &sprite_attrs,
                 })],
             },
             fragment: Some(wgpu::FragmentState {
@@ -655,7 +661,7 @@ impl Renderer {
             cache: None,
         });
 
-        let vbuf_capacity = 16 * 1024;
+        let vbuf_capacity = 4 * 1024;
         let vbuf = Self::make_vbuf(&device, vbuf_capacity);
 
         Self {
@@ -673,7 +679,7 @@ impl Renderer {
             textures: Slots::default(),
             vbuf,
             vbuf_capacity,
-            vertices: Vec::new(),
+            sprites: Vec::new(),
             batches: Vec::new(),
             present_mode,
             capture: None,
@@ -686,10 +692,10 @@ impl Renderer {
         }
     }
 
-    fn make_vbuf(device: &wgpu::Device, vertices: usize) -> wgpu::Buffer {
+    fn make_vbuf(device: &wgpu::Device, sprites: usize) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sprite vertices"),
-            size: (vertices * std::mem::size_of::<Vertex>()) as u64,
+            label: Some("sprites"),
+            size: (sprites * std::mem::size_of::<Sprite>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
@@ -888,28 +894,21 @@ impl Renderer {
         let v0 = region.y as f32 / th;
         let u1 = (region.x + region.w) as f32 / tw;
         let v1 = (region.y + region.h) as f32 / th;
-        let v = |px: f32, py: f32, u: f32, vv: f32| Vertex {
-            pos: [px, py],
-            uv: [u, vv],
+        // The edges are the sums the six corners were once made of, so the card
+        // is given the same numbers for them.
+        let start = self.sprites.len() as u32;
+        self.sprites.push(Sprite {
+            rect: [x, y, x + w, y + h],
+            uv: [u0, v0, u1, v1],
             color,
-        };
-        let quad = [
-            v(x, y, u0, v0),
-            v(x + w, y, u1, v0),
-            v(x, y + h, u0, v1),
-            v(x + w, y, u1, v0),
-            v(x + w, y + h, u1, v1),
-            v(x, y + h, u0, v1),
-        ];
-        let start = self.vertices.len() as u32;
-        self.vertices.extend_from_slice(&quad);
+        });
         self.quad_px += (w.max(0.0) * h.max(0.0)) as u64;
         match self.batches.last_mut() {
-            Some(b) if b.texture == texture && b.start + b.count == start => b.count += 6,
+            Some(b) if b.texture == texture && b.start + b.count == start => b.count += 1,
             _ => self.batches.push(Batch {
                 texture,
                 start,
-                count: 6,
+                count: 1,
             }),
         }
     }
@@ -977,13 +976,13 @@ impl Renderer {
         self.queue
             .write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
 
-        if self.vertices.len() > self.vbuf_capacity {
-            self.vbuf_capacity = self.vertices.len().next_power_of_two();
+        if self.sprites.len() > self.vbuf_capacity {
+            self.vbuf_capacity = self.sprites.len().next_power_of_two();
             self.vbuf = Self::make_vbuf(&self.device, self.vbuf_capacity);
         }
-        if !self.vertices.is_empty() {
+        if !self.sprites.is_empty() {
             self.queue
-                .write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&self.vertices));
+                .write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&self.sprites));
         }
 
         self.perf.end(Stage::Write);
@@ -1018,11 +1017,17 @@ impl Renderer {
             }
             if !self.batches.is_empty() {
                 pass.set_pipeline(&self.sprite_pipeline);
-                pass.set_vertex_buffer(0, self.vbuf.slice(..));
+                let stride = std::mem::size_of::<Sprite>() as u64;
                 for b in &self.batches {
                     if let Some(t) = self.gpu(b.texture) {
                         pass.set_bind_group(1, &t.bind_group, &[]);
-                        pass.draw(b.start..b.start + b.count, 0..1);
+                        // The batch's own slice of the buffer, drawn from instance
+                        // 0, rather than a first instance other than 0, which not
+                        // every backend can take.
+                        let from = u64::from(b.start) * stride;
+                        let to = from + u64::from(b.count) * stride;
+                        pass.set_vertex_buffer(0, self.vbuf.slice(from..to));
+                        pass.draw(0..6, 0..b.count);
                         drawn += 1;
                     }
                 }
@@ -1076,7 +1081,7 @@ impl Renderer {
         self.perf.end(Stage::Present);
         if self.perf.on() {
             self.perf.work(FrameWork {
-                vertices: self.vertices.len() as u32,
+                sprites: self.sprites.len() as u32,
                 draws: drawn,
                 pixels: FrameWork::size(self.config.width, self.config.height),
                 quad_px: self.quad_px,
@@ -1190,7 +1195,7 @@ impl Renderer {
     }
 
     fn clear_queue(&mut self) {
-        self.vertices.clear();
+        self.sprites.clear();
         self.batches.clear();
         self.quad_px = 0;
     }

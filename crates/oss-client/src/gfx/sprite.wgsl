@@ -12,9 +12,12 @@ struct Globals {
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
 
+// One sprite, drawn as an instance of two triangles: `rect` and `uv` are its
+// left, top, right and bottom edges, on the screen and in the texture.
 struct VsIn {
-    @location(0) pos: vec2<f32>,
-    @location(1) uv: vec2<f32>,
+    @builtin(vertex_index) corner: u32,
+    @location(0) rect: vec4<f32>,
+    @location(1) uv: vec4<f32>,
     @location(2) color: vec4<f32>,
 };
 
@@ -27,9 +30,14 @@ struct VsOut {
 @vertex
 fn vs_main(v: VsIn) -> VsOut {
     var out: VsOut;
-    let ndc = v.pos / globals.screen * 2.0 - vec2<f32>(1.0, 1.0);
+    // The six corners in the order the two triangles take them: top left, top
+    // right, bottom left; top right, bottom right, bottom left.
+    let right = v.corner == 1u || v.corner == 3u || v.corner == 4u;
+    let bottom = v.corner == 2u || v.corner == 4u || v.corner == 5u;
+    let pos = vec2<f32>(select(v.rect.x, v.rect.z, right), select(v.rect.y, v.rect.w, bottom));
+    let ndc = pos / globals.screen * 2.0 - vec2<f32>(1.0, 1.0);
     out.clip = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
-    out.uv = v.uv;
+    out.uv = vec2<f32>(select(v.uv.x, v.uv.z, right), select(v.uv.y, v.uv.w, bottom));
     out.color = v.color;
     return out;
 }
