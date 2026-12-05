@@ -407,7 +407,7 @@ enum Ev {
         no_socket: bool,
     },
     EnterUp,
-    /// The mouse wheel over the zone list, by this many rows (app.rs:799-813):
+    /// The mouse wheel over the zone list, by this many rows (as the window's handler does):
     /// it picks a zone with no key and no click.
     Wheel(i32),
     StoreGate(bool),
@@ -1063,7 +1063,7 @@ impl World {
         self.store.clone()
     }
 
-    /// The program starts: `App::resumed`, `Mode::Login` (app.rs:633-672) or
+    /// The program starts: `App::resumed`, `Mode::Login`, or
     /// `Mode::Zone`.
     fn start(&mut self, start: Start) {
         let vault_at = match start {
@@ -1256,7 +1256,7 @@ impl World {
         // What the player sees before the frame.
         let was_focus = self.login.focused();
         let was_remember = self.login.remember;
-        // app.rs:941: the Remember line appears once the store says it is there.
+        // As `App` has it: the Remember line appears once the store says it is there.
         self.vault.poll();
         let vault = self.vault.store().is_some();
         let mut vis = Vis {
@@ -1439,7 +1439,7 @@ impl World {
                 self.m.follow();
                 self.check_sent(&o)?;
                 self.m.pending = None;
-                // app.rs:1013-1019: the form is kept as the last choice.
+                // As `App` has it: the form is kept as the last choice.
                 if !from_command_line {
                     self.login.save(&self.file);
                 }
@@ -1482,7 +1482,7 @@ impl World {
             // Esc on the form: the program ends, and is started again.
             self.kill(Start::Plain(VaultAt::Ready))?;
         } else if sandbox {
-            // app.rs:997-1011: the form is kept for the way back.
+            // As `App` has it: the form is kept for the way back.
             self.scr = Scr::Game { straight: None };
         }
         Ok(())
@@ -1554,7 +1554,7 @@ impl World {
         Ok(())
     }
 
-    /// The `Choice::Connect` arm (app.rs:1012-1055).
+    /// The `Choice::Connect` arm of `App`'s frame.
     fn connect(&mut self, o: ServerOptions, no_socket: bool) {
         let a = entry(&o.name, &o.server);
         let net = if no_socket {
@@ -1606,8 +1606,8 @@ impl World {
         }
     }
 
-    /// The form comes back: app.rs:1128-1162 from the connecting screen,
-    /// `back_to_front_end` (app.rs:480-526) from the game.
+    /// The form comes back: from the connecting screen, or through
+    /// `back_to_front_end` from the game.
     fn back(&mut self, ended: LoginEnd, from_game: bool) -> Result<(), Viol> {
         if from_game {
             self.login.error = None;
@@ -1686,7 +1686,7 @@ impl World {
 
     // -- the connecting screen -------------------------------------------------
 
-    /// One frame of the connecting screen (app.rs:1060-1127): the question
+    /// One frame of the connecting screen: the question
     /// over it, or Esc.
     fn connecting_frame(&mut self, keys: &[K], enter: Option<Ent>) -> Result<(), Viol> {
         let mut strokes: Vec<Stroke> = keys.iter().map(|k| stroke(*k)).collect();
@@ -1760,7 +1760,7 @@ impl World {
     }
 
     /// Back to the form from the connecting screen, or out of the program
-    /// when there was no form (app.rs:1118-1170).
+    /// when there was no form.
     fn leave_connecting(
         &mut self,
         give_up: Option<String>,
@@ -1817,7 +1817,7 @@ impl World {
         };
         match ev {
             ZoneEv::OfferNew if !conn.created => {
-                // app.rs:1064-1073
+                // As the connecting screen does.
                 conn.prompt = Some(Prompt::new_account(None, None));
                 conn.prompt_seen = None;
                 conn.guard = EnterGuard::new(self.now, self.enter_down);
@@ -1856,7 +1856,7 @@ impl World {
                     self.scr = Scr::Game { straight: None };
                     return Ok(());
                 };
-                // app.rs:1174-1196
+                // As `App` does when the zone lets the login in.
                 let shown = if caret {
                     format!("^{}", sent.opts.name)
                 } else {
@@ -1889,7 +1889,7 @@ impl World {
         }
     }
 
-    /// Leaving the game: `back_to_front_end` (app.rs:480-526).
+    /// Leaving the game: `back_to_front_end`.
     fn leave_game(&mut self, refused: Option<u8>) -> Result<(), Viol> {
         let Scr::Game { straight } = self.scr else {
             return Ok(());
@@ -1971,7 +1971,7 @@ impl World {
             }
             Ev::Wheel(rows) => {
                 if self.on_form() && !self.zones.is_empty() {
-                    // app.rs:803-812
+                    // As the window's mouse-wheel handler does.
                     let was = self.browser.selected;
                     self.browser.scroll_by(*rows);
                     self.login.focus_zones();
@@ -2586,7 +2586,7 @@ fn run_case(
 #[test]
 fn login_adversarial_model() {
     let budget = env_u64("OSS_ADV_STEPS", 30_000);
-    let first_seed = env_u64("OSS_ADV_SEED", 0x0B24_6000);
+    let first_seed = env_u64("OSS_ADV_SEED", 20_261_205);
     let case_len = env_u64("OSS_ADV_CASE", 250) as usize;
     let mut skip: BTreeSet<String> = std::env::var("OSS_ADV_SKIP")
         .unwrap_or_default()
@@ -2935,7 +2935,7 @@ impl Wire {
 #[test]
 fn login_adversarial_wire() {
     let budget = env_u64("OSS_ADV_WIRE_STEPS", 4_000);
-    let first_seed = env_u64("OSS_ADV_SEED", 0x0B24_6000) ^ 0x5157;
+    let first_seed = env_u64("OSS_ADV_SEED", 20_261_205) ^ 0x5157;
     let mut total = Stats::default();
     let mut cases = 0u64;
     let mut seed = first_seed;
