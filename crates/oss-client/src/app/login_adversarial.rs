@@ -1077,7 +1077,10 @@ impl World {
             VaultAt::Asking => {
                 let (tx, rx) = mpsc::channel();
                 self.vault_answer = Some(tx);
-                Vault::Asking(rx, Instant::now())
+                // Started a day ahead, so the real clock never reaches its
+                // give-up time: the model runs on simulated time, and a case
+                // slowed by a loaded machine must not end differently.
+                Vault::Asking(rx, Instant::now() + Duration::from_secs(24 * 3600))
             }
         };
         self.enter_down = false;
