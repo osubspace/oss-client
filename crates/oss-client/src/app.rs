@@ -1291,6 +1291,13 @@ impl App {
                     let mut idle = InputState::new(Default::default());
                     game.update(&mut idle);
                 }
+                // Play can be pressed before the store has said whether it
+                // is there; the game goes on asking, as the form did. A
+                // delete that waited for the answer goes once it is known.
+                self.vault.poll();
+                if let Some(login) = run.front_end.as_mut() {
+                    hand_deletes_to_the_store(login, None, &self.vault);
+                }
                 password_changed_in_the_game(
                     &mut game.password_changed,
                     &mut run.front_end,
