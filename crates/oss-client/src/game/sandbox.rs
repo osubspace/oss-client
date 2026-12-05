@@ -330,12 +330,15 @@ fn is_statbox_entry(e: &statbox::Entry, p: &oss_session::Player) -> bool {
         && *flags == p.flags
 }
 
-/// Sounds the game uses, loaded up front.
+/// Sounds the game uses, loaded up front: one left out is read, decoded and
+/// resampled on the game's thread the first time it plays, which for `goal`
+/// was several milliseconds in the middle of play.
 const SOUNDS: &[&str] = &[
     "gun1", "gun2", "gun3", "gun4", "bomb1", "bomb2", "bomb3", "bomb4", "ebomb1", "ebomb2",
     "ebomb3", "ebomb4", "mine1", "mine2", "mine3", "mine4", "explode0", "explode1", "explode2",
     "ebombex", "bounce", "warp", "multion", "multioff", "thrust", "rev", "prize", "repel", "burst",
-    "thor", "decoy", "rocket1", "stealth", "cloak", "xradar", "antiwarp", "off", "warppnt",
+    "thor", "decoy", "rocket1", "stealth", "cloak", "xradar", "antiwarp", "off", "warppnt", "flag",
+    "goal",
 ];
 
 /// Distance (pixels) at which positional sounds fade out completely.
