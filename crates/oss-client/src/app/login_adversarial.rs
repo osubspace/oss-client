@@ -1615,6 +1615,13 @@ impl World {
         if from_game {
             self.login.error = None;
         }
+        // What the store holds for the account, read before the form comes
+        // back: coming back may hand the store a delete, which its own thread
+        // can run before the rules below look.
+        let kept_before: Option<String> = self
+            .m
+            .acct()
+            .and_then(|a| self.store.st().kept.get(&a).cloned());
         self.recall = back_on_the_form(&mut self.login, ended, &self.vault);
         self.hold = None;
         self.held_for_command_line = false;
@@ -1645,7 +1652,7 @@ impl World {
                 // still on its way has been made.
                 let same = |s: &String| s.chars().take(BOX_MAX).eq(self.m.pw.chars());
                 let refused_is_saved = !self.m.pw.is_empty()
-                    && (self.store.st().kept.get(a).is_some_and(same)
+                    && (kept_before.as_ref().is_some_and(same)
                         || self.m.expect_save.iter().any(|(w, s)| w == a && same(s)));
                 if !ended.redirected {
                     if saved_untouched && self.m.unconfirmed_save.as_ref() != Some(a) {
