@@ -243,3 +243,76 @@ fn a_late_answer_from_a_rung_left_behind_is_not_taken() {
     );
     assert_eq!(wire.distinct_logins().len(), 1, "one login");
 }
+
+/// A zone answered OpenSec earlier in the run, so the client's automatic
+/// order is kept to it, and now the zone never answers at all. OpenSec is not
+/// left on the clock, so the order's later rungs are never tried and no login
+/// goes anywhere; and the connection still ends, at OpenSec's own limit,
+/// rather than waiting on. The ladder is built as the client builds it.
+#[test]
+fn a_kept_rung_to_a_zone_that_never_answers_ends_with_no_login() {
+    use oss_session::security::{ClientContext, MechanismRegistry, SecurityMode, client_handshake};
+    let registry = MechanismRegistry::builtin();
+    let rungs: Vec<String> =
+        match client_handshake(&registry, &SecurityMode::Auto, &ClientContext::new(7))
+            .expect("the automatic order")
+            .mechanism
+        {
+            MechanismInUse::Automatic(p) => p.rungs().map(|m| m.as_str().to_owned()).collect(),
+            other => panic!("a ladder, not {other:?}"),
+        };
+    assert!(rungs.len() > 1, "an order to step down: {rungs:?}");
+    assert_eq!(rungs[0], "opensec", "{rungs:?}");
+    let ctx = ClientContext::new(7).answered_before(id("opensec"));
+    let negotiation =
+        client_handshake(&registry, &SecurityMode::Auto, &ctx).expect("the automatic order");
+    let MechanismInUse::Automatic(progress) = negotiation.mechanism.clone() else {
+        panic!("a ladder");
+    };
+    let cfg = SessionConfig {
+        name: NAME.into(),
+        password: PASSWORD.into(),
+        ..Default::default()
+    };
+    let mut s = Session::with_negotiation(cfg, 0, negotiation);
+    s.set_local_endpoint(0x7F00_0001, 1000);
+    // Well past every limit a rung or the connection has.
+    const WATCH_MS: u64 = 120_000;
+    let mut sent = Vec::new();
+    let mut closed_at = None;
+    let mut connected = false;
+    for now in (0..WATCH_MS).step_by(10) {
+        s.tick(now);
+        while let Some(d) = s.poll_transmit() {
+            sent.push(d);
+        }
+        assert_eq!(progress.current().as_str(), "opensec", "at {now} ms");
+        while let Some(ev) = s.poll_event() {
+            match ev {
+                SessionEvent::Connected => connected = true,
+                SessionEvent::Closed(_) if closed_at.is_none() => closed_at = Some(now),
+                _ => {}
+            }
+        }
+        if closed_at.is_some() {
+            break;
+        }
+    }
+    let closed_at = closed_at.expect("the connection ends");
+    // Kept: it outlasted the time a rung is given before the next is tried,
+    // and ended at OpenSec's own limit for an answer.
+    assert!(
+        (10_000..=11_000).contains(&closed_at),
+        "ended at {closed_at} ms"
+    );
+    assert!(closed_at > STEP_AFTER_MS);
+    assert!(!connected, "nothing connected");
+    assert!(progress.established().is_none(), "no rung won");
+    assert!(!sent.is_empty(), "OpenSec was tried");
+    assert!(
+        !sent
+            .iter()
+            .any(|d| has(d, PASSWORD.as_bytes()) || has(d, NAME.as_bytes())),
+        "no login was sent"
+    );
+}
