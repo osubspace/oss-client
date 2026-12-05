@@ -2215,6 +2215,11 @@ fn form_frame(
             remember::forget(&store, who);
         }
     }
+    if let Some((who, refused)) = login.take_forget_if()
+        && let Some(store) = vault.store()
+    {
+        remember::forget_if_refused(&store, who, refused);
+    }
     (choice, from_command_line)
 }
 
@@ -3691,6 +3696,60 @@ mod saved_password_on_the_form {
             }
         }
         assert_eq!(sent.as_deref(), Some(SAVED));
+    }
+
+    /// A password typed before the store had filled the box, the same as the
+    /// saved one, refused as wrong by the zone picked: the saved copy has just
+    /// been proved wrong too, and is deleted, so the next start does not offer
+    /// it. The same for the first 31 characters of a saved password cut to fit.
+    /// A different password refused leaves the saved one; and so does the
+    /// same one refused by a server a redirect led to.
+    #[test]
+    fn a_refused_password_equal_to_the_saved_one_deletes_it() {
+        let long = format!("{SAVED}{}", "z".repeat(30));
+        for (saved, typed) in [
+            (SAVED.to_string(), SAVED.to_string()),
+            (long.clone(), long[..31].to_string()),
+        ] {
+            let mem = Arc::new(MemoryStore::default());
+            mem.save(&account("Pilot", A), &saved).expect("saved");
+            let mut f = Form::new(mem.clone());
+            // Typed at once, before the store has been asked.
+            f.type_text(&typed);
+            assert_eq!(f.login.password_source(), "typed");
+            assert_eq!(f.play(&[enter()]), (A.into(), typed.clone()));
+            f.back(WRONG);
+            f.frame(&[]);
+            assert!(gone_from(&mem, &account("Pilot", A)), "{typed:?}: deleted");
+        }
+
+        let (mut f, mem) = Form::with_both();
+        f.type_text("Different1");
+        assert_eq!(f.play(&[enter()]), (A.into(), "Different1".into()));
+        f.back(WRONG);
+        f.wait_frames(30);
+        assert_eq!(
+            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            Some(SAVED),
+            "a different one refused: kept"
+        );
+
+        let (mut f, mem) = Form::with_both();
+        f.type_text(SAVED);
+        assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+        f.recall = back_on_the_form(
+            &mut f.login,
+            LoginEnd {
+                refused: WRONG,
+                redirected: true,
+            },
+        );
+        f.wait_frames(30);
+        assert_eq!(
+            mem.load(&account("Pilot", A)).expect("read").as_deref(),
+            Some(SAVED),
+            "refused by a redirect's server: kept"
+        );
     }
 
     /// Entering the game reopens the account to the store: a password typed

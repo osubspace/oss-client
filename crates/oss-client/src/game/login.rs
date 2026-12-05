@@ -173,6 +173,13 @@ pub struct Login {
     /// The account whose saved password the player has just unticked, for the
     /// screen to delete at once.
     forget: Option<String>,
+    /// An account, and the password the zone picked has just refused as wrong
+    /// for it, typed rather than filled in by the store: the screen deletes the
+    /// saved password if it is that same one (or begins with it, cut to fit
+    /// the box), since the zone has just proved it wrong too. Typed quickly,
+    /// before the store had looked, the saved password is often exactly what
+    /// was typed; kept, the next start would offer it again.
+    forget_if: Option<(String, String)>,
     /// Everything the command line asked for that this form does not own.
     ///
     /// [`Self::submit`] lays its own five fields over this rather than building a
@@ -206,6 +213,7 @@ impl fmt::Debug for Login {
             .field("typed_for", &self.typed_for)
             .field("vault", &self.vault)
             .field("forget", &self.forget)
+            .field("forget_if", &self.forget_if.as_ref().map(|(who, _)| who))
             .field("base", &self.base)
             .finish()
     }
@@ -237,6 +245,7 @@ impl Default for Login {
             typed_for: None,
             vault: false,
             forget: None,
+            forget_if: None,
             base: Box::new(ServerOptions {
                 server: String::new(),
                 name: String::new(),
@@ -536,7 +545,8 @@ impl Login {
     /// the saved password is not offered in its place -- it may be the very
     /// password just refused, typed before the store had looked -- and if
     /// what was refused was the saved password itself, untouched, it is
-    /// deleted from the store. A timeout, a cancel or a lost
+    /// deleted from the store; if it was typed, the saved one is deleted only
+    /// if it is the same password. A timeout, a cancel or a lost
     /// connection says nothing about the password: what was sent comes back
     /// in the box like a saved one -- the first key replaces it, and it goes
     /// if the name or zone changes -- and the saved password is offered again.
@@ -560,6 +570,8 @@ impl Login {
                 }
                 if picked_zone && saved_in_box {
                     self.forget = Some(who.clone());
+                } else if picked_zone && !self.password.is_empty() {
+                    self.forget_if = Some((who.clone(), self.password.clone()));
                 }
             }
             let hint = beyond_ascii(&self.name) || beyond_ascii(&self.password);
@@ -600,6 +612,12 @@ impl Login {
     /// The account whose saved password should be deleted now, once.
     pub fn take_forget(&mut self) -> Option<String> {
         self.forget.take()
+    }
+
+    /// The account whose saved password should be deleted now, once, if it is
+    /// the password given with it: one the zone picked has just refused.
+    pub fn take_forget_if(&mut self) -> Option<(String, String)> {
+        self.forget_if.take()
     }
 
     fn text_mut(&mut self) -> Option<&mut String> {

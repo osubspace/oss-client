@@ -188,6 +188,31 @@ pub fn forget(store: &Arc<dyn PasswordStore>, who: String) -> Receiver<()> {
     })
 }
 
+/// Deletes the saved password for `who` if it is `refused` -- whole, or cut to
+/// what the box holds -- which the zone picked has just refused as wrong. A
+/// different saved password is left: the zone said nothing about it.
+pub fn forget_if_refused(
+    store: &Arc<dyn PasswordStore>,
+    who: String,
+    refused: String,
+) -> Receiver<()> {
+    in_background(store, move |s| match s.load(&who) {
+        Ok(Some(saved))
+            if saved
+                .chars()
+                .take(super::login::MAX_PASSWORD)
+                .eq(refused.chars()) =>
+        {
+            match s.forget(&who) {
+                Ok(()) => log::info!("forgot the saved password for {who}: the zone refused it"),
+                Err(e) => log::warn!("couldn't forget the saved password for {who}: {e}"),
+            }
+        }
+        Ok(_) => {}
+        Err(e) => log::warn!("couldn't read the saved password for {who}: {e}"),
+    })
+}
+
 /// The zone has accepted the login made from `login`: keep the password if
 /// Remember is ticked.
 ///
