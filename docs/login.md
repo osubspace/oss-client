@@ -67,8 +67,11 @@ and Backspace clears it. If you change the name or the zone while it is still th
 untouched, it is taken out, and the saved password for the new name and zone is offered
 instead.
 
-Once you have typed or deleted in the box for a name and zone, the box is yours: the saved
-password is not put back in it, however long it stays empty.
+Once you have typed or deleted in the box for a name and zone, the box is yours for that name
+and zone: the saved password is not put back in it, however long it stays empty, and not when
+you pick another name or zone and come back. Only a login to that name and zone that gets in
+has it offered again; so does starting the client again. Another name or zone you have not
+typed for is still offered its own saved password.
 
 A saved password longer than 31 characters, kept by an older version, is cut to fit, and the
 form says that only its first 31 characters will be sent.
@@ -88,8 +91,9 @@ picked can say its saved password is wrong.
 **Any other refusal** (the zone is full, busy, or does not let this name in), and a login
 that times out, is cancelled or loses its connection, says nothing about the password. What
 was sent comes back in the box, like a saved password: the first key replaces it, and it
-goes if the name or zone changes. The saved password is offered again. Each refusal says in
-its own words whether trying again can help.
+goes if the name or zone changes. The saved password is still offered, unless you have
+typed or deleted in the box for that name and zone (above). Each refusal says in its own
+words whether trying again can help.
 
 **A name the zone does not know.** The client asks whether to create it, as the original
 clients do. Nothing more is sent until you answer.
