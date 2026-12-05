@@ -412,6 +412,45 @@ fn an_unknown_name_is_offered_and_created_on_the_same_connection() {
     assert_eq!(cfg.timezone_bias, oss_session::machine::timezone_bias());
 }
 
+/// A no to the zone's offer to create the name, on the wire: the connecting
+/// screen's no is a disconnect. The zone is told, and no second login goes
+/// out, then or after.
+#[test]
+fn a_no_to_creating_the_name_sends_no_second_login() {
+    let mut now = 1_000u64;
+    let mut server = vie_server();
+    let cfg = SessionConfig {
+        name: "newbie".into(),
+        password: "pw".into(),
+        want_lvz: true,
+        ..Default::default()
+    };
+    let mut client = Session::new(cfg, now, 0xBEEF);
+    let mut zone = Zone {
+        names: Names::AskFirst,
+        ..Default::default()
+    };
+    let mut offered = false;
+    for _ in 0..300 {
+        offered |= step(&mut client, &mut server, &mut zone, &mut now)
+            .iter()
+            .any(|e| matches!(e, SessionEvent::NewUserRequired { .. }));
+        if offered {
+            break;
+        }
+    }
+    assert!(offered);
+    assert_eq!(zone.logins, [0]);
+    client.disconnect();
+    assert!(!client.new_user_offered(), "nothing is waiting any more");
+    assert!(!client.create_account(), "and a yes now sends nothing");
+    for _ in 0..300 {
+        step(&mut client, &mut server, &mut zone, &mut now);
+    }
+    assert!(zone.disconnected, "the zone was told");
+    assert_eq!(zone.logins, [0], "one login, no second");
+}
+
 /// `SessionConfig::new_user` answers the offer by itself, for scripts and the
 /// bot. It still waits to be told the name is new: it can never create an
 /// account the zone did not first say was unknown.
