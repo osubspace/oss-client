@@ -656,6 +656,8 @@ struct Vis {
     focus: Field,
     selected: usize,
     toggled: bool,
+    /// Whether Remember is ticked, as the frame's keys and clicks leave it.
+    remember: bool,
 }
 
 struct Seen<'a> {
@@ -759,8 +761,18 @@ impl Model {
 
     fn toggle(&mut self, v: &mut Vis) {
         v.toggled = true;
+        v.remember = !v.remember;
+        if v.remember {
+            return;
+        }
         if !self.name.trim().is_empty() {
             self.allowed_forgets.push(entry(&self.name, &self.server));
+        }
+        // Unticking deletes the saved password, so what the box holds is no
+        // longer it: still untouched, but a later refusal of it has nothing
+        // saved to delete.
+        if let Kind::Saved { acct, .. } = &self.kind {
+            self.kind = Kind::Returned { acct: acct.clone() };
         }
     }
 
@@ -1273,6 +1285,7 @@ impl World {
             },
             selected: self.browser.selected,
             toggled: false,
+            remember: was_remember,
         };
 
         // The model's frame, with and without the store filling the box first.
@@ -1288,7 +1301,11 @@ impl World {
         let filled = self.m.may_fill(vault).map(|saved| {
             let mut m = self.m.clone();
             m.fill(&saved);
-            let mut v = vis;
+            // Filling ticks Remember.
+            let mut v = Vis {
+                remember: true,
+                ..vis
+            };
             m.apply(&mut v, &seen, keys, click);
             (m, v)
         });
