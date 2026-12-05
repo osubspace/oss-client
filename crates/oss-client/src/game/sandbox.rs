@@ -3003,7 +3003,7 @@ impl Sandbox {
             }
             y -= 14.0;
         }
-        for line in self.chat.lines(width, rows).iter().rev() {
+        for line in self.chat.lines_kept(width, rows).iter().rev() {
             if !line.prefix.is_empty() {
                 c.text(r, 4.0, y, line.prefix_color, &line.prefix);
             }
