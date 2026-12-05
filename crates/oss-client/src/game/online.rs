@@ -9,8 +9,8 @@ use std::time::Instant;
 use oss_session::map::{MapCache, default_cache_dir};
 use oss_session::replay::{Player as ReplayPlayer, Recorder};
 use oss_session::security::{
-    Identities, KnownServers, MechanismRegistry, SecurityMode, client_handshake, context,
-    fingerprint,
+    Identities, KnownServers, MechanismId, MechanismInUse, MechanismRegistry, SecurityMode,
+    client_handshake, context, fingerprint,
 };
 use oss_session::udp::UdpDriver;
 use oss_session::{Profile, RegistrationForm, Session, SessionConfig, SessionEvent, State};
@@ -267,6 +267,28 @@ fn session_config(
     })
 }
 
+/// Zones that have answered a mechanism of the automatic order on this run,
+/// and which, by address: kept for the rest of the run.
+static ANSWERED: std::sync::Mutex<std::collections::BTreeMap<String, MechanismId>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The mechanism of the automatic order `server` answered on this run, if any.
+fn answered_before(server: &str) -> Option<MechanismId> {
+    ANSWERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(server)
+        .cloned()
+}
+
+/// `server` answered `id`, a mechanism of the automatic order.
+fn remember_answered(server: &str, id: &MechanismId) {
+    ANSWERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(server.to_owned(), id.clone());
+}
+
 impl Online {
     /// The zone's address and how the session to it is encrypted.
     ///
@@ -280,6 +302,10 @@ impl Online {
     }
 
     /// Opens a session to the zone.
+    ///
+    /// A zone that has answered a mechanism of the automatic order before, on
+    /// this run, is not stepped below it for want of an answer: lost datagrams
+    /// on the way to it are not taken for a zone that does not speak it.
     ///
     /// `supplied` holds the mechanisms and the client; [`Supplied::default`] is
     /// this repository's own, which is what the binary here passes. See
@@ -340,12 +366,17 @@ impl Online {
         });
         // A key on record is OpenSec's, so `auto` then uses OpenSec alone; a
         // mechanism asked for by name wins over it.
-        let negotiation = client_handshake(
-            &supplied.mechanisms,
-            &opts.security,
-            &context(seed, pin, identity),
-        )
-        .map_err(|e| format!("--security {}: {e}", opts.security))?;
+        let mut ctx = context(seed, pin, identity);
+        if let Some(id) = answered_before(&opts.server) {
+            log::info!(
+                "{} answered {} before: not stepping below it",
+                opts.server,
+                id.as_str()
+            );
+            ctx = ctx.answered_before(id);
+        }
+        let negotiation = client_handshake(&supplied.mechanisms, &opts.security, &ctx)
+            .map_err(|e| format!("--security {}: {e}", opts.security))?;
         let mut session = Session::with_negotiation(cfg, now, negotiation);
         if let Some(path) = &opts.record {
             let started = std::time::SystemTime::now()
@@ -518,6 +549,13 @@ impl Online {
                     let cipher = self.session.cipher_name().unwrap_or("?");
                     self.status = format!("Logging in ({cipher})...");
                     log::info!("connected to {} with {cipher}", self.server);
+                    // The zone answered this mechanism of the automatic
+                    // order: a later connection to it keeps to it.
+                    if let Some(MechanismInUse::Automatic(progress)) = self.session.mechanism()
+                        && let Some(id) = progress.established()
+                    {
+                        remember_answered(&self.server, id);
+                    }
                     // Trust on first use: remember an OpenSec server's key.
                     if let (false, Some(key)) = (self.pinned, self.session.server_key()) {
                         match self.known.remember(&self.server, key) {
@@ -1284,6 +1322,66 @@ mod tests {
             machine_id_file: None,
             new_user: false,
         }
+    }
+
+    /// A zone that answered a mechanism of the automatic order is kept to it
+    /// for the rest of the run: the next connection to it tells the ladder so,
+    /// and a connection to another zone does not.
+    #[test]
+    fn a_zone_that_answered_a_mechanism_is_kept_to_it_on_this_run() {
+        struct AtOnce;
+        impl oss_net::Handshake for AtOnce {
+            fn on_datagram(&mut self, _: u64, _: &[u8], _: &mut Vec<Vec<u8>>) -> oss_net::Step {
+                oss_net::Step::Pending
+            }
+            fn poll(&mut self, _: u64, _: &mut Vec<Vec<u8>>) -> oss_net::Step {
+                oss_net::Step::Established(Box::new(oss_net::NullCipher))
+            }
+        }
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let at_once = {
+            let seen = Arc::clone(&seen);
+            Mechanism::new(
+                "at-once@example.org",
+                "At once",
+                Era::Modern,
+                Mechanism::STRENGTH_OPENSEC + 1,
+                oss_session::security::Selection::Automatic,
+            )
+            .unwrap()
+            .client(move |ctx| {
+                let kept = ctx.answered_before.as_ref().map(|m| m.as_str().to_owned());
+                seen.lock().unwrap().push(kept);
+                Box::new(AtOnce)
+            })
+        };
+        let mut supplied = Supplied::default();
+        supplied.mechanisms.register(at_once).unwrap();
+        // Addresses of this test's own, since what is kept lasts the run.
+        let mut opts = options();
+        opts.server = "127.0.0.1:5101".into();
+        let mut net = Online::connect(&opts, (800, 600), &supplied).expect("a local socket");
+        let start = std::time::Instant::now();
+        while super::answered_before(&opts.server).is_none()
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            net.pump();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            super::answered_before(&opts.server).map(|m| m.as_str().to_owned()),
+            Some("at-once@example.org".to_owned()),
+            "kept once connected"
+        );
+        drop(net);
+        let _again = Online::connect(&opts, (800, 600), &supplied).expect("a local socket");
+        let mut other = options();
+        other.server = "127.0.0.1:5102".into();
+        let _other = Online::connect(&other, (800, 600), &supplied).expect("a local socket");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [None, Some("at-once@example.org".to_owned()), None]
+        );
     }
 
     /// The seam the graphical client gains: a mechanism a build outside this
