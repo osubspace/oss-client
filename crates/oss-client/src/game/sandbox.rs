@@ -618,7 +618,6 @@ impl Sandbox {
         &self.world.ships[self.me_index()]
     }
 
-    /// "name(bounty)" for another player's ship, online.
     /// Writes the label Continuum shows beside another player's ship onto `out`: a
     /// crown if they wear one, their name, and their bounty in brackets. False,
     /// writing nothing, when no player has that ship's id.
