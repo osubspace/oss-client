@@ -510,8 +510,14 @@ impl Login {
         self.remember = !self.remember;
         // The player's own choice from here on, whatever set it before.
         self.remember_for = None;
-        if !self.remember && !self.name.trim().is_empty() {
-            self.forget = Some(oss_credstore::account(&self.name, &self.server));
+        if !self.remember {
+            // Deleted now, so what is in the box is no longer the saved
+            // password: a later refusal has nothing saved to delete.
+            self.saved_in_box = false;
+            self.cut_in_box = false;
+            if !self.name.trim().is_empty() {
+                self.forget = Some(oss_credstore::account(&self.name, &self.server));
+            }
         }
     }
 
@@ -860,6 +866,27 @@ fn parse_ship(v: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unticking Remember deletes the saved password, so what is in the box is
+    /// no longer marked as it: a later wrong-password refusal does not ask for
+    /// the same entry to be deleted a second time.
+    #[test]
+    fn unticking_remember_unmarks_the_saved_password() {
+        let mut l = Login {
+            name: "Pilot".into(),
+            server: "zone.example:5000".into(),
+            remember: true,
+            password: "Invented12".into(),
+            saved_in_box: true,
+            ..Login::default()
+        };
+        l.set_vault(true);
+        l.toggle_remember();
+        assert!(!l.saved_in_box && !l.cut_in_box, "unmarked");
+        assert!(l.take_forget().is_some(), "the untick deletes it");
+        l.came_back(true, true);
+        assert_eq!(l.take_forget(), None, "no second delete");
+    }
 
     /// The keystrokes a frame of these keys and this text arrives as.
     ///
