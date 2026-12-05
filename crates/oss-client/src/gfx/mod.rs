@@ -331,6 +331,80 @@ pub struct Renderer {
     uploaded: u64,
     /// The last frame handed to the GPU, for [`Renderer::finish`].
     last_submission: Option<wgpu::SubmissionIndex>,
+    /// What times the card's own work on a frame, on an offscreen renderer
+    /// whose card can write timestamps; `None` otherwise.
+    pass_timer: Option<PassTimer>,
+}
+
+/// Two timestamps the card writes at the start and the end of the frame's
+/// render pass, and the buffers that bring them back: the card's own time for
+/// the frame, which the processor's clock cannot see. Only `--bench` has one,
+/// so a window's frame is never held up reading it back.
+struct PassTimer {
+    set: wgpu::QuerySet,
+    /// Where the card resolves the two timestamps.
+    resolved: wgpu::Buffer,
+    /// A copy the processor can map.
+    read: wgpu::Buffer,
+    /// Nanoseconds per timestamp tick.
+    period: f32,
+    /// Timestamps were written by the last frame and not yet read.
+    pending: bool,
+}
+
+impl PassTimer {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let buffer = |label, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: 2 * std::mem::size_of::<u64>() as u64,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        Some(Self {
+            set: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("pass timer"),
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            }),
+            resolved: buffer(
+                "pass timer resolved",
+                wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            ),
+            read: buffer(
+                "pass timer read",
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            ),
+            period: queue.get_timestamp_period(),
+            pending: false,
+        })
+    }
+
+    /// The card's time between the two timestamps of the frame just finished,
+    /// once the GPU is done with it; `None` if it wrote none or they make no sense.
+    fn read(&mut self, device: &wgpu::Device) -> Option<std::time::Duration> {
+        if !std::mem::take(&mut self.pending) {
+            return None;
+        }
+        self.read.map_async(wgpu::MapMode::Read, .., |_| {});
+        let wait = wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(2)),
+        };
+        device.poll(wait).ok()?;
+        let took = self.read.get_mapped_range(..).ok().and_then(|data| {
+            let stamps: &[u64] = bytemuck::cast_slice(&data);
+            let ticks = stamps.get(1)?.checked_sub(*stamps.first()?)?;
+            let ns = ticks as f64 * f64::from(self.period);
+            (ns.is_finite() && ns >= 0.0).then(|| std::time::Duration::from_nanos(ns as u64))
+        });
+        self.read.unmap();
+        took
+    }
 }
 
 /// Whether an environment variable is set to something other than `0`. Used by
@@ -385,7 +459,7 @@ impl Renderer {
             }
         }
         log::info!("GPU: {:?}", adapter.get_info());
-        let (device, queue) = Self::device(&adapter)?;
+        let (device, queue) = Self::device(&adapter, wgpu::Features::empty())?;
 
         let size = window.inner_size();
         let forced_px = forced_size();
@@ -482,7 +556,12 @@ impl Renderer {
         }))
         .map_err(|e| format!("no suitable GPU adapter: {e}"))?;
         log::info!("GPU: {:?}", adapter.get_info());
-        let (device, queue) = Self::device(&adapter)?;
+        // The card's own time per frame, where it can say.
+        let timestamps = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+        if timestamps.is_empty() {
+            log::info!("this adapter cannot time its own work: no card time per frame");
+        }
+        let (device, queue) = Self::device(&adapter, timestamps)?;
         // The first non-sRGB format a Windows surface offers, which is the one
         // `new` picks there: the pipelines blend in it, so it must be the same.
         let format = wgpu::TextureFormat::Bgra8Unorm;
@@ -514,9 +593,13 @@ impl Renderer {
         Ok(Self::build(device, queue, config, None, Some(target)))
     }
 
-    fn device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), String> {
+    fn device(
+        adapter: &wgpu::Adapter,
+        features: wgpu::Features,
+    ) -> Result<(wgpu::Device, wgpu::Queue), String> {
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("oss-client"),
+            required_features: features,
             required_limits:
                 wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
             ..Default::default()
@@ -661,6 +744,9 @@ impl Renderer {
             cache: None,
         });
 
+        let pass_timer = offscreen
+            .as_ref()
+            .and_then(|_| PassTimer::new(&device, &queue));
         let vbuf_capacity = 4 * 1024;
         let vbuf = Self::make_vbuf(&device, vbuf_capacity);
 
@@ -689,6 +775,7 @@ impl Renderer {
             quad_px: 0,
             uploaded: 0,
             last_submission: None,
+            pass_timer,
         }
     }
 
@@ -1005,7 +1092,13 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: self.pass_timer.as_ref().map(|t| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set: &t.set,
+                        beginning_of_pass_write_index: Some(0),
+                        end_of_pass_write_index: Some(1),
+                    }
+                }),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1033,6 +1126,11 @@ impl Renderer {
                 }
             }
             stars_drawn = starred;
+        }
+        if let Some(t) = self.pass_timer.as_mut() {
+            encoder.resolve_query_set(&t.set, 0..2, &t.resolved, 0);
+            encoder.copy_buffer_to_buffer(&t.resolved, 0, &t.read, 0, t.read.size());
+            t.pending = true;
         }
         let readback = self.capture.take().and_then(|path| {
             if !self.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
@@ -1136,6 +1234,9 @@ impl Renderer {
             }
         }
         self.perf.end(Stage::Gpu);
+        if let Some(took) = self.pass_timer.as_mut().and_then(|t| t.read(&self.device)) {
+            self.perf.record(Stage::Card, took);
+        }
     }
 
     fn save_capture(&self, path: &std::path::Path, buffer: &wgpu::Buffer, row: u32) {

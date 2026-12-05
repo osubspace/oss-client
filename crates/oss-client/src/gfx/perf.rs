@@ -40,12 +40,17 @@ pub enum Stage {
     /// Waiting for the GPU to finish the frame ([`super::Renderer::finish`]):
     /// only an offscreen renderer does, so only `--bench` reports it.
     Gpu,
+    /// The card's own time for the frame's render pass, from timestamps it
+    /// writes at the pass's start and end: only an offscreen renderer on a card
+    /// that can write them asks for them, so only `--bench` reports it. Not part
+    /// of the processor's frame below, which [`Stage::Gpu`] waits through.
+    Card,
     /// Everything above, plus whatever else the frame did.
     Frame,
 }
 
 impl Stage {
-    const ALL: [Stage; 10] = [
+    const ALL: [Stage; 11] = [
         Stage::Update,
         Stage::Draw,
         Stage::Wait,
@@ -55,6 +60,7 @@ impl Stage {
         Stage::Submit,
         Stage::Present,
         Stage::Gpu,
+        Stage::Card,
         Stage::Frame,
     ];
 
@@ -73,6 +79,7 @@ impl Stage {
             Stage::Submit => "submit",
             Stage::Present => "present",
             Stage::Gpu => "gpu",
+            Stage::Card => "card",
             Stage::Frame => "FRAME",
         }
     }
@@ -140,7 +147,7 @@ impl Samples {
 /// Records stage timings for the frames of one run.
 pub struct Perf {
     enabled: bool,
-    stages: [Samples; 10],
+    stages: [Samples; 11],
     /// Set at the start of each stage by [`Perf::begin`].
     mark: Instant,
     /// When the run started, for the overall frame rate.
