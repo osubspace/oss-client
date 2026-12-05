@@ -77,7 +77,9 @@ pub fn name_refusal(name: &str) -> Option<&'static str> {
 /// towards its lock-out, and the original clients send none: SubSpace 1.34
 /// says "You must specify a password." and Continuum's Play will not close
 /// its password box while it is empty. A box of spaces is that, typed by
-/// accident -- Space pressed meaning the Remember line, say.
+/// accident -- Space pressed meaning the Remember line, say. The form's Play
+/// and the command line ask this; the session itself refuses only what is
+/// empty to a zone, and sends a password of spaces as the original does.
 pub fn password_is_sendable(password: &str) -> bool {
     !password.is_empty() && !password.starts_with('\0') && !password.chars().all(|c| c == ' ')
 }
@@ -1314,8 +1316,10 @@ impl Session {
         // the password's would otherwise sit in a log file.
         // No empty password, ever, whoever asked: a zone counts one as a wrong
         // try towards its lock-out. One beginning with NUL is empty to a zone,
-        // which reads the field as a C string; one of only spaces is a slip.
-        if !password_is_sendable(&self.cfg.password) {
+        // which reads the field as a C string. One of only spaces is sent as
+        // given, byte for byte as the original does: the form and the command
+        // line are where it is refused ([`password_is_sendable`]).
+        if self.cfg.password.is_empty() || self.cfg.password.starts_with('\0') {
             log::warn!("login not sent: the password is empty");
             self.events.push_back(SessionEvent::LoginNotSent {
                 message: "Enter your password",
@@ -4340,13 +4344,12 @@ mod tests {
     /// no login goes out, the caller is told, the connection is closed, and no
     /// log line holds the character -- nor any of the password.
     /// The session never sends a login with an empty password, nor one that
-    /// begins with NUL -- empty to a zone, which reads the field as a C string
-    /// -- nor one of nothing but spaces. Whoever asked for it, the bot
-    /// included: no login goes, the caller is told, and the connection is
-    /// closed.
+    /// begins with NUL -- empty to a zone, which reads the field as a C string.
+    /// Whoever asked for it, the bot included: no login goes, the caller is
+    /// told, and the connection is closed.
     #[test]
     fn an_empty_password_is_never_sent() {
-        for password in ["", "\0secret", " ", "    "] {
+        for password in ["", "\0secret"] {
             let cfg = SessionConfig {
                 name: "Ace".into(),
                 password: password.into(),
@@ -4366,6 +4369,23 @@ mod tests {
             );
             assert!(lines.iter().all(|(_, l)| !l.contains("secret")));
         }
+    }
+
+    /// A password of nothing but spaces, handed to the session, goes as given,
+    /// byte for byte as the original sends it: it is the form and the command
+    /// line that refuse one, before a session is made.
+    #[test]
+    fn a_password_of_spaces_is_sent_as_given() {
+        let cfg = SessionConfig {
+            name: "Ace".into(),
+            password: "   ".into(),
+            ..Default::default()
+        };
+        assert!(!password_is_sendable(&cfg.password));
+        let mut s = Session::new(cfg, 0, 1);
+        s.send_login();
+        let login = c2s::Login::decode(&s.buf.clone()).expect("a login went out");
+        assert_eq!(login.password.0[..4], *b"   \0");
     }
 
     /// Once the zone has let the login in, a second login answer -- a refusal
