@@ -407,7 +407,7 @@ pub fn input_color(line: &str) -> u32 {
 /// The chat box and the log above it.
 #[derive(Debug, Clone)]
 pub struct ChatLog {
-    entries: Vec<Message>,
+    entries: std::collections::VecDeque<Message>,
     /// The line being typed. There is no "chat mode": characters always land here,
     /// as in SubSpace and Continuum, and the line is only drawn once it has
     /// something in it (nullspace `ChatController::Render`, `if (input[0] != 0)`).
@@ -437,7 +437,7 @@ struct KeptLines {
 impl Default for ChatLog {
     fn default() -> Self {
         Self {
-            entries: Vec::new(),
+            entries: std::collections::VecDeque::new(),
             input: String::new(),
             privates: Vec::new(),
             namelen: DEFAULT_NAMELEN,
@@ -451,9 +451,10 @@ impl Default for ChatLog {
 impl ChatLog {
     pub fn push(&mut self, m: Message) {
         *self.kept.get_mut() = None;
-        self.entries.push(m);
+        self.entries.push_back(m);
+        // A full log drops its oldest from the front, without moving the rest.
         if self.entries.len() > MAX_MESSAGES {
-            self.entries.remove(0);
+            self.entries.pop_front();
         }
     }
 
