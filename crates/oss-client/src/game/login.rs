@@ -742,7 +742,15 @@ impl Login {
                 self.saved_in_box = false;
                 self.cut_in_box = false;
                 let given = self.given_for_zone.take().is_some();
-                if self.recalled.take().is_some() || given {
+                // The password this key wipes belongs to its own name and
+                // zone, which may not be the one the form names now: keys
+                // bunched into one frame can change the name first. Wiped,
+                // it is the player's for that one too.
+                let wiped = self.recalled.take();
+                if let Some(who) = &wiped {
+                    self.typed_in_for(who);
+                }
+                if wiped.is_some() || given {
                     self.password.clear();
                     if stroke.key == Some(KeyCode::Backspace) {
                         continue;

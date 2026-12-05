@@ -725,7 +725,16 @@ impl Model {
             self.refused.retain(|r| r.acct != a);
             self.typed_in_for(a);
         }
-        let untouched = matches!(self.kind, Kind::Saved { .. } | Kind::Returned { .. });
+        // An untouched password wiped by this key is the player's for its
+        // own name and zone too, which may no longer be the one named.
+        let untouched = match &self.kind {
+            Kind::Saved { acct, .. } | Kind::Returned { acct } => Some(acct.clone()),
+            Kind::Fresh | Kind::Player => None,
+        };
+        if let Some(a) = &untouched {
+            self.typed_in_for(a.clone());
+        }
+        let untouched = untouched.is_some();
         self.kind = Kind::Player;
         if untouched {
             self.pw.clear();

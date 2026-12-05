@@ -5407,6 +5407,24 @@ mod saved_password_on_the_form {
         stays_cleared(&mut f, "much later");
     }
 
+    /// Keys bunched into one frame -- Backspace in the name, Tab, Backspace
+    /// in the password box -- wipe zone A's saved password while the form
+    /// already names "Pilo". The box is the player's for "Pilot" all the
+    /// same: with the name put back, the saved password is not.
+    #[test]
+    fn a_saved_password_wiped_as_the_name_changed_stays_wiped() {
+        let (mut f, _) = Form::with_both();
+        f.filled();
+        f.login.focus_on(Field::Name);
+        f.frame(&[backspace(), Stroke::press(KeyCode::Tab), backspace()]);
+        assert_eq!(f.login.name, "Pilo");
+        assert_eq!(f.login.focused(), Field::Password);
+        assert!(f.login.password.is_empty(), "wiped");
+        f.idle(1000);
+        f.login.name = "Pilot".into();
+        stays_cleared(&mut f, "the name put back");
+    }
+
     /// A login that times out, or is refused as busy or as wrong, does not
     /// give a cleared box its saved password back: what came back in the
     /// box, cleared, stays cleared, the zone changed and changed back.
