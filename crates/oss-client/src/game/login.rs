@@ -461,7 +461,8 @@ impl Login {
     /// Remembers everything but the password. The deletes the file says
     /// are owed ([`Login::delete_owed`]) are kept as the file has them: the
     /// notes are written and settled one by one ([`mark_delete_owed`]), not
-    /// from the form's list.
+    /// from the form's list. A file that cannot be read is left as it is,
+    /// rather than written again without its notes.
     pub fn save(&self, path: &Path) {
         let _held = FILE_LOCK
             .lock()
@@ -1172,7 +1173,9 @@ impl Asked {
 
 /// Records in `login.ini` at `path` that a delete of `who`'s saved password
 /// is owed, `owed`, or not ([`Login::delete_owed`]). The file is written only
-/// if that changes it. Returns whether the note was there before.
+/// if that changes it, and left alone if it cannot be read. Returns whether
+/// the note was there before, as far as can be told: a file that cannot be
+/// read counts as having it.
 pub fn mark_delete_owed(path: &Path, who: &str, owed: bool) -> bool {
     let _held = FILE_LOCK
         .lock()
@@ -1207,22 +1210,40 @@ fn is_owed_line(line: &str) -> bool {
         .is_some_and(|(k, _)| k.trim() == DELETE_OWED)
 }
 
-/// What `login.ini` at `path` holds now: empty when there is none, or it
-/// cannot be read.
+/// What `login.ini` at `path` holds now: empty when there is none yet, and
+/// `None` when it cannot be read, so that it is not written again without
+/// what it holds.
 fn read_file(path: &Path) -> Option<String> {
-    Some(
-        std::fs::read(path)
-            .map(|t| String::from_utf8_lossy(&t).into_owned())
-            .unwrap_or_default(),
-    )
+    readable(path, std::fs::read(path))
 }
 
+fn readable(path: &Path, read: std::io::Result<Vec<u8>>) -> Option<String> {
+    match read {
+        Ok(text) => Some(String::from_utf8_lossy(&text).into_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(e) => {
+            log::warn!(
+                "couldn't read {}, so it is left as it is: {e}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+/// Writes `login.ini` whole or not at all: to a file beside it, then put in
+/// its place, so a crash or a power cut part-way leaves the old one.
 fn write_file(path: &Path, text: &str) {
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(".new");
+    let beside = PathBuf::from(beside);
     let result = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|_| std::fs::write(path, text));
+        .and_then(|_| std::fs::write(&beside, text))
+        .and_then(|_| std::fs::rename(&beside, path));
     if let Err(e) = result {
+        let _ = std::fs::remove_file(&beside);
         log::warn!("couldn't save {}: {e}", path.display());
     }
 }
@@ -1831,6 +1852,42 @@ mod tests {
             ("127.0.0.1:5000", "Bob", "duel")
         );
         assert!(back.password.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `login.ini` is written whole, through a file beside it that is then
+    /// put in its place, keeping its delete-owed notes; and one that cannot
+    /// be read for any reason but not being there is left as it is, rather
+    /// than written again without its notes.
+    #[test]
+    fn login_ini_is_written_whole_and_left_alone_unread() {
+        use std::io::{Error, ErrorKind};
+        let p = Path::new(FILE_NAME);
+        assert_eq!(
+            readable(p, Err(Error::from(ErrorKind::PermissionDenied))),
+            None
+        );
+        assert_eq!(readable(p, Err(Error::from(ErrorKind::Other))), None);
+        assert_eq!(
+            readable(p, Err(Error::from(ErrorKind::NotFound))).as_deref(),
+            Some("")
+        );
+        let dir = std::env::temp_dir().join(format!("oss-login-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let ini = dir.join(FILE_NAME);
+        std::fs::write(&ini, "name = Old\ndelete owed = ace\n").expect("written");
+        let l = Login {
+            name: "Pilot".into(),
+            ..Login::default()
+        };
+        l.save(&ini);
+        let text = std::fs::read_to_string(&ini).expect("read");
+        assert!(text.contains("name = Pilot"), "{text:?}");
+        assert!(text.contains("delete owed = ace"), "{text:?}");
+        assert!(!text.contains("Old"), "{text:?}");
+        let beside: Vec<_> = std::fs::read_dir(&dir).expect("dir").collect();
+        assert_eq!(beside.len(), 1, "nothing left beside it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
