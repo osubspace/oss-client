@@ -5491,6 +5491,38 @@ mod saved_password_on_the_form {
         stays_cleared(&mut f, "the name put back");
     }
 
+    /// The same, at a zone typed with an `@` in it: the name the wiped
+    /// password belonged to is the name, not the part of the zone before
+    /// its `@`.
+    #[test]
+    fn a_saved_password_wiped_as_the_name_changed_stays_wiped_at_a_zone_with_an_at() {
+        let at = format!("x@{A}");
+        let (mut f, _) = Form::with_saved();
+        f.login.server.clone_from(&at);
+        f.browser.zones = vec![zone("A", &at)];
+        f.filled();
+        f.login.focus_on(Field::Name);
+        f.frame(&[backspace(), Stroke::press(KeyCode::Tab), backspace()]);
+        assert_eq!(f.login.name, "Pilo");
+        assert!(f.login.password.is_empty(), "wiped");
+        assert!(
+            f.login
+                .typed_in
+                .contains(&account("Pilot").expect("a name")),
+            "{:?}",
+            f.login.typed_in
+        );
+        f.idle(1000);
+        f.login.name = "Pilot".into();
+        f.idle(1000);
+        remember::finish_pending(Duration::from_secs(2));
+        f.idle(600);
+        assert!(
+            f.login.password.is_empty(),
+            "the name put back: still cleared"
+        );
+    }
+
     /// A login that times out, or is refused as busy or as wrong, does not
     /// give a cleared box its saved password back: what came back in the
     /// box, cleared, stays cleared, the zone changed and changed back.

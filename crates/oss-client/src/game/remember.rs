@@ -586,7 +586,7 @@ impl Recall {
                 let cut = password.chars().count() > max;
                 login.password = password.chars().take(max).collect();
                 login.remember = true;
-                login.recalled = login.place();
+                login.recall_here();
                 login.saved_in_box = !cut;
                 login.cut_in_box = cut;
                 if cut {

@@ -116,13 +116,6 @@ pub enum Choice {
     Quit,
 }
 
-/// The store's entry for the name in a [`Login::place`].
-fn account_of(place: &str) -> Option<String> {
-    place
-        .rsplit_once('@')
-        .and_then(|(name, _)| oss_credstore::account(name))
-}
-
 /// `Debug` is written out rather than derived so the password cannot be printed.
 #[derive(Clone, PartialEq)]
 pub struct Login {
@@ -149,6 +142,10 @@ pub struct Login {
     /// Kept here rather than in the screen's `Recall`, so that it comes back
     /// with the form after a login: what came back goes only where it went.
     pub recalled: Option<String>,
+    /// The name [`Login::recalled`] was set for, kept beside it rather than
+    /// read back out of it: a zone typed with an `@` in it would make that
+    /// reading wrong ([`Login::recall_here`]).
+    recalled_name: Option<String>,
     /// The account the store last put a saved password in the box for. Typing
     /// over it does not clear this: it is how a refused login knows the saved
     /// password had been offered for that account.
@@ -304,6 +301,7 @@ impl Default for Login {
             error: None,
             remember: false,
             recalled: None,
+            recalled_name: None,
             offered: None,
             closed: Vec::new(),
             remember_for: None,
@@ -405,7 +403,7 @@ impl Login {
         // A password the command line gave is in the box as stars, like a
         // saved one: the first key typed replaces it rather than adding to it.
         if !l.password.is_empty() {
-            l.recalled = l.place();
+            l.recall_here();
             l.given_for_zone = Some(l.server.clone());
         }
         // Start where there's something to type.
@@ -614,8 +612,16 @@ impl Login {
         oss_credstore::account(&self.name)
     }
 
+    /// What is in the box belongs to the name and zone on the form now
+    /// ([`Login::recalled`]), and to the name ([`Login::recalled_name`]).
+    pub fn recall_here(&mut self) {
+        self.recalled = self.place();
+        self.recalled_name = self.account();
+    }
+
     /// The name and zone together, `name@host:port`: what a password put in
-    /// the box belongs to ([`Login::recalled`], [`Login::typed_for`]).
+    /// the box belongs to ([`Login::recalled`], [`Login::typed_for`]). Only
+    /// ever compared whole: a zone may have an `@` in it.
     pub fn place(&self) -> Option<String> {
         let name = self.name.trim().to_lowercase();
         (!name.is_empty() && self.server.contains(':'))
@@ -707,7 +713,7 @@ impl Login {
                 said
             });
         } else if !self.password.is_empty() {
-            self.recalled = self.place();
+            self.recall_here();
         }
         self.remember_for = if self.remember { who } else { None };
     }
@@ -835,7 +841,9 @@ impl Login {
                 // bunched into one frame can change the name first. Wiped,
                 // it is the player's for that one too.
                 let wiped = self.recalled.take();
-                if let Some(who) = wiped.as_deref().and_then(account_of) {
+                if wiped.is_some()
+                    && let Some(who) = self.recalled_name.take()
+                {
                     self.typed_in_for(&who);
                 }
                 if wiped.is_some() || given {

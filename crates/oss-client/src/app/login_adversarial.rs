@@ -701,9 +701,11 @@ fn key(name: &str) -> Option<String> {
     (!name.is_empty() && !name.contains(':')).then_some(name)
 }
 
-/// The store's entry for the name in a name and zone.
+/// The store's entry for the name in a name and zone. The name ends at the
+/// first `@`: no name the model types has one ([`NAME_KEYS`]), while a zone
+/// may ([`ZONE_KEYS`]).
 fn key_of(place: &str) -> Option<String> {
-    place.rsplit_once('@').and_then(|(name, _)| key(name))
+    place.split_once('@').and_then(|(name, _)| key(name))
 }
 
 /// The name an older version's entry (a name in a zone) was kept for.
@@ -2403,7 +2405,8 @@ impl World {
 
 const NAMES: [&str; 4] = ["a", "ab", "b", "A"];
 const NAME_KEYS: [char; 5] = ['a', 'b', 'A', ' ', ':'];
-const ZONE_KEYS: [char; 4] = ['1', ':', 'z', ' '];
+/// `@` makes a zone whose name and zone cannot be read back by its last `@`.
+const ZONE_KEYS: [char; 5] = ['1', ':', 'z', ' ', '@'];
 /// `ő` has no Windows-1252 byte; `é` and `€` have one.
 const PASSWORD_KEYS: [char; 9] = [
     'p', 'q', '*', ' ', '1', '\u{e9}', '\u{20ac}', '\u{151}', 'S',
