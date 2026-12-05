@@ -204,6 +204,18 @@ jobs:
             exit 1
           fi
 
+      # OpenSec's message check: on x86 the portable poly1305 backend is about
+      # three times faster for game-sized records than the one it picks at run
+      # time, and as safe. The same setting as release.yml and oss-core's own
+      # .cargo/config.toml.
+      - name: Portable poly1305 backend on x86
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.target }}" in
+            x86_64-*|i686-*) echo 'RUSTFLAGS=--cfg poly1305_backend="soft"' >> "$GITHUB_ENV" ;;
+          esac
+
       - run: cargo build --release --locked -p oss-client -p oss-bot
 
       - name: Stage the folder

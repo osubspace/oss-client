@@ -438,6 +438,14 @@ jobs:
           else
             flags="--remap-path-prefix=${ws}=/oss --remap-path-prefix=${ch}=/cargo"
           fi
+          # OpenSec's message check: on x86 the portable poly1305 backend is about
+          # three times faster for game-sized records than the one it picks at run
+          # time, and as safe. oss-core sets the same for its own builds in its
+          # .cargo/config.toml; a build here does not read that file, and a
+          # RUSTFLAGS in the environment would replace it if it did.
+          case "${{ matrix.target }}" in
+            x86_64-*|i686-*) flags="$flags --cfg poly1305_backend=\"soft\"" ;;
+          esac
           echo "RUSTFLAGS=$flags" >> "$GITHUB_ENV"
 
       - run: cargo build --release --locked -p oss-client -p oss-bot
