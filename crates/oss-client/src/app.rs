@@ -503,7 +503,7 @@ impl App {
             }
         };
         login.error = None;
-        let recall = back_on_the_form(&mut login, ended);
+        let recall = back_on_the_form(&mut login, ended, &self.vault);
         let (art, atlas) = load_art(&self.dir, &mut run.renderer)?;
         run.screen = Screen::Login(Box::new(LoginScreen {
             login,
@@ -1141,7 +1141,7 @@ impl App {
                         login.error = err.or(give_up);
                         // Did not get in: a saved password offered for this
                         // name and zone is not offered again on this form.
-                        let recall = back_on_the_form(&mut login, net.login_end());
+                        let recall = back_on_the_form(&mut login, net.login_end(), &self.vault);
                         run.screen = Screen::Login(Box::new(LoginScreen {
                             login,
                             art,
@@ -2209,8 +2209,23 @@ fn form_frame(
     // whatever else it chose -- a Play in the same frame included, after which
     // this screen would not run again -- and before the store can next be
     // asked, so a lookup can never be queued ahead of the delete.
+    hand_deletes_to_the_store(login, Some(recall), vault);
+    (choice, from_command_line)
+}
+
+/// Hands the store any delete the form has asked for -- an untick, or a
+/// saved password a zone has just refused -- at once, so that one asked for
+/// in the last frame before the window closes is waited for at exit
+/// ([`remember::finish_pending`]) rather than lost.
+fn hand_deletes_to_the_store(
+    login: &mut Login,
+    recall: Option<&mut remember::Recall>,
+    vault: &remember::Vault,
+) {
     if let Some(who) = login.take_forget() {
-        recall.forgot(&who);
+        if let Some(recall) = recall {
+            recall.forgot(&who);
+        }
         if let Some(store) = vault.store() {
             remember::forget(&store, who);
         }
@@ -2220,7 +2235,6 @@ fn form_frame(
     {
         remember::forget_if_refused(&store, who, refused);
     }
-    (choice, from_command_line)
 }
 
 /// The form comes back after a login made from it: what it carries is
@@ -2240,11 +2254,20 @@ fn form_frame(
 /// wrong password for this form: the box empties and the saved password is
 /// not offered again here. Only the zone the player picked can say its saved
 /// password is wrong, so only its refusal deletes it.
-fn back_on_the_form(login: &mut Login, ended: LoginEnd) -> remember::Recall {
+///
+/// A delete that refusal asks for goes to the store here, as the form comes
+/// back, not with the form's next frame: the window can be closed before
+/// there is one.
+fn back_on_the_form(
+    login: &mut Login,
+    ended: LoginEnd,
+    vault: &remember::Vault,
+) -> remember::Recall {
     login.came_back(
         ended.refused == Some(oss_proto::s2c::login_code::BAD_PASSWORD),
         !ended.redirected,
     );
+    hand_deletes_to_the_store(login, None, vault);
     remember::Recall::default()
 }
 
@@ -2976,6 +2999,7 @@ mod saved_password_on_the_form {
                     refused,
                     redirected: false,
                 },
+                &self.vault,
             );
             self.hold = None;
             self.guard = EnterGuard::new(self.now, false);
@@ -3743,6 +3767,7 @@ mod saved_password_on_the_form {
                 refused: WRONG,
                 redirected: true,
             },
+            &f.vault,
         );
         f.wait_frames(30);
         assert_eq!(
@@ -3750,6 +3775,35 @@ mod saved_password_on_the_form {
             Some(SAVED),
             "refused by a redirect's server: kept"
         );
+    }
+
+    /// The window closed in the very frame the form comes back after the saved
+    /// password was refused as wrong -- or the program stopped before the form
+    /// was drawn again: the delete has already been handed to the store as the
+    /// form came back, and the wait at exit sees it through. Next start, the
+    /// refused password is not offered. The same for a typed one the same as
+    /// the saved one.
+    #[test]
+    fn a_refused_saved_password_is_deleted_even_if_the_window_closes_at_once() {
+        for typed in [false, true] {
+            let (mut f, mem) = Form::with_both();
+            if typed {
+                f.login.password.clear();
+                f.type_text(SAVED);
+            } else {
+                f.filled();
+            }
+            assert_eq!(f.play(&[enter()]), (A.into(), SAVED.into()));
+            f.back_at_once(WRONG);
+            // No frame of the form: the window closes, and the program waits
+            // for the store as it does at exit.
+            remember::finish_pending(Duration::from_secs(2));
+            assert_eq!(
+                mem.load(&account("Pilot", A)).expect("read"),
+                None,
+                "typed: {typed}"
+            );
+        }
     }
 
     /// Entering the game reopens the account to the store: a password typed
@@ -4130,7 +4184,7 @@ mod saved_password_on_the_form {
     /// `back_on_the_form(&mut login, net.login_end())`, a new guard.
     fn back_as_the_app_does(f: &mut Form, net: &Online, give_up: Option<String>) {
         f.login.error = net.error.clone().or(give_up);
-        f.recall = back_on_the_form(&mut f.login, net.login_end());
+        f.recall = back_on_the_form(&mut f.login, net.login_end(), &f.vault);
         f.hold = None;
         f.guard = EnterGuard::new(f.now, false);
     }
@@ -4337,7 +4391,7 @@ mod saved_password_on_the_form {
         );
         // back_to_front_end
         f.login.error = None;
-        f.recall = back_on_the_form(&mut f.login, ended);
+        f.recall = back_on_the_form(&mut f.login, ended, &f.vault);
         f.hold = None;
         f.guard = EnterGuard::new(f.now, false);
         assert!(f.login.password.is_empty());
