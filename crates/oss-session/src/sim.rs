@@ -341,6 +341,20 @@ pub fn remote_age(tick: u32, p: &RemotePosition, rtt_ms: u64) -> u32 {
     since + p.c2s_latency as u32
 }
 
+/// How many ticks to carry a weapon in a remote report forward, for
+/// [`World::fire_remote`]: the report's own age ([`remote_age`]) and this client's
+/// one-way ping on top, in whole ticks rounded up. `rtt_ticks` is the round trip
+/// of the clock-sync exchange, the measure the original client takes its ping
+/// from; none yet, nothing is added.
+///
+/// As the original client does it: a weapon's fire tick is taken back by the
+/// latency byte and its own ping as well as by the time since the server's
+/// stamp, where a ship's position is taken back by the first two only
+/// (nullspace `WeaponManager::OnWeaponPacket` against `GetTimestampDiff`, MIT).
+pub fn shot_age(position_age: u32, rtt_ticks: Option<u32>) -> u32 {
+    position_age.saturating_add(rtt_ticks.map_or(0, |rtt| rtt.div_ceil(2)))
+}
+
 /// The weapon in a weapon packet, for [`World::fire_remote`].
 pub fn remote_weapon(w: WeaponInfo) -> Option<RemoteWeapon> {
     let kind = match w.kind() {
@@ -866,6 +880,17 @@ mod tests {
         assert_eq!(remote_age(998, &p, 2_000), 15 + 6);
         // Implausibly old.
         assert_eq!(remote_age(1_000 + 4_001, &p, 0), 6);
+    }
+
+    /// A shot is carried forward by its report's age and this client's one-way
+    /// ping, rounded up to a tick: 2 ticks for a 30 ms round trip.
+    #[test]
+    fn a_shot_is_aged_by_its_report_and_the_one_way_ping() {
+        assert_eq!(shot_age(15, None), 15);
+        assert_eq!(shot_age(15, Some(0)), 15);
+        assert_eq!(shot_age(15, Some(3)), 17);
+        assert_eq!(shot_age(15, Some(20)), 25);
+        assert_eq!(shot_age(u32::MAX, Some(20)), u32::MAX);
     }
 
     /// A recording sink the test can read back while the session still holds it.
