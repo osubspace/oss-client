@@ -1332,26 +1332,59 @@ fn readable(path: &Path, read: std::io::Result<Vec<u8>>) -> Option<String> {
 /// one is not flushed to the disk first, so a power cut can still lose it.
 /// When it cannot be put in place -- on Windows, another program has the
 /// file open without letting it be deleted -- it is written over in place
-/// instead, which such a program may still allow.
+/// instead ([`write_over`]), which such a program may still allow. When the
+/// file beside cannot be written -- a full disk, say -- nothing is.
 fn write_file(path: &Path, text: &str) {
+    write_file_by(path, text, |from, to| std::fs::rename(from, to));
+}
+
+/// [`write_file`], putting the file beside in place with `replace`.
+fn write_file_by(
+    path: &Path,
+    text: &str,
+    replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) {
     let mut beside = path.as_os_str().to_owned();
     beside.push(".new");
     let beside = PathBuf::from(beside);
-    let result = path
+    let written = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|_| std::fs::write(&beside, text))
-        .and_then(|_| std::fs::rename(&beside, path));
-    if let Err(e) = result {
+        .and_then(|_| std::fs::write(&beside, text));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&beside);
+        log::warn!(
+            "couldn't save {}: couldn't write {}: {e}",
+            path.display(),
+            beside.display()
+        );
+        return;
+    }
+    if let Err(e) = replace(&beside, path) {
         let _ = std::fs::remove_file(&beside);
         log::info!(
-            "couldn't replace {}, so it is written in place: {e}",
+            "couldn't put {} in place of {}, so it is written over in place: {e}",
+            beside.display(),
             path.display()
         );
-        if let Err(e) = std::fs::write(path, text) {
+        if let Err(e) = write_over(path, text) {
             log::warn!("couldn't save {}: {e}", path.display());
         }
     }
+}
+
+/// Writes `text` over the file at `path` from its start, then cuts the file
+/// to that length: never emptied first, so a write that is refused once the
+/// file is open leaves it as it was.
+fn write_over(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.write_all(text.as_bytes())?;
+    file.set_len(text.len() as u64)
 }
 
 fn ship_name(ship: u8) -> String {
@@ -2011,6 +2044,44 @@ mod tests {
         assert!(text.contains("delete owed = ace"), "{text:?}");
         let beside: Vec<_> = std::fs::read_dir(&dir).expect("dir").collect();
         assert_eq!(beside.len(), 1, "nothing left beside it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `login.ini` the file beside cannot be put in place of is written
+    /// over in place, and cut to the new text's length; nothing is left
+    /// beside it. A file beside that cannot be written leaves `login.ini`
+    /// as it was: a full disk, say, does not empty it.
+    #[test]
+    fn login_ini_not_replaced_is_written_over_in_place() {
+        let dir = std::env::temp_dir().join(format!("oss-login-over-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let ini = dir.join(FILE_NAME);
+        let old = "server = zone.example:5000
+name = Pilot
+delete owed = ace
+";
+        std::fs::write(&ini, old).expect("written");
+        write_file_by(
+            &ini,
+            "name = Pilot
+",
+            |_, _| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        );
+        assert_eq!(
+            std::fs::read_to_string(&ini).expect("read"),
+            "name = Pilot
+"
+        );
+        let beside: Vec<_> = std::fs::read_dir(&dir).expect("dir").collect();
+        assert_eq!(beside.len(), 1, "nothing left beside it");
+
+        // A folder where the file beside goes: it cannot be written, and
+        // nothing is written over in place either.
+        std::fs::write(&ini, old).expect("written");
+        std::fs::create_dir_all(dir.join(format!("{FILE_NAME}.new"))).expect("dir");
+        assert!(mark_delete_owed(&ini, "ace", false), "there before");
+        assert_eq!(std::fs::read_to_string(&ini).expect("read"), old);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
