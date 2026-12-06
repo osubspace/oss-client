@@ -40,6 +40,7 @@ mod arenas;
 mod commands;
 mod help;
 mod menu;
+mod music;
 mod safety;
 
 const TICK: Duration = Duration::from_millis(10);
@@ -197,6 +198,9 @@ pub struct Sandbox {
     /// `Misc:SafetyLimit`: hundredths left on a safe tile; zero or less is no
     /// count running (see `sandbox/safety.rs`).
     safety_left: i32,
+    /// What remains of the flag game's loop, in hundredths; zero or less is not
+    /// playing (see `sandbox/music.rs`).
+    victory_music_left: i32,
     /// The wait is over: the app takes you back to the front end.
     pub leave: bool,
     /// The player chose Options in the menu; the app opens the settings window.
@@ -338,7 +342,7 @@ const SOUNDS: &[&str] = &[
     "ebomb3", "ebomb4", "mine1", "mine2", "mine3", "mine4", "explode0", "explode1", "explode2",
     "ebombex", "bounce", "warp", "multion", "multioff", "thrust", "rev", "prize", "repel", "burst",
     "thor", "decoy", "rocket1", "stealth", "cloak", "xradar", "antiwarp", "off", "warppnt", "flag",
-    "goal",
+    "goal", "victory", "victoryl",
 ];
 
 /// Distance (pixels) at which positional sounds fade out completely.
@@ -583,6 +587,7 @@ impl Sandbox {
             fps: FpsCounter::default(),
             leaving: false,
             safety_left: 0,
+            victory_music_left: 0,
             leave: false,
             open_settings: false,
             screenshot_request: false,
@@ -981,6 +986,7 @@ impl Sandbox {
         }
         ticks += self.run_ticks(Some(input), &mut edges, MAX_TICKS_PER_FRAME);
         self.step_safety(ticks);
+        self.step_victory_music(ticks);
         self.send_position_if_due();
         // The report leaves now, with any shots the ticks queued, as the original
         // client hands a position packet to the socket as it builds it (nullspace
@@ -1814,6 +1820,7 @@ impl Sandbox {
                 }
                 SessionEvent::FlagVictory { freq, points } => {
                     self.flags.victory();
+                    self.flag_game_won();
                     self.flag_deadline = None;
                     self.message(
                         format!("Team {freq} won the flag game: {points} points"),
@@ -2368,6 +2375,7 @@ impl Sandbox {
         );
         self.arena_change = true;
         self.safety_left = 0;
+        self.stop_victory_music();
         let new_id = if self.is_replay() {
             self.me_id
         } else {

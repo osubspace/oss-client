@@ -14,8 +14,10 @@ use oss_assets::{AssetDirs, Sound};
 
 /// Most simultaneous one-shot voices; the oldest is dropped beyond this.
 const MAX_VOICES: usize = 48;
-/// Looping channels (engine thrust, reverse thrust).
-pub const LOOP_CHANNELS: usize = 2;
+/// Looping channels (engine thrust, reverse thrust, music).
+pub const LOOP_CHANNELS: usize = 3;
+/// The looping channel the flag game's music plays on.
+pub const MUSIC_CHANNEL: usize = 2;
 
 type Samples = Arc<[f32]>;
 

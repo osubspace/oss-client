@@ -207,6 +207,37 @@ impl Flags {
         out
     }
 
+    /// Whether one team holds every flag in the game, and there is at least one: no
+    /// flag lying on the map is neutral, and the lying flags and every carrier
+    /// (`carriers` gives each player's team and the flags they carry) are on the
+    /// same team. The test SubSpace 1.35 makes for the flag game's music.
+    pub fn one_team_holds_all(&self, carriers: impl Iterator<Item = (u16, u32)>) -> bool {
+        let mut team = None;
+        let mut total = 0u32;
+        let mut held = |owner: u16| match team {
+            // A neutral owner reads as less than zero in the original.
+            _ if (owner as i16) < 0 => false,
+            None => {
+                team = Some(owner);
+                true
+            }
+            Some(t) => t == owner,
+        };
+        for f in self.flags.iter().filter(|f| f.on_map) {
+            total += 1;
+            if !held(f.owner) {
+                return false;
+            }
+        }
+        for (freq, carried) in carriers.filter(|c| c.1 > 0) {
+            total = total.saturating_add(carried);
+            if !held(freq) {
+                return false;
+            }
+        }
+        total > 0
+    }
+
     /// Flags owned by `freq` (for the HUD).
     pub fn owned_by(&self, freq: u16) -> usize {
         self.flags
@@ -317,6 +348,30 @@ mod tests {
         f.pickup(1, 0, 1);
         f.location(1, 30, 30, 0);
         assert!(f.flags[1].visible(2.0));
+    }
+
+    #[test]
+    fn one_team_holds_all_only_when_every_flag_lying_or_carried_is_its_own() {
+        let mut f = Flags::default();
+        // No flags at all: nobody holds them.
+        assert!(!f.one_team_holds_all(std::iter::empty()));
+        // Every flag carried by team 2's players.
+        assert!(f.one_team_holds_all([(2, 3), (2, 2), (5, 0)].into_iter()));
+        // A carrier on another team.
+        assert!(!f.one_team_holds_all([(2, 3), (5, 1)].into_iter()));
+        // A neutral flag lying on the map.
+        f.location(0, 40, 40, NEUTRAL);
+        assert!(!f.one_team_holds_all([(2, 3)].into_iter()));
+        // Dropped by team 2, so team 2's: held again.
+        f.location(0, 40, 40, 2);
+        assert!(f.one_team_holds_all([(2, 3)].into_iter()));
+        assert!(f.one_team_holds_all(std::iter::empty()));
+        // Lying flags of two teams.
+        f.location(1, 50, 50, 3);
+        assert!(!f.one_team_holds_all(std::iter::empty()));
+        // A flag taken off the map no longer counts.
+        f.pickup(1, 2, 1);
+        assert!(f.one_team_holds_all([(2, 4)].into_iter()));
     }
 
     #[test]
