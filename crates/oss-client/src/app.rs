@@ -6841,7 +6841,11 @@ mod saved_password_on_the_form {
         f.wait_frames(10);
         assert!(f.login.password.is_empty(), "nothing offered");
         assert!(f.frame(&[enter()]).is_none(), "nothing sent");
-        assert!(f.login.error.is_some(), "a password is asked for");
+        assert_eq!(
+            f.login.error.as_deref(),
+            Some("Enter your password"),
+            "asked for at once"
+        );
         assert_eq!(mem.load(&pilot).expect("read").as_deref(), Some(SAVED));
         assert!(ini.is_dir(), "left as it is");
         let _ = std::fs::remove_dir_all(&dir);

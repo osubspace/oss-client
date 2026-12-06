@@ -169,13 +169,14 @@ refused one will not go, or any of the four cases above. A check that finds the 
 saved password is another one ends it, even when the older entries could not be looked at:
 those can never be used over the name's own.
 
-The start-up screen, the first time it shows with a password store, asks the store again
-for each delete owed, before anything is looked up. A start straight into a zone from the
-command line does not ask until it comes back to that screen. Where a check could not be
-made, that deletes the name's saved password, which may have been the right one: you type it
-once more, rather than send a refused one a second time. The note ends when a delete goes through, or
-when a password is saved for the name after a login with it gets in, unless a check of the
-name is still waiting: then the check's answer ends it, or it stays owed.
+The start-up screen, the first time it shows with a password store, asks the store again for
+each delete owed, before anything is looked up; so does a login from it that gets in before
+then. A start straight into a zone from the command line does not ask until it comes back to
+that screen. Where a check could not be made, that deletes the name's saved password, which
+may have been the right one: you type it once more, rather than send a refused one a second
+time. The note ends when a delete goes through, or when a password is saved for the name
+after a login with it gets in, unless a check of the name is still waiting: then the check's
+answer ends it, or it stays owed.
 
 If `login.ini` is there at start but cannot be read (another program has it open without
 sharing it, say), which deletes are owed is not known: no saved password is offered that run,
