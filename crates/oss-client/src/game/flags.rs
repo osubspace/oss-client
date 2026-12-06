@@ -35,11 +35,13 @@ const BLANK_ABOVE_PLAYERS: usize = 10;
 /// 600 hundredths. (The settings' help text says ten seconds; the client sets six.)
 const BLANK_FOR: f32 = 6.0;
 
-/// `Flag:FlagBlankDelay`: whether, with `players` in the arena and the zone silent
-/// for `quiet_ms`, flags in view are blanked now. `delay` is in hundredths and the
-/// silence must be longer than it, as SubSpace 1.35 compares them.
-pub fn silence_blanks(players: usize, quiet_ms: u64, delay: i16) -> bool {
-    players > BLANK_ABOVE_PLAYERS && (quiet_ms / 10) as i64 > i64::from(delay)
+/// `Flag:FlagBlankDelay`: whether, with the zone silent for `quiet_ms` and
+/// `players()` in the arena, flags in view are blanked now. `delay` is in
+/// hundredths and the silence must be longer than it, as SubSpace 1.35 compares
+/// them. The players are counted only once the silence is long enough, so the
+/// test costs nothing in an ordinary frame.
+pub fn silence_blanks(quiet_ms: u64, delay: i16, players: impl FnOnce() -> usize) -> bool {
+    (quiet_ms / 10) as i64 > i64::from(delay) && players() > BLANK_ABOVE_PLAYERS
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -288,7 +290,7 @@ mod tests {
     /// One frame of the client's flag blanking, as the game runs it: the silence
     /// tested, then the flags in view blanked if it struck.
     fn frame(f: &mut Flags, players: usize, quiet_ms: u64, delay: i16, clock: f32) {
-        if silence_blanks(players, quiet_ms, delay) {
+        if silence_blanks(quiet_ms, delay, || players) {
             f.blank(|_, _| true, clock);
         }
     }
@@ -318,10 +320,10 @@ mod tests {
         f.location(1, 900, 900, NEUTRAL);
         let in_view = |x: i32, _y: i32| x < 500;
         // Eleven players: the zone silent for exactly the delay does not blank...
-        assert!(!silence_blanks(11, 2000, 200));
+        assert!(!silence_blanks(2000, 200, || 11));
         // ...a hundredth more does. Ten players never do.
-        assert!(silence_blanks(11, 2010, 200));
-        assert!(!silence_blanks(10, 60_000, 200));
+        assert!(silence_blanks(2010, 200, || 11));
+        assert!(!silence_blanks(60_000, 200, || 10));
         f.blank(in_view, 5.0);
         assert!(!f.flags[0].visible(5.0), "the flag in view is blanked");
         assert!(f.flags[1].visible(5.0), "the one out of view is not");

@@ -329,4 +329,37 @@ mod tests {
         assert_eq!(out[8], 0.0);
         assert!(m.voices.is_empty());
     }
+
+    #[test]
+    fn a_loop_set_again_keeps_its_place_and_one_cleared_first_starts_over() {
+        let (tx, rx) = channel();
+        let mut m = Mixer {
+            rx,
+            voices: Vec::new(),
+            loops: Default::default(),
+            volume: 1.0,
+        };
+        let samples: Samples = vec![0.25; 8].into();
+        let set = |s: Option<&Samples>| {
+            tx.send(Command::Loop {
+                channel: 2,
+                samples: s.cloned(),
+                gain: 1.0,
+            })
+            .unwrap()
+        };
+        set(Some(&samples));
+        let mut out = [0.0f32; 6];
+        m.fill(&mut out, 2);
+        assert_eq!(m.loops[2].pos, 3);
+        // The same sound again, as the engine loops are every frame: no rewind.
+        set(Some(&samples));
+        m.drain();
+        assert_eq!(m.loops[2].pos, 3);
+        // Cleared and set in one go, as the flag game's music restarts.
+        set(None);
+        set(Some(&samples));
+        m.drain();
+        assert_eq!(m.loops[2].pos, 0);
+    }
 }

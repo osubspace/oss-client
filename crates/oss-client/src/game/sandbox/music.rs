@@ -85,7 +85,13 @@ impl Sandbox {
         let (left, change) = step(self.victory_music_left, ticks, holds_all);
         self.victory_music_left = left;
         match change {
-            Some(Change::Start) => self.set_music(Some("victoryl")),
+            Some(Change::Start) => {
+                // Cleared first: setting a loop to the sound it already plays keeps
+                // its place, and a start after the two minutes ran out (in the same
+                // frame) must begin the sound again.
+                self.set_music(None);
+                self.set_music(Some("victoryl"));
+            }
             Some(Change::Stop) => self.set_music(None),
             None => {}
         }

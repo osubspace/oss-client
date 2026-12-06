@@ -2288,7 +2288,7 @@ impl Sandbox {
             return;
         };
         let quiet = net.session.ms_since_data(net.now_ms());
-        if flags::silence_blanks(net.session.players().count(), quiet, delay) {
+        if flags::silence_blanks(quiet, delay, || net.session.players().count()) {
             let clock = self.clock;
             self.flags
                 .blank(|x, y| view.contains(x, y, view::FLAG_MARGIN), clock);
