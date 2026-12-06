@@ -1327,8 +1327,12 @@ fn readable(path: &Path, read: std::io::Result<Vec<u8>>) -> Option<String> {
     }
 }
 
-/// Writes `login.ini` whole or not at all: to a file beside it, then put in
-/// its place, so a crash or a power cut part-way leaves the old one.
+/// Writes `login.ini` whole: to a file beside it, then put in its place, so
+/// a client that crashes or is stopped part-way leaves the old one. The new
+/// one is not flushed to the disk first, so a power cut can still lose it.
+/// When it cannot be put in place -- on Windows, another program has the
+/// file open without letting it be deleted -- it is written over in place
+/// instead, which such a program may still allow.
 fn write_file(path: &Path, text: &str) {
     let mut beside = path.as_os_str().to_owned();
     beside.push(".new");
@@ -1340,7 +1344,13 @@ fn write_file(path: &Path, text: &str) {
         .and_then(|_| std::fs::rename(&beside, path));
     if let Err(e) = result {
         let _ = std::fs::remove_file(&beside);
-        log::warn!("couldn't save {}: {e}", path.display());
+        log::info!(
+            "couldn't replace {}, so it is written in place: {e}",
+            path.display()
+        );
+        if let Err(e) = std::fs::write(path, text) {
+            log::warn!("couldn't save {}: {e}", path.display());
+        }
     }
 }
 
@@ -1968,6 +1978,39 @@ mod tests {
         let l = Login::load(Some(&dir.join("none.ini")), Some("Pilot"), base());
         assert!(!l.unread_at_start);
         assert!(!l.is_owed("pilot"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `login.ini` another program holds open without letting it be
+    /// deleted cannot be replaced, but may be written over: the note still
+    /// goes in, and nothing is left beside it.
+    #[cfg(windows)]
+    #[test]
+    fn login_ini_held_open_is_written_in_place() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("oss-login-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let ini = dir.join(FILE_NAME);
+        std::fs::write(
+            &ini,
+            "name = Pilot
+",
+        )
+        .expect("written");
+        // Shared for reading and writing, not for deleting.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&ini)
+            .expect("held");
+        assert!(!mark_delete_owed(&ini, "ace", true), "not there before");
+        drop(held);
+        let text = std::fs::read_to_string(&ini).expect("read");
+        assert!(text.contains("name = Pilot"), "{text:?}");
+        assert!(text.contains("delete owed = ace"), "{text:?}");
+        let beside: Vec<_> = std::fs::read_dir(&dir).expect("dir").collect();
+        assert_eq!(beside.len(), 1, "nothing left beside it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
