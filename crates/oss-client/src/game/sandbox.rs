@@ -1073,16 +1073,27 @@ impl Sandbox {
             if self.riding_hidden_host() {
                 ship_input = ShipInput::default();
             }
-            // Carrying a ball: Ctrl/Tab shoot it instead of weapons (unless allowed).
-            if self.balls.carrying().is_some() && (ship_input.gun || ship_input.bomb) {
+            // Carrying a ball: Insert passes it rather than warping, and Ctrl and
+            // Tab shoot it instead of their weapon unless the arena allows that
+            // weapon ([`Balls::fire`](super::balls::Balls::fire)).
+            if self.balls.carrying().is_some()
+                && (ship_input.gun || ship_input.bomb || ship_input.mine || ship_input.warp)
+            {
                 let me = self.ball_player();
                 let now = self.world.tick;
-                let (gun, bomb) = (ship_input.gun, ship_input.bomb);
-                if let Some(shot) = self.balls.fire(&me, &self.ball_rules, gun, bomb, now) {
+                let (gun, bomb, warp) = (
+                    ship_input.gun,
+                    ship_input.bomb || ship_input.mine,
+                    ship_input.warp,
+                );
+                let rules = &self.ball_rules;
+                if let Some(shot) = self.balls.fire(&me, rules, gun, bomb, warp, now) {
                     self.send_ball_actions(vec![shot]);
                 }
                 ship_input.gun &= self.ball_rules.allow_guns;
                 ship_input.bomb &= self.ball_rules.allow_bombs;
+                ship_input.mine &= self.ball_rules.allow_bombs;
+                ship_input.warp = false;
             }
             let mut inputs = vec![ShipInput::default(); self.world.ships.len()];
             let me = self.me_index();
