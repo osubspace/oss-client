@@ -12,6 +12,14 @@
 //! 3 s; requests repeat at most every 0.2 s. One deliberate difference: nullspace only
 //! checks touches when `CarryFlags` is non-zero, which would make turf flags (normally
 //! `CarryFlags = 0`) unclaimable, so turf claims are checked regardless.
+//!
+//! `Flag:FlagBlankDelay` follows SubSpace 1.35's client, which tests it as it draws
+//! each flag in view: only in an arena of more than ten players, and only once the
+//! zone has sent nothing for longer than the delay, does it blank that flag, and
+//! then for six seconds whatever arrives meanwhile. A blanked flag cannot be
+//! touched. In a quiet arena of a few players the zone can go several seconds
+//! between packets, so testing the silence on its own, at every player count,
+//! blanked the flags every few seconds.
 
 /// `freq` value for a flag nobody owns.
 pub const NEUTRAL: u16 = 0xFFFF;
@@ -21,6 +29,18 @@ const MAX_FLAGS: usize = 256;
 const HIDE_AFTER_TOUCH: f32 = 3.0;
 /// Least time between pickup requests for one flag (s).
 const REQUEST_INTERVAL: f32 = 0.2;
+/// `Flag:FlagBlankDelay` is tested only with more players than this in the arena.
+const BLANK_ABOVE_PLAYERS: usize = 10;
+/// How long a flag stays blanked once the silence is seen (s): SubSpace 1.35's
+/// 600 hundredths. (The settings' help text says ten seconds; the client sets six.)
+const BLANK_FOR: f32 = 6.0;
+
+/// `Flag:FlagBlankDelay`: whether, with `players` in the arena and the zone silent
+/// for `quiet_ms`, flags in view are blanked now. `delay` is in hundredths and the
+/// silence must be longer than it, as SubSpace 1.35 compares them.
+pub fn silence_blanks(players: usize, quiet_ms: u64, delay: i16) -> bool {
+    players > BLANK_ABOVE_PLAYERS && (quiet_ms / 10) as i64 > i64::from(delay)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Flag {
@@ -33,6 +53,8 @@ pub struct Flag {
     pub on_map: bool,
     pub turf: bool,
     hidden_until: f32,
+    /// Blanked by [`Flags::blank`] until then.
+    blanked_until: f32,
     last_request: f32,
 }
 
@@ -45,13 +67,14 @@ impl Flag {
             on_map: false,
             turf: false,
             hidden_until: 0.0,
+            blanked_until: 0.0,
             last_request: f32::NEG_INFINITY,
         }
     }
 
     /// Drawn and touchable now.
     pub fn visible(&self, clock: f32) -> bool {
-        self.on_map && clock >= self.hidden_until
+        self.on_map && clock >= self.hidden_until && clock >= self.blanked_until
     }
 }
 
@@ -92,8 +115,13 @@ impl Flags {
     }
 
     /// S2C `0x12`: flag `id` lies at tile (x, y). Off-map coordinates take it away.
+    /// A flag already lying on the map keeps its blanking, as in SubSpace 1.35, which
+    /// moves the flag it has; one placed after being off the map starts unblanked.
     pub fn location(&mut self, id: u16, x: u16, y: u16, freq: u16) {
         if let Some(f) = self.slot(id) {
+            if !f.on_map {
+                f.blanked_until = 0.0;
+            }
             f.on_map = x < 1024 && y < 1024;
             (f.x, f.y, f.owner) = (x as i32, y as i32, freq);
             f.turf = false;
@@ -132,6 +160,18 @@ impl Flags {
     pub fn victory(&mut self) {
         for f in self.flags.iter_mut().filter(|f| !f.turf) {
             f.on_map = false;
+        }
+    }
+
+    /// `Flag:FlagBlankDelay` struck (see [`silence_blanks`]): every flag that would be
+    /// drawn now and lies in view (`in_view` takes its tile) is blanked for six
+    /// seconds. Flags out of view are left alone, as SubSpace 1.35 tests only the
+    /// flags it draws.
+    pub fn blank(&mut self, in_view: impl Fn(i32, i32) -> bool, clock: f32) {
+        for f in &mut self.flags {
+            if f.visible(clock) && in_view(f.x, f.y) {
+                f.blanked_until = clock + BLANK_FOR;
+            }
         }
     }
 
@@ -212,6 +252,71 @@ mod tests {
         // Off the map.
         f.location(3, 0xFFFF, 0xFFFF, NEUTRAL);
         assert!(!f.flags[3].on_map);
+    }
+
+    /// One frame of the client's flag blanking, as the game runs it: the silence
+    /// tested, then the flags in view blanked if it struck.
+    fn frame(f: &mut Flags, players: usize, quiet_ms: u64, delay: i16, clock: f32) {
+        if silence_blanks(players, quiet_ms, delay) {
+            f.blank(|_, _| true, clock);
+        }
+    }
+
+    #[test]
+    fn a_quiet_zone_with_few_players_never_blanks_its_flags() {
+        // Three players, a 2 s FlagBlankDelay, and the zone sending something only
+        // every 3.5 s: each gap is longer than the delay. Every frame of half a
+        // minute, at 100 frames a second, must still show the flag.
+        let mut f = Flags::default();
+        f.location(4, 300, 400, NEUTRAL);
+        let mut heard = 0;
+        for ms in (0..30_000u64).step_by(10) {
+            if ms % 3500 == 0 {
+                heard = ms;
+            }
+            let clock = ms as f32 / 1000.0;
+            frame(&mut f, 3, ms - heard, 200, clock);
+            assert!(f.flags[4].visible(clock), "the flag blinked out at {ms} ms");
+        }
+    }
+
+    #[test]
+    fn a_silence_in_a_full_arena_blanks_flags_in_view_for_six_seconds() {
+        let mut f = Flags::default();
+        f.location(0, 100, 100, NEUTRAL);
+        f.location(1, 900, 900, NEUTRAL);
+        let in_view = |x: i32, _y: i32| x < 500;
+        // Eleven players: the zone silent for exactly the delay does not blank...
+        assert!(!silence_blanks(11, 2000, 200));
+        // ...a hundredth more does. Ten players never do.
+        assert!(silence_blanks(11, 2010, 200));
+        assert!(!silence_blanks(10, 60_000, 200));
+        f.blank(in_view, 5.0);
+        assert!(!f.flags[0].visible(5.0), "the flag in view is blanked");
+        assert!(f.flags[1].visible(5.0), "the one out of view is not");
+        // The zone talks again at once, but the flag stays blanked for six seconds.
+        assert!(!f.flags[0].visible(10.9));
+        assert!(f.flags[0].visible(11.0));
+        // A blanked flag cannot be touched.
+        f.blank(in_view, 20.0);
+        let on = ship(100 * 16 + 8, 100 * 16 + 8, 1, 0);
+        assert!(f.touched(on, 1, 20.5).is_empty());
+        assert_eq!(f.touched(on, 1, 26.0), [0]);
+    }
+
+    #[test]
+    fn a_flag_moved_on_the_map_stays_blanked_and_one_placed_anew_does_not() {
+        let mut f = Flags::default();
+        f.location(0, 10, 10, NEUTRAL);
+        f.location(1, 20, 20, NEUTRAL);
+        f.blank(|_, _| true, 1.0);
+        // Flag 0 is placed again while lying on the map: still blanked.
+        f.location(0, 11, 11, NEUTRAL);
+        assert!(!f.flags[0].visible(2.0));
+        // Flag 1 is picked up, then dropped again: shown.
+        f.pickup(1, 0, 1);
+        f.location(1, 30, 30, 0);
+        assert!(f.flags[1].visible(2.0));
     }
 
     #[test]

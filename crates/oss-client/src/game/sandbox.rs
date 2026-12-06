@@ -25,7 +25,7 @@ use winit::keyboard::KeyCode;
 use super::art::{self, Art};
 use super::balls::{BallAction, BallPlayer, BallRules, Balls};
 use super::chat::{self, ChatContext, ChatLog, ChatPlayer, Line, Message};
-use super::flags::{Flags, Toucher};
+use super::flags::{self, Flags, Toucher};
 use super::hud::{self, RadarCache};
 use super::input::{Action, InputState, Stroke};
 use super::lvz::{Lvz, ScreenRefs};
@@ -2248,8 +2248,9 @@ impl Sandbox {
         self.flag_deadline.map(|d| (d - self.clock).max(0.0))
     }
 
-    /// Whether flags show and can be taken: not during `Flag:EnterGameFlaggingDelay`
-    /// after entering, nor while the server has been silent for `Flag:FlagBlankDelay`.
+    /// Whether flags show and can be taken at all: not during
+    /// `Flag:EnterGameFlaggingDelay` after entering. (`Flag:FlagBlankDelay` blanks
+    /// flags one by one instead: [`Sandbox::blank_flags_on_silence`].)
     pub(super) fn flags_visible(&self) -> bool {
         let Some(net) = self.net.as_ref() else {
             return true;
@@ -2258,9 +2259,33 @@ impl Sandbox {
             return true;
         };
         let enter = cs.enter_game_flagging_delay().max(0) as f32 / 100.0;
-        let blank = cs.flag_blank_delay().max(0) as u64 * 10;
+        self.clock >= enter
+    }
+
+    /// Whether no flag is drawn this frame: a spectator in an arena with
+    /// `Spectator:HideFlags`, or [`Sandbox::flags_visible`] false.
+    pub(super) fn flags_hidden(&self) -> bool {
+        (self.spectating && self.hide_flags()) || !self.flags_visible()
+    }
+
+    /// `Flag:FlagBlankDelay` ([`flags::silence_blanks`]): blanks the flags in `view`
+    /// that are drawn this frame when the zone has gone silent in a full arena.
+    /// Called as the frame is drawn, since the original client tests it as it draws
+    /// each flag in view.
+    fn blank_flags_on_silence(&mut self, view: view::TileView) {
+        if self.flags_hidden() {
+            return;
+        }
+        let Some(net) = self.net.as_ref() else { return };
+        let Some(delay) = net.session.settings().map(|cs| cs.flag_blank_delay()) else {
+            return;
+        };
         let quiet = net.session.ms_since_data(net.now_ms());
-        self.clock >= enter && (blank == 0 || quiet < blank)
+        if flags::silence_blanks(net.session.players().count(), quiet, delay) {
+            let clock = self.clock;
+            self.flags
+                .blank(|x, y| view.contains(x, y, view::FLAG_MARGIN), clock);
+        }
     }
 
     /// `Flag:NoDataFlagDropDelay`: drop carried flags once the server has been
@@ -2898,6 +2923,7 @@ impl Sandbox {
             self.spectating,
             &self.radar_line,
         );
+        self.blank_flags_on_silence(view::TileView::of(&c));
         view::draw_world(self, &c, &ui, r, alpha);
         hud::draw(self, &ui, r);
         let (clock, refs) = (self.clock, self.screen_refs);

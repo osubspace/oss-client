@@ -450,6 +450,37 @@ pub fn lerp_direction(prev: u32, cur: u32, t: f32) -> u8 {
     (r / 1000) as u8
 }
 
+/// The tiles a frame draws: the view's tile rectangle with one tile spare on
+/// each side, in tile coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileView {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+/// How far left of and above [`TileView`] a flag still counts as in view (tiles).
+pub const FLAG_MARGIN: i32 = 1;
+
+impl TileView {
+    /// The tiles `c`'s view covers.
+    pub fn of(c: &Canvas) -> Self {
+        Self {
+            x0: ((c.cam.0 - c.view_w / 2.0) / 16.0).floor() as i32 - 1,
+            y0: ((c.cam.1 - c.view_h / 2.0) / 16.0).floor() as i32 - 1,
+            x1: ((c.cam.0 + c.view_w / 2.0) / 16.0).ceil() as i32 + 1,
+            y1: ((c.cam.1 + c.view_h / 2.0) / 16.0).ceil() as i32 + 1,
+        }
+    }
+
+    /// Whether tile (x, y) is drawn, with `margin` more tiles to the left and above
+    /// for things that reach into the view from there.
+    pub fn contains(&self, x: i32, y: i32, margin: i32) -> bool {
+        x >= self.x0 - margin && x <= self.x1 && y >= self.y0 - margin && y <= self.y1
+    }
+}
+
 /// Draws everything in world space.
 pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha: f32) {
     let a = &s.art;
@@ -463,10 +494,8 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
     }
 
     // --- Tiles -------------------------------------------------------------------------
-    let tx0 = ((c.cam.0 - c.view_w / 2.0) / 16.0).floor() as i32 - 1;
-    let ty0 = ((c.cam.1 - c.view_h / 2.0) / 16.0).floor() as i32 - 1;
-    let tx1 = ((c.cam.0 + c.view_w / 2.0) / 16.0).ceil() as i32 + 1;
-    let ty1 = ((c.cam.1 + c.view_h / 2.0) / 16.0).ceil() as i32 + 1;
+    let view = TileView::of(c);
+    let (tx0, ty0, tx1, ty1) = (view.x0, view.y0, view.x1, view.y1);
     let tile_at = |x: i32, y: i32| -> u8 {
         if (-1..=1024).contains(&x) && (-1..=1024).contains(&y) {
             world.map.get(x, y)
@@ -513,9 +542,7 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
             }
         }
     }
-    let visible = |x: i32, y: i32, margin: i32| {
-        x >= tx0 - margin && x <= tx1 && y >= ty0 - margin && y <= ty1
-    };
+    let visible = |x: i32, y: i32, margin: i32| view.contains(x, y, margin);
 
     // --- Bricks ------------------------------------------------------------------------
     let half = a.wall.frame_count(16, 16) / 2;
@@ -561,7 +588,7 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
     }
 
     // --- Flags (yours in the sheet's second half) -------------------------------------
-    let hide_flags = (s.spectating && s.hide_flags()) || !s.flags_visible();
+    let hide_flags = s.flags_hidden();
     let flag_frames = a.flag.frame_count(16, 16) / 2;
     for f in s
         .flags
@@ -569,7 +596,7 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
         .iter()
         .filter(|f| f.visible(s.clock) && !hide_flags)
     {
-        if !visible(f.x, f.y, 1) || flag_frames == 0 {
+        if !visible(f.x, f.y, FLAG_MARGIN) || flag_frames == 0 {
             continue;
         }
         let first = if f.owner == me.freq { flag_frames } else { 0 };
