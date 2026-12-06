@@ -119,6 +119,12 @@ impl Canvas {
         }
     }
 
+    /// Whether this canvas draws at a middle scale, such as 1.5, where a sprite
+    /// may blend the pixels its texel edges cross (see `Renderer::quad`).
+    fn middle(&self) -> bool {
+        self.scale.fract() != 0.0
+    }
+
     fn to_screen(&self, x: f32, y: f32) -> (f32, f32) {
         (
             screen_edge(x, 0.0, self.scale, self.cam_phys.0, self.half.0),
@@ -188,7 +194,7 @@ impl Canvas {
         }
         let (px, py) = self.to_screen(x, y);
         let (w, h) = self.size_px(region);
-        r.quad(self.atlas, region, px, py, w, h, color);
+        r.quad(self.atlas, region, px, py, w, h, color, self.middle());
     }
 
     /// Draws `region` with its top-left at screen pixel (`px`, `py`), `w` by `h`
@@ -199,7 +205,7 @@ impl Canvas {
         if region.w == 0 {
             return;
         }
-        r.quad(self.atlas, region, px, py, w, h, [1.0; 4]);
+        r.quad(self.atlas, region, px, py, w, h, [1.0; 4], self.middle());
     }
 
     /// Draws `region` of `texture` with its top-left at world pixel (x, y).
@@ -209,7 +215,7 @@ impl Canvas {
         }
         let (px, py) = self.to_screen(x, y);
         let (w, h) = self.size_px(region);
-        r.quad(texture, region, px, py, w, h, [1.0; 4]);
+        r.quad(texture, region, px, py, w, h, [1.0; 4], self.middle());
     }
 
     /// Draws `region` centred on world position (x, y).
@@ -234,7 +240,7 @@ impl Canvas {
         let (w, h) = self.size_px(region);
         let px = screen_edge(x, w, self.scale, self.cam_phys.0, self.half.0);
         let py = screen_edge(y, h, self.scale, self.cam_phys.1, self.half.1);
-        r.quad(self.atlas, region, px, py, w, h, color);
+        r.quad(self.atlas, region, px, py, w, h, color, self.middle());
     }
 
     /// Draws `region` at UI position (game pixels from the top-left), optionally
@@ -273,7 +279,7 @@ impl Canvas {
         // apart leaves a gap or an overlap of a pixel.
         let (x0, w) = ui_span(x, w, s);
         let (y0, h) = ui_span(y, h, s);
-        r.quad(texture, region, x0, y0, w, h, color);
+        r.quad(texture, region, x0, y0, w, h, color, self.middle());
     }
 
     pub fn rect(&self, r: &mut Renderer, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {

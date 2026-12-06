@@ -6,9 +6,9 @@
 
 use super::*;
 
-/// One renderer at a time in this process. Two made at once on the software
-/// adapter Windows offers without a card crashed the test process outright
-/// (an access violation, in the driver), so they take turns.
+/// One renderer at a time in this process. With several made at once, on the
+/// software adapter Windows offers without a card, the test process died of an
+/// access violation; one at a time, it never has. So they take turns.
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// An offscreen renderer, holding the turn until it goes. Fields drop in
@@ -129,8 +129,9 @@ fn coverage(rgba: &[u8], w: u32, n: u32, k: f32) -> Vec<f32> {
         .collect()
 }
 
-/// Draws [`stripes`] at `k` screen pixels to the texel and measures it.
-fn stripe_coverage(k: f32) -> Option<Vec<f32>> {
+/// Draws [`stripes`] at `k` screen pixels to the texel, in a picture at a
+/// middle scale or not, and measures it.
+fn stripe_coverage(k: f32, middle: bool) -> Option<Vec<f32>> {
     let n = 48;
     let w = (n as f32 * k).ceil() as u32 + 4;
     let mut r = renderer(w, 4)?;
@@ -141,7 +142,7 @@ fn stripe_coverage(k: f32) -> Option<Vec<f32>> {
         w: n,
         h: 1,
     };
-    r.quad(t, region, 0.0, 0.0, n as f32 * k, 4.0, [1.0; 4]);
+    r.quad(t, region, 0.0, 0.0, n as f32 * k, 4.0, [1.0; 4], middle);
     let rgba = frame(&mut r);
     Some(coverage(&rgba, w, n, k))
 }
@@ -156,7 +157,7 @@ fn stripe_coverage(k: f32) -> Option<Vec<f32>> {
 #[test]
 fn every_texel_gets_the_same_share_of_the_screen_at_a_middle_scale() {
     for k in [1.25_f32, 1.5, 1.75, 2.5] {
-        let Some(cov) = stripe_coverage(k) else {
+        let Some(cov) = stripe_coverage(k, true) else {
             return;
         };
         let shown: Vec<String> = cov.iter().map(|c| format!("{c:.2}")).collect();
@@ -168,6 +169,21 @@ fn every_texel_gets_the_same_share_of_the_screen_at_a_middle_scale() {
                 i * 3
             );
         }
+    }
+}
+
+/// A picture at a whole scale never blends, even where a quad in it is
+/// stretched to a size that is not a whole multiple of its texels, as the big
+/// radar is: that quad reads the nearest texel exactly as it always did, 1, 2,
+/// 1, 2 ... pixels wide at 1.5.
+#[test]
+fn a_whole_scale_picture_never_blends_a_stretched_quad() {
+    let Some(cov) = stripe_coverage(1.5, false) else {
+        return;
+    };
+    for (i, c) in cov.iter().enumerate() {
+        let want = if i % 2 == 0 { 1.0 } else { 2.0 };
+        assert_eq!(*c, want, "white texel {} came out {c} pixels wide", i * 3);
     }
 }
 
@@ -216,10 +232,21 @@ fn a_whole_scale_draws_every_texel_exactly_as_the_nearest_read() {
             h: th,
         };
         let (qw, qh) = ((tw * k) as f32, (th * k) as f32);
-        r.quad(t, region, x0 as f32, y0 as f32, qw, qh, [1.0; 4]);
+        // Whether the picture around it is at a middle scale or not, a quad
+        // drawn a whole number of pixels to the texel reads the nearest one.
+        r.quad(
+            t,
+            region,
+            x0 as f32,
+            y0 as f32,
+            qw,
+            qh,
+            [1.0; 4],
+            k % 2 == 0,
+        );
         assert!(
             r.batches.iter().all(|b| !b.sharp),
-            "scale {k}: a whole scale never takes the middle-scale shader"
+            "scale {k}: a whole ratio never takes the middle-scale shader"
         );
         let got = frame(&mut r);
         for y in 0..h {
@@ -268,14 +295,14 @@ fn a_clear_texel_leaves_no_dark_fringe_at_a_middle_scale() {
         w: 1,
         h: 1,
     };
-    r.quad(white, one, 0.0, 0.0, 16.0, 4.0, [1.0; 4]);
+    r.quad(white, one, 0.0, 0.0, 16.0, 4.0, [1.0; 4], true);
     let region = Region {
         x: 0,
         y: 0,
         w: n,
         h: 1,
     };
-    r.quad(t, region, 0.0, 0.0, n as f32 * 1.5, 4.0, [1.0; 4]);
+    r.quad(t, region, 0.0, 0.0, n as f32 * 1.5, 4.0, [1.0; 4], true);
     assert!(r.batches.last().is_some_and(|b| b.sharp));
     let got = frame(&mut r);
     for x in 0..12 {
@@ -310,7 +337,7 @@ fn a_middle_scale_never_reads_outside_the_quads_region() {
         h: 4,
     };
     // Not on a whole pixel either, so the edge pixels are part covered.
-    r.quad(t, region, 0.5, 0.5, 6.0, 6.0, [1.0; 4]);
+    r.quad(t, region, 0.5, 0.5, 6.0, 6.0, [1.0; 4], true);
     let got = frame(&mut r);
     for px in got.chunks(4) {
         assert_eq!(px[1], px[0], "red from outside the region showed: {px:?}");

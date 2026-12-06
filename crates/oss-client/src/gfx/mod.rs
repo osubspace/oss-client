@@ -181,11 +181,12 @@ struct Batch {
 /// Whether a quad `len` screen pixels long, showing `texels` texels, draws them
 /// at a middle scale: more than one pixel to the texel, and not a whole number.
 ///
-/// Those quads go through `fs_sharp`, which blends a pixel that a texel edge
-/// passes through; every other quad keeps the nearest read of `fs_main`
-/// untouched. So at a whole scale -- 1, 2, 3 ... -- not one quad changes
-/// pipeline, and the picture is the one it always was, pixel for pixel. A quad
-/// that is only being shrunk keeps the nearest read too.
+/// In a picture drawn at a middle scale, those quads go through `fs_sharp`,
+/// which blends a pixel that a texel edge passes through; every other quad
+/// keeps the nearest read of `fs_main` untouched. A picture at a whole scale --
+/// 1, 2, 3 ... -- never blends (see [`Renderer::quad`]), so it is the one it
+/// always was, pixel for pixel. A quad that is only being shrunk keeps the
+/// nearest read too.
 fn between_texels(len: f32, texels: u32) -> bool {
     if texels == 0 {
         return false;
@@ -1055,6 +1056,12 @@ impl Renderer {
 
     /// Queues a quad at physical-pixel rectangle (x, y, w, h) showing `region` of
     /// `texture`, tinted by `color` (multiplied).
+    ///
+    /// `middle` says the picture it belongs to is drawn at a middle scale, such
+    /// as 1.5: only then may a quad blend its texels (see `between_texels`). At
+    /// a whole scale every quad reads the nearest texel, as it always has,
+    /// whatever size it is stretched to -- the big radar, for one, is not a
+    /// whole multiple of its texture at any scale.
     #[allow(clippy::too_many_arguments)]
     pub fn quad(
         &mut self,
@@ -1065,6 +1072,7 @@ impl Renderer {
         w: f32,
         h: f32,
         color: [f32; 4],
+        middle: bool,
     ) {
         // A rectangle wholly off the target covers no pixel centre and so draws
         // nothing: leaving it out is the same picture. Written so that NaN, which
@@ -1083,8 +1091,9 @@ impl Renderer {
         let v0 = region.y as f32 / th;
         let u1 = (region.x + region.w) as f32 / tw;
         let v1 = (region.y + region.h) as f32 / th;
-        let sharp =
-            !self.nearest_only && (between_texels(w, region.w) || between_texels(h, region.h));
+        let sharp = middle
+            && !self.nearest_only
+            && (between_texels(w, region.w) || between_texels(h, region.h));
         // The edges are the sums the six corners were once made of, so the card
         // is given the same numbers for them.
         let start = self.sprites.len() as u32;
