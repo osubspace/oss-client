@@ -659,6 +659,13 @@ impl Sandbox {
     /// Not from the connection's smoothed estimate, which starts at an assumed
     /// 200 ms and moves an eighth of the way per acknowledged reliable packet,
     /// so a few seconds in it read 279 ms against a zone on the same machine.
+    ///
+    /// **It holds still on a steady line, and that is the original's ping.** The
+    /// exchange runs every 5 s, the original client's own interval (nullspace
+    /// `kSyncDelay`, 500 ticks, MIT), and is timed in whole ticks of 10 ms, so the
+    /// number can change only every 5 s and only in 10 ms steps: a home line
+    /// whose round trip wanders a few milliseconds shows the same figure for
+    /// minutes. Asking more often would measure what the original does not.
     pub(super) fn ping_ms(&self) -> Option<u64> {
         let net = self.net.as_ref().filter(|n| !n.is_replay())?;
         let ticks = net.session.connection().sync_rtt_ticks()?;
