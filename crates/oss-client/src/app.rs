@@ -6644,41 +6644,202 @@ mod saved_password_on_the_form {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Typed passwords refused for two names while the machine is still being
-    /// asked whether it has a store: the second name's check takes the place
-    /// of the first's, and the first's note goes with it. Once the store is
-    /// known the second's check finds nothing, and nothing is owed.
-    #[test]
-    fn a_check_put_aside_for_another_name_is_not_owed() {
-        let (dir, ini) = ini_for("check-put-aside");
-        let mem = Arc::new(MemoryStore::default());
-        let mut f = form_from_file(mem.clone(), &ini);
-        let (tx, rx) = std::sync::mpsc::channel::<Option<Arc<dyn PasswordStore>>>();
+    /// The form at start with `login.ini` at `ini`, still asking whether
+    /// the machine has a password store; the sender says.
+    fn asking_from_file(
+        store: Arc<dyn PasswordStore>,
+        ini: &std::path::Path,
+    ) -> (
+        Form,
+        std::sync::mpsc::Sender<Option<Arc<dyn PasswordStore>>>,
+    ) {
+        let mut f = form_from_file(store, ini);
+        let (tx, rx) = std::sync::mpsc::channel();
         f.vault = Vault::Asking(rx, Instant::now() + Duration::from_secs(3600));
+        (f, tx)
+    }
+
+    /// Types `typed` for the name on the form and plays; the zone refuses it
+    /// as wrong.
+    fn refused_typed(f: &mut Form, typed: &str) {
         f.login.focus_on(Field::Password);
-        f.type_text("Typo1");
-        assert_eq!(f.play(&[enter()]), (A.into(), "Typo1".into()));
+        f.hold_backspace(crate::game::login::MAX_PASSWORD + 1);
+        f.type_text(typed);
+        assert_eq!(f.play(&[enter()]), (A.into(), typed.into()));
         f.back(WRONG);
-        let file = std::fs::read_to_string(&ini).unwrap_or_default();
-        assert!(file.contains("delete owed = pilot"), "{file:?}");
-        f.login.focus_on(Field::Name);
-        f.hold_backspace(8);
-        f.type_text("Other");
-        f.login.focus_on(Field::Password);
-        f.type_text("Typo2");
-        assert_eq!(f.play(&[enter()]), (A.into(), "Typo2".into()));
-        f.back(WRONG);
-        let file = std::fs::read_to_string(&ini).unwrap_or_default();
-        assert!(!file.contains("delete owed = pilot"), "{file:?}");
-        assert!(file.contains("delete owed = other"), "{file:?}");
-        tx.send(Some(mem.clone())).expect("sent");
+    }
+
+    /// The store is found at last, and has answered everything asked of it.
+    fn store_found(
+        f: &mut Form,
+        tx: &std::sync::mpsc::Sender<Option<Arc<dyn PasswordStore>>>,
+        store: Arc<dyn PasswordStore>,
+    ) {
+        tx.send(Some(store)).expect("sent");
         f.vault.wait(Duration::from_secs(2));
         f.wait_frames(5);
         remember::finish_pending(Duration::from_secs(2));
         f.wait_frames(5);
+    }
+
+    fn owed_in(ini: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(ini)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.strip_prefix("delete owed = "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The next start with `mem` deletes Pilot's saved password before
+    /// anything is looked up, and offers nothing.
+    fn next_start_deletes_pilots(mem: &Arc<MemoryStore>, ini: &std::path::Path) {
+        let pilot = account("Pilot").expect("a name");
+        let mut f = form_from_file(mem.clone(), ini);
+        f.wait_frames(60);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(10);
+        assert!(f.login.password.is_empty(), "nothing offered");
+        assert_eq!(mem.load(&pilot).expect("read"), None, "deleted");
+        assert!(!owed_in(ini).contains(&pilot), "{:?}", owed_in(ini));
+    }
+
+    /// Passwords refused for two names while the machine is still being
+    /// asked whether it has a store: the first is the one saved for the
+    /// name, typed from memory. The second name's check takes the place of
+    /// the first's, so the first is never checked: it stays owed, and the
+    /// next start deletes it rather than offer a password a zone refused.
+    #[test]
+    fn a_check_replaced_by_another_names_is_owed() {
+        let pilot = account("Pilot").expect("a name");
+        let other = account("Other").expect("a name");
+        let (dir, ini) = ini_for("check-replaced-name");
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&pilot, SAVED).expect("saved");
+        let (mut f, tx) = asking_from_file(mem.clone(), &ini);
+        refused_typed(&mut f, SAVED);
+        assert_eq!(owed_in(&ini), vec![pilot.clone()]);
+        f.login.focus_on(Field::Name);
+        f.hold_backspace(8);
+        f.type_text("Other");
+        refused_typed(&mut f, "Typo2");
+        assert_eq!(owed_in(&ini), vec![pilot.clone(), other.clone()]);
+        store_found(&mut f, &tx, mem.clone());
+        assert_eq!(f.login.delete_owed, vec![pilot.clone()]);
+        assert_eq!(
+            owed_in(&ini),
+            vec![pilot.clone()],
+            "Other's check found nothing"
+        );
+        assert_eq!(mem.load(&pilot).expect("read").as_deref(), Some(SAVED));
+        next_start_deletes_pilots(&mem, &ini);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two passwords refused for one name while the machine is still being
+    /// asked whether it has a store: the check waiting holds only the second.
+    /// The first is never checked, so the name stays owed whatever the second
+    /// one's check finds, unless that deletes the saved password. The same
+    /// password refused twice is one check, and costs nothing.
+    #[test]
+    fn a_check_replaced_by_another_password_is_owed() {
+        let pilot = account("Pilot").expect("a name");
+
+        // The saved password first, then a typo: the typo's check finds the
+        // saved one is another, and the name stays owed.
+        let (dir, ini) = ini_for("check-replaced-password");
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&pilot, SAVED).expect("saved");
+        let (mut f, tx) = asking_from_file(mem.clone(), &ini);
+        refused_typed(&mut f, SAVED);
+        refused_typed(&mut f, "Typo2");
+        assert_eq!(owed_in(&ini), vec![pilot.clone()]);
+        store_found(&mut f, &tx, mem.clone());
+        assert_eq!(f.login.delete_owed, vec![pilot.clone()], "still owed");
+        assert_eq!(owed_in(&ini), vec![pilot.clone()]);
+        assert_eq!(mem.load(&pilot).expect("read").as_deref(), Some(SAVED));
+        next_start_deletes_pilots(&mem, &ini);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A typo, then the saved password: its check deletes it, and nothing
+        // is owed.
+        let (dir, ini) = ini_for("check-replaced-by-saved");
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&pilot, SAVED).expect("saved");
+        let (mut f, tx) = asking_from_file(mem.clone(), &ini);
+        refused_typed(&mut f, "Typo1");
+        refused_typed(&mut f, SAVED);
+        store_found(&mut f, &tx, mem.clone());
+        assert_eq!(mem.load(&pilot).expect("read"), None, "deleted");
         assert!(f.login.delete_owed.is_empty(), "{:?}", f.login.delete_owed);
-        let file = std::fs::read_to_string(&ini).unwrap_or_default();
-        assert!(!file.contains("delete owed"), "{file:?}");
+        assert!(owed_in(&ini).is_empty(), "{:?}", owed_in(&ini));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The same typo twice: one check, which finds the saved password is
+        // another. Nothing is owed, and the next start offers it.
+        let (dir, ini) = ini_for("check-same-twice");
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&pilot, SAVED).expect("saved");
+        let (mut f, tx) = asking_from_file(mem.clone(), &ini);
+        refused_typed(&mut f, "Typo1");
+        refused_typed(&mut f, "Typo1");
+        store_found(&mut f, &tx, mem.clone());
+        assert!(f.login.delete_owed.is_empty(), "{:?}", f.login.delete_owed);
+        assert!(owed_in(&ini).is_empty(), "{:?}", owed_in(&ini));
+        let mut f = form_from_file(mem.clone(), &ini);
+        f.filled();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// New passwords given in the game for two names while the machine is
+    /// still being asked whether it has a store: the second name's delete
+    /// takes the place of the first's, so the first is never made. It stays
+    /// owed, for the next start.
+    #[test]
+    fn a_delete_replaced_by_another_names_is_owed() {
+        let pilot = account("Pilot").expect("a name");
+        let other = account("Other").expect("a name");
+        let (dir, ini) = ini_for("delete-replaced-name");
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&pilot, SAVED).expect("saved");
+        mem.save(&other, "Invented34").expect("saved");
+        let (mut f, tx) = asking_from_file(mem.clone(), &ini);
+        f.login.password_changed();
+        hand_deletes_to_the_store(&mut f.login, None, &f.vault);
+        f.login.name = "Other".into();
+        f.login.password_changed();
+        hand_deletes_to_the_store(&mut f.login, None, &f.vault);
+        assert_eq!(owed_in(&ini), vec![pilot.clone(), other.clone()]);
+        tx.send(Some(mem.clone())).expect("sent");
+        f.vault.wait(Duration::from_secs(2));
+        hand_deletes_to_the_store(&mut f.login, None, &f.vault);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(5);
+        assert_eq!(mem.load(&other).expect("read"), None, "Other's was made");
+        assert_eq!(owed_in(&ini), vec![pilot.clone()], "Pilot's never was");
+        assert_eq!(mem.load(&pilot).expect("read").as_deref(), Some(SAVED));
+        next_start_deletes_pilots(&mem, &ini);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An untick noted as owed and then taken back -- the click meant the
+    /// tick the store had just set -- is not owed: the saved password stays,
+    /// and so does the tick.
+    #[test]
+    fn an_untick_taken_back_is_not_owed() {
+        let (dir, ini) = ini_for("untick-taken-back");
+        let (mut f, mem) = Form::with_saved();
+        f.login.file = Some(ini.clone());
+        f.login.remember = true;
+        f.login.toggle_remember();
+        f.login.note_deletes();
+        assert_eq!(owed_in(&ini), vec![account("Pilot").expect("a name")]);
+        assert!(f.login.take_back_forget());
+        assert!(f.login.delete_owed.is_empty(), "{:?}", f.login.delete_owed);
+        assert!(owed_in(&ini).is_empty(), "{:?}", owed_in(&ini));
+        f.wait_frames(5);
+        remember::finish_pending(Duration::from_secs(2));
+        assert!(!gone_from(&mem, &account("Pilot").expect("a name")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

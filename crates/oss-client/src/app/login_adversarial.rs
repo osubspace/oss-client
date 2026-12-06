@@ -2289,6 +2289,16 @@ impl World {
                         // the saved one, handed over as the form comes back
                         // once the vault has answered.
                         if !self.m.pw.is_empty() {
+                            // A check still waiting for the store to be
+                            // known, for another name or another password,
+                            // is never made: the form keeps it owed.
+                            if let Some(old) = self
+                                .m
+                                .check_pending
+                                .take_if(|c| c.name != *a || c.password != self.m.pw)
+                            {
+                                self.m.delete_owed.insert(old.name);
+                            }
                             self.m.check_pending = Some(Check {
                                 name: a.clone(),
                                 password: self.m.pw.clone(),

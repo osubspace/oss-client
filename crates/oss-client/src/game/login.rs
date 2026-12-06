@@ -30,8 +30,9 @@ use super::online::ServerOptions;
 use oss_session::{MAX_NAME, SPECTATOR, name_refusal};
 
 pub const FILE_NAME: &str = "login.ini";
-/// The `login.ini` key for a name whose saved password the store would not
-/// delete ([`Login::delete_owed`]).
+/// The `login.ini` key for a name whose saved password is owed a delete: the
+/// store has been asked for one, or for a check, and has not done it yet, or
+/// would not ([`Login::delete_owed`]).
 const DELETE_OWED: &str = "delete owed";
 /// Held while `login.ini` is read and written again: the form saves it, and
 /// notes a delete before asking for it, on the screen's thread, and the
@@ -812,29 +813,49 @@ impl Login {
     }
 
     /// Asks for `who`'s saved password to be deleted, in place of any delete
-    /// still waiting to be handed over: one for another name, already noted,
-    /// is put aside ([`Login::put_aside`]).
+    /// still waiting to be handed over: one for another name is never made,
+    /// so it stays owed ([`Login::keep_owed`]).
     fn ask_forget(&mut self, who: String) {
-        if let Some(old) = self.forget_noted.take_if(|n| *n != who) {
-            self.put_aside(&old);
+        if let Some(old) = self.forget.take()
+            && old != who
+        {
+            let noted = self.forget_noted.take_if(|n| *n == old).is_some();
+            self.keep_owed(&old, noted);
         }
         self.forget = Some(who);
     }
 
     /// Asks for `who`'s saved password to be checked against `refused`, in
-    /// place of any check still waiting to be handed over, as
-    /// [`Login::ask_forget`] does.
+    /// place of any check still waiting to be handed over. One for another
+    /// name, or for this name with another password, is never made, so it
+    /// stays owed ([`Login::keep_owed`]); the same check again changes
+    /// nothing.
     fn ask_forget_if(&mut self, who: String, refused: String) {
-        if let Some(old) = self.forget_if_noted.take_if(|n| *n != who) {
-            self.put_aside(&old);
+        if let Some((old, was)) = self.forget_if.take()
+            && (old != who || was != refused)
+        {
+            let noted = self.forget_if_noted.take_if(|n| *n == old).is_some();
+            self.keep_owed(&old, noted);
         }
         self.forget_if = Some((who, refused));
     }
 
-    /// A delete or check of `who`'s saved password, noted and never handed
-    /// over, has been put aside for one of another name: its note goes as
-    /// if the store had found nothing to delete, so it stays only if the
-    /// name was owed before, or another delete or check of it is still open.
+    /// A delete or check of `who`'s saved password, waiting to be handed
+    /// over, has been replaced by another and will never be made: the name
+    /// stays owed, here and in `login.ini`, as if the store had failed it.
+    /// `noted`: it was noted ([`Login::note_deletes`]), and so counted open.
+    fn keep_owed(&mut self, who: &str, noted: bool) {
+        if !self.delete_owed.iter().any(|w| w == who) {
+            self.delete_owed.push(who.to_string());
+        }
+        self.asked
+            .settle(self.file.as_deref(), who, noted, Settled::Failed);
+    }
+
+    /// The delete of `who`'s saved password, noted and never handed over,
+    /// has been taken back ([`Login::take_back_forget`]): its note goes as if
+    /// the store had found nothing to delete, so it stays only if the name
+    /// was owed before, or another delete or check of it is still open.
     fn put_aside(&mut self, who: &str) {
         let owed = self
             .asked
