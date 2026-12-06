@@ -171,6 +171,27 @@ impl Action {
         )
     }
 
+    /// Whether a held key does this again each time the OS repeats it: the stat
+    /// box's PgUp and PgDn, with or without Shift.
+    ///
+    /// SubSpace 1.35 takes these keys from the window's key-down messages, every
+    /// one of which it acts on, and Windows sends those again at the player's own
+    /// keyboard repeat delay and rate while a key is held. So holding PgDn walks
+    /// the selection down the list a player at a time, and Shift+PgDn a box at a
+    /// time, after the same pause before repeating that typing has. nullspace
+    /// does the same, acting on its window's repeats as on presses
+    /// (`OnKeyboardChange`, MIT). Read only from the key going down, a held key
+    /// moved the selection once.
+    pub fn repeats_while_held(self) -> bool {
+        matches!(
+            self,
+            Action::StatBoxUp
+                | Action::StatBoxDown
+                | Action::StatBoxPageUp
+                | Action::StatBoxPageDown
+        )
+    }
+
     /// Whether the ship reads this action at all: the held ones, and the ones it
     /// acts on once per press (warp, portal and the five toggles).
     pub fn read_by_ship(self) -> bool {
@@ -917,14 +938,20 @@ impl InputState {
     ///
     /// Edge-triggered game actions fire on the key going down and not on the OS
     /// repeating it: holding Tab drops one bomb, however long it is held. The
-    /// stroke itself is queued either way, so the UI sees the repeats.
+    /// stroke itself is queued either way, so the UI sees the repeats. The stat
+    /// box's keys are the exception ([`Action::repeats_while_held`]): each repeat
+    /// moves the selection again.
     pub fn press(&mut self, stroke: Stroke) {
         if let Some(code) = stroke.key {
             let fresh = self.held.insert(code);
-            if fresh && !stroke.repeat {
+            let pressed = fresh && !stroke.repeat;
+            if pressed || stroke.repeat {
                 let (shift, ctrl) = (self.shift(), self.ctrl());
                 let typing = self.typing;
                 for a in Action::ALL {
+                    if !pressed && !a.repeats_while_held() {
+                        continue;
+                    }
                     if self.bindings.get(a).iter().any(|b| {
                         b.key == code
                             && binding_matches(a, *b, shift, ctrl)
@@ -1584,6 +1611,57 @@ mod tests {
             let edges = i.take_edges();
             assert!(edges.contains(&shifted), "{key:?}");
             assert!(!edges.contains(&plain), "{key:?}");
+        }
+    }
+
+    /// Holding PgDn moves the stat box selection once for the press and again
+    /// for every repeat the OS sends, and Shift+PgDn pages the same way; the
+    /// game's keys still act once however long they are held.
+    #[test]
+    fn a_held_stat_box_key_repeats_and_game_keys_do_not() {
+        let mut i = InputState::default();
+        // A frame at a time: the press, then the OS repeating it.
+        let mut moves = 0;
+        i.press(Stroke::press(KeyCode::PageDown));
+        moves += i
+            .take_edges()
+            .iter()
+            .filter(|a| **a == Action::StatBoxDown)
+            .count();
+        for _ in 0..19 {
+            i.press(Stroke::press(KeyCode::PageDown).repeated(true));
+            moves += i
+                .take_edges()
+                .iter()
+                .filter(|a| **a == Action::StatBoxDown)
+                .count();
+        }
+        assert_eq!(moves, 20, "the press and nineteen repeats");
+        i.key(KeyCode::PageDown, false);
+
+        i.key(KeyCode::ShiftLeft, true);
+        i.take_edges();
+        i.press(Stroke::press(KeyCode::PageUp));
+        i.press(Stroke::press(KeyCode::PageUp).repeated(true));
+        i.press(Stroke::press(KeyCode::PageUp).repeated(true));
+        let edges = i.take_edges();
+        let pages = edges
+            .iter()
+            .filter(|a| **a == Action::StatBoxPageUp)
+            .count();
+        assert_eq!(pages, 3, "Shift pages, and repeats");
+        assert!(
+            !edges.contains(&Action::StatBoxUp),
+            "and does not also step"
+        );
+        i.key(KeyCode::ShiftLeft, false);
+
+        for key in [KeyCode::Insert, KeyCode::Home, KeyCode::Tab, KeyCode::F2] {
+            i.press(Stroke::press(key));
+            i.press(Stroke::press(key).repeated(true));
+            i.press(Stroke::press(key).repeated(true));
+            assert_eq!(i.take_edges().len(), 1, "{key:?} acts once");
+            i.key(key, false);
         }
     }
 
