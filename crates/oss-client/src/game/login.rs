@@ -1335,14 +1335,22 @@ fn readable(path: &Path, read: std::io::Result<Vec<u8>>) -> Option<String> {
 /// instead ([`write_over`]), which such a program may still allow. When the
 /// file beside cannot be written -- a full disk, say -- nothing is.
 fn write_file(path: &Path, text: &str) {
-    write_file_by(path, text, |from, to| std::fs::rename(from, to));
+    use std::io::Write;
+    write_file_by(
+        path,
+        text,
+        |from, to| std::fs::rename(from, to),
+        |file, bytes| file.write_all(bytes),
+    );
 }
 
-/// [`write_file`], putting the file beside in place with `replace`.
+/// [`write_file`], putting the file beside in place with `replace`, and
+/// writing over in place, if it comes to that, with `write`.
 fn write_file_by(
     path: &Path,
     text: &str,
     replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 ) {
     let mut beside = path.as_os_str().to_owned();
     beside.push(".new");
@@ -1367,8 +1375,11 @@ fn write_file_by(
             beside.display(),
             path.display()
         );
-        if let Err(e) = write_over(path, text) {
-            log::warn!("couldn't save {}: {e}", path.display());
+        if let Err(e) = write_over(path, text, write) {
+            log::warn!(
+                "couldn't save {}: writing it over in place failed: {e}",
+                path.display()
+            );
         }
     }
 }
@@ -1376,14 +1387,18 @@ fn write_file_by(
 /// Writes `text` over the file at `path` from its start, then cuts the file
 /// to that length: never emptied first, so a write that is refused once the
 /// file is open leaves it as it was.
-fn write_over(path: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write;
+/// `write` puts the text into the open file.
+fn write_over(
+    path: &Path,
+    text: &str,
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)?;
-    file.write_all(text.as_bytes())?;
+    write(&mut file, text.as_bytes())?;
     file.set_len(text.len() as u64)
 }
 
@@ -2057,21 +2072,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let ini = dir.join(FILE_NAME);
-        let old = "server = zone.example:5000
-name = Pilot
-delete owed = ace
-";
+        let old = "server = zone.example:5000\nname = Pilot\ndelete owed = ace\n";
+        let write_all = |file: &mut std::fs::File, bytes: &[u8]| {
+            use std::io::Write;
+            file.write_all(bytes)
+        };
         std::fs::write(&ini, old).expect("written");
         write_file_by(
             &ini,
-            "name = Pilot
-",
+            "name = Pilot\n",
             |_, _| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            write_all,
         );
         assert_eq!(
             std::fs::read_to_string(&ini).expect("read"),
-            "name = Pilot
-"
+            "name = Pilot\n"
         );
         let beside: Vec<_> = std::fs::read_dir(&dir).expect("dir").collect();
         assert_eq!(beside.len(), 1, "nothing left beside it");
@@ -2082,6 +2097,26 @@ delete owed = ace
         std::fs::create_dir_all(dir.join(format!("{FILE_NAME}.new"))).expect("dir");
         assert!(mark_delete_owed(&ini, "ace", false), "there before");
         assert_eq!(std::fs::read_to_string(&ini).expect("read"), old);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `login.ini` that cannot be replaced, and whose write over in place
+    /// is refused once the file is open -- another program holds a lock on
+    /// its contents, say -- is left as it was: never emptied first, nor cut
+    /// short, and nothing is left beside it.
+    #[test]
+    fn login_ini_written_over_and_refused_is_left_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("oss-login-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let ini = dir.join(FILE_NAME);
+        let old = "server = zone.example:5000\nname = Pilot\ndelete owed = ace\n";
+        std::fs::write(&ini, old).expect("written");
+        let refused = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        write_file_by(&ini, "name = Pilot\n", |_, _| refused(), |_, _| refused());
+        assert_eq!(std::fs::read_to_string(&ini).expect("read"), old);
+        let beside: Vec<_> = std::fs::read_dir(&dir).expect("dir").collect();
+        assert_eq!(beside.len(), 1, "nothing left beside it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
