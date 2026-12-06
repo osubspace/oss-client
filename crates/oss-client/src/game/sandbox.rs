@@ -675,6 +675,17 @@ impl Sandbox {
         (x + dx, y + dy)
     }
 
+    /// How far the camera moves in this tick while it follows a ship, yours or
+    /// the one you are spectating ([`Canvas::cam_step`]); `None` for the free
+    /// spectator camera, which the keys move between ticks.
+    fn cam_step(&self) -> Option<(f32, f32)> {
+        if self.spectating && self.followed().is_none() {
+            return None;
+        }
+        let (from, to) = (self.camera(0.0), self.camera(1.0));
+        Some((to.0 - from.0, to.1 - from.1))
+    }
+
     /// `Bomb:JitterTime` screen shake: as in nullspace, up to 2 tiles, fading over
     /// the jitter time.
     fn jitter(&self) -> (f32, f32) {
@@ -2580,14 +2591,13 @@ impl Sandbox {
     /// Where a ship is drawn, `alpha` of the way through the tick: another
     /// player's sprung place ([`DrawnShip`]), or the world's.
     pub(super) fn drawn_pos(&self, ship: &Ship, alpha: f32) -> (f32, f32) {
-        let (x, y) = view::lerp_pos(ship.prev_pos, ship.pos, alpha);
-        match self.drawn.get(&ship.id).filter(|_| ship.id != self.me_id) {
-            Some(d) => {
-                let (dx, dy) = d.offset_at(alpha);
-                (x + dx, y + dy)
-            }
-            None => (x, y),
-        }
+        view::drawn_at(ship.prev_pos, ship.pos, self.drawn_of(ship), alpha)
+    }
+
+    /// Another player's [`DrawnShip`], which [`Sandbox::drawn_pos`] draws it by;
+    /// `None` for your own ship, drawn as the world has it.
+    pub(super) fn drawn_of(&self, ship: &Ship) -> Option<&DrawnShip> {
+        self.drawn.get(&ship.id).filter(|_| ship.id != self.me_id)
     }
 
     /// The direction a ship is drawn facing, `alpha` of the way through the tick:
@@ -2867,6 +2877,7 @@ impl Sandbox {
         }
         let mut c = Canvas::new(&self.art, self.atlas, r.size(), self.scale, cam);
         c.tints = tints;
+        c.cam_step = self.cam_step();
         // The size shown now, in game pixels as at login, for the next arena entry:
         // made larger after connecting, the window's edge was on the zone's slow
         // feed for the rest of the session.
