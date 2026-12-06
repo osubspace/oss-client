@@ -229,6 +229,10 @@ pub struct Login {
     pub owed_at_start: Vec<String>,
     /// The owed deletes have been asked for again on this run.
     pub owed_retried: bool,
+    /// `login.ini` was there at start and could not be read, so its notes
+    /// are not known: every name counts as owed this run, and the store
+    /// fills no box ([`Login::is_owed`]). Nothing is deleted for it.
+    pub unread_at_start: bool,
     /// The deletes and checks this form has asked the store for and not had
     /// an answer to yet.
     pub asked: Asked,
@@ -295,6 +299,7 @@ impl fmt::Debug for Login {
             .field("reopens_when_saved", &self.reopens_when_saved)
             .field("labels_when_saved", &self.labels_when_saved)
             .field("delete_owed", &self.delete_owed)
+            .field("unread_at_start", &self.unread_at_start)
             .field("given_for_zone", &self.given_for_zone)
             .field("vault", &self.vault)
             .field("forget", &self.forget)
@@ -335,6 +340,7 @@ impl Default for Login {
             delete_owed: Vec::new(),
             owed_at_start: Vec::new(),
             owed_retried: false,
+            unread_at_start: false,
             asked: Asked::default(),
             file: None,
             given_for_zone: None,
@@ -376,10 +382,20 @@ impl Login {
             let _held = FILE_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            path.and_then(|p| std::fs::read(p).ok())
+            path.map(|p| (p, std::fs::read(p)))
+        };
+        let text = match text {
+            None => None,
+            Some((p, read)) => {
+                let text = readable(p, read);
+                // Its notes are not known: no name's saved password is
+                // offered this run, and none is deleted for it.
+                l.unread_at_start = text.is_none();
+                text
+            }
         };
         if let Some(text) = text {
-            for line in String::from_utf8_lossy(&text).lines() {
+            for line in text.lines() {
                 let Some((k, v)) = line.split_once('=') else {
                     continue;
                 };
@@ -924,6 +940,13 @@ impl Login {
         }
         self.asked
             .settle(self.file.as_deref(), who, true, Settled::Failed);
+    }
+
+    /// Whether `who`'s saved password is owed a delete, so the store must
+    /// not fill the box with it ([`Login::delete_owed`]): every name is,
+    /// while `login.ini` could not be read ([`Login::unread_at_start`]).
+    pub fn is_owed(&self, who: &str) -> bool {
+        self.unread_at_start || self.delete_owed.iter().any(|w| w == who)
     }
 
     fn text_mut(&mut self) -> Option<&mut String> {
@@ -1925,6 +1948,26 @@ mod tests {
             ("127.0.0.1:5000", "Bob", "duel")
         );
         assert!(back.password.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `login.ini` that is there at start but cannot be read: its notes
+    /// are not known, so every name counts as owed and none is retried. One
+    /// that is not there at all owes nothing.
+    #[test]
+    fn an_unreadable_login_ini_owes_every_name() {
+        let dir = std::env::temp_dir().join(format!("oss-login-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A folder where the file should be: it is there, and cannot be read.
+        std::fs::create_dir_all(dir.join(FILE_NAME)).expect("dir");
+        let base = || Box::new(Login::default().into_base());
+        let l = Login::load(Some(&dir.join(FILE_NAME)), Some("Pilot"), base());
+        assert!(l.unread_at_start);
+        assert!(l.is_owed("pilot") && l.is_owed("anyone"));
+        assert!(l.owed_at_start.is_empty(), "nothing to delete");
+        let l = Login::load(Some(&dir.join("none.ini")), Some("Pilot"), base());
+        assert!(!l.unread_at_start);
+        assert!(!l.is_owed("pilot"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

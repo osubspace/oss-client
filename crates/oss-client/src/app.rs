@@ -6209,6 +6209,7 @@ mod saved_password_on_the_form {
         let loaded = Login::load(Some(ini), None, Box::new(Login::default().into_base()));
         f.login.delete_owed = loaded.delete_owed;
         f.login.owed_at_start = loaded.owed_at_start;
+        f.login.unread_at_start = loaded.unread_at_start;
         f.login.file = Some(ini.to_path_buf());
         f
     }
@@ -6819,6 +6820,30 @@ mod saved_password_on_the_form {
         assert_eq!(owed_in(&ini), vec![pilot.clone()], "Pilot's never was");
         assert_eq!(mem.load(&pilot).expect("read").as_deref(), Some(SAVED));
         next_start_deletes_pilots(&mem, &ini);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `login.ini` there at start and unreadable -- another program has it
+    /// open without sharing it, say -- so whether a name is owed is not
+    /// known: the store fills no box this run, a Play asks for the password
+    /// at once, and nothing is deleted.
+    #[test]
+    fn an_unreadable_login_ini_offers_no_saved_password() {
+        let pilot = account("Pilot").expect("a name");
+        let (dir, ini) = ini_for("unreadable");
+        // A folder where the file should be: there, and not readable.
+        std::fs::create_dir_all(&ini).expect("dir");
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&pilot, SAVED).expect("saved");
+        let mut f = form_from_file(mem.clone(), &ini);
+        f.wait_frames(60);
+        remember::finish_pending(Duration::from_secs(2));
+        f.wait_frames(10);
+        assert!(f.login.password.is_empty(), "nothing offered");
+        assert!(f.frame(&[enter()]).is_none(), "nothing sent");
+        assert!(f.login.error.is_some(), "a password is asked for");
+        assert_eq!(mem.load(&pilot).expect("read").as_deref(), Some(SAVED));
+        assert!(ini.is_dir(), "left as it is");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

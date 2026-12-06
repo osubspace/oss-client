@@ -672,7 +672,7 @@ impl Recall {
             || login.closed.contains(&who)
             || (login.typed_for.is_some() && login.typed_for == login.place())
             || login.typed_in.contains(&who)
-            || login.delete_owed.contains(&who)
+            || login.is_owed(&who)
         {
             return;
         }
@@ -799,7 +799,7 @@ impl Recall {
         if login.closed.contains(&who)
             || (here.is_some() && login.typed_for == here)
             || login.typed_in.contains(&who)
-            || login.delete_owed.contains(&who)
+            || login.is_owed(&who)
         {
             return Some(false);
         }

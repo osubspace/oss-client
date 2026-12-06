@@ -176,6 +176,10 @@ rather than send a refused one a second time. The note ends when a delete goes t
 when a password is saved for the name after a login with it gets in, unless a check of the
 name is still waiting: then the check's answer ends it, or it stays owed.
 
+If `login.ini` is there at start but cannot be read (another program has it open without
+sharing it, say), which deletes are owed is not known: no saved password is offered that run,
+and nothing is deleted for it.
+
 ## Bots
 
 `oss-bot` always needs `--password`, never sends an empty one, and refuses one longer than
