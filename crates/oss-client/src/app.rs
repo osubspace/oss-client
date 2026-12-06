@@ -4309,7 +4309,7 @@ mod saved_password_on_the_form {
 
     /// A delete asked for while the machine is still being asked whether it
     /// has a password store waits on the form, and is made once the store
-    /// answers; with no store on the machine it is dropped.
+    /// answers; with no store on the machine it is owed.
     #[test]
     fn a_delete_asked_for_before_the_store_is_known_waits_for_it() {
         let (mut f, mem) = Form::with_saved();
@@ -6844,6 +6844,43 @@ mod saved_password_on_the_form {
         assert!(f.login.error.is_some(), "a password is asked for");
         assert_eq!(mem.load(&pilot).expect("read").as_deref(), Some(SAVED));
         assert!(ini.is_dir(), "left as it is");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The start asks the store again for the deletes `login.ini` noted as
+    /// owed when it was read, and only those: a note this run writes, for a
+    /// typed password refused while the machine is still being asked whether
+    /// it has a store, waits for its own check, which here finds the saved
+    /// password is another one and keeps it.
+    #[test]
+    fn the_start_retries_only_the_notes_the_file_had() {
+        let pilot = account("Pilot").expect("a name");
+        let other = account("Other").expect("a name");
+        let (dir, ini) = ini_for("retry-at-start");
+        std::fs::write(
+            &ini,
+            "delete owed = pilot
+",
+        )
+        .expect("written");
+        let mem = Arc::new(MemoryStore::default());
+        mem.save(&pilot, SAVED).expect("saved");
+        mem.save(&other, "Invented34").expect("saved");
+        let (mut f, tx) = asking_from_file(mem.clone(), &ini);
+        f.login.focus_on(Field::Name);
+        f.hold_backspace(8);
+        f.type_text("Other");
+        refused_typed(&mut f, "Typo2");
+        assert_eq!(owed_in(&ini), vec![pilot.clone(), other.clone()]);
+        store_found(&mut f, &tx, mem.clone());
+        assert_eq!(mem.load(&pilot).expect("read"), None, "owed at start");
+        assert_eq!(
+            mem.load(&other).expect("read").as_deref(),
+            Some("Invented34"),
+            "noted this run, and its check found another"
+        );
+        assert!(f.login.delete_owed.is_empty(), "{:?}", f.login.delete_owed);
+        assert!(owed_in(&ini).is_empty(), "{:?}", owed_in(&ini));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
