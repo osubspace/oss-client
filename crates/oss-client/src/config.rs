@@ -41,6 +41,11 @@ pub const FILE_NAME: &str = "oss-client.ini";
 /// at every step a tile, a glyph and a ship land on whole screen pixels, so
 /// the map has no seams and nothing changes shape as it moves. The file
 /// accepts any quarter from 1 to 8; these are the ones a key steps to.
+///
+/// Inside a tile at a middle step the game pixels are not whole screen
+/// pixels. A monitor stretching 1280x720 smooths them; the renderer gives each
+/// its exact share of the screen and blends only the pixel an edge crosses
+/// (`fs_sharp` in `gfx/sprite.wgsl`), so lines keep one width.
 pub const SCALE_CHOICES: [f32; 14] = [
     0.0, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0,
 ];

@@ -1,12 +1,19 @@
 //! GPU setup and the batched sprite renderer.
 //!
 //! Everything is drawn as tinted quads in physical pixels. Callers place sprites in
-//! "game pixels" multiplied by an integer scale and snapped to whole physical pixels,
+//! "game pixels" multiplied by the pixel scale and snapped to whole physical pixels,
 //! which keeps pixel art crisp at any window size or DPI while letting motion between
 //! game pixels stay smooth at high scales.
+//!
+//! A quad drawn at a whole number of pixels to the texel reads the nearest texel.
+//! One drawn between whole numbers -- a tile at scale 1.5 -- gives every texel the
+//! same width of screen and blends the pixel a texel edge crosses; see
+//! `between_texels` and `fs_sharp` in `sprite.wgsl`.
 
 pub mod atlas;
 pub mod perf;
+#[cfg(test)]
+mod scale_tests;
 
 use std::sync::Arc;
 
@@ -167,6 +174,30 @@ struct Batch {
     texture: TextureId,
     start: u32,
     count: u32,
+    /// Drawn by the sharp pipeline: see [`between_texels`].
+    sharp: bool,
+}
+
+/// Whether a quad `len` screen pixels long, showing `texels` texels, draws them
+/// at a middle scale: more than one pixel to the texel, and not a whole number.
+///
+/// Those quads go through `fs_sharp`, which blends a pixel that a texel edge
+/// passes through; every other quad keeps the nearest read of `fs_main`
+/// untouched. So at a whole scale -- 1, 2, 3 ... -- not one quad changes
+/// pipeline, and the picture is the one it always was, pixel for pixel. A quad
+/// that is only being shrunk keeps the nearest read too.
+fn between_texels(len: f32, texels: u32) -> bool {
+    if texels == 0 {
+        return false;
+    }
+    let k = len.abs() / texels as f32;
+    k > 1.0 && k.is_finite() && k.fract() != 0.0
+}
+
+/// `OSS_GFX_FILTER=nearest`: draw every quad with the nearest read, as before
+/// middle scales were blended, so the two can be compared on one build.
+fn nearest_only() -> bool {
+    std::env::var("OSS_GFX_FILTER").as_deref() == Ok("nearest")
 }
 
 /// Parameters for the starfield background.
@@ -300,7 +331,11 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     sprite_pipeline: wgpu::RenderPipeline,
+    /// What draws the quads [`between_texels`] picks out.
+    sharp_pipeline: wgpu::RenderPipeline,
     star_pipeline: wgpu::RenderPipeline,
+    /// Set by `OSS_GFX_FILTER=nearest`: see [`nearest_only`].
+    nearest_only: bool,
     globals_buf: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
@@ -757,6 +792,31 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let sharp_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sprite, middle scale"),
+            layout: Some(&sprite_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_sharp"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Sprite>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &sprite_attrs,
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_sharp"),
+                compilation_options: Default::default(),
+                targets: &target,
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         let star_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("stars"),
             layout: Some(&star_layout),
@@ -796,7 +856,9 @@ impl Renderer {
             queue,
             config,
             sprite_pipeline,
+            sharp_pipeline,
             star_pipeline,
+            nearest_only: nearest_only(),
             globals_buf,
             globals_bg,
             texture_layout,
@@ -1021,6 +1083,8 @@ impl Renderer {
         let v0 = region.y as f32 / th;
         let u1 = (region.x + region.w) as f32 / tw;
         let v1 = (region.y + region.h) as f32 / th;
+        let sharp =
+            !self.nearest_only && (between_texels(w, region.w) || between_texels(h, region.h));
         // The edges are the sums the six corners were once made of, so the card
         // is given the same numbers for them.
         let start = self.sprites.len() as u32;
@@ -1031,11 +1095,14 @@ impl Renderer {
         });
         self.quad_px += (w.max(0.0) * h.max(0.0)) as u64;
         match self.batches.last_mut() {
-            Some(b) if b.texture == texture && b.start + b.count == start => b.count += 1,
+            Some(b) if b.texture == texture && b.sharp == sharp && b.start + b.count == start => {
+                b.count += 1
+            }
             _ => self.batches.push(Batch {
                 texture,
                 start,
                 count: 1,
+                sharp,
             }),
         }
     }
@@ -1149,10 +1216,18 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
             }
             if !self.batches.is_empty() {
-                pass.set_pipeline(&self.sprite_pipeline);
                 let stride = std::mem::size_of::<Sprite>() as u64;
+                let mut sharp = None;
                 for b in &self.batches {
                     if let Some(t) = self.gpu(b.texture) {
+                        if sharp != Some(b.sharp) {
+                            sharp = Some(b.sharp);
+                            pass.set_pipeline(if b.sharp {
+                                &self.sharp_pipeline
+                            } else {
+                                &self.sprite_pipeline
+                            });
+                        }
                         pass.set_bind_group(1, &t.bind_group, &[]);
                         // The batch's own slice of the buffer, drawn from instance
                         // 0, rather than a first instance other than 0, which not

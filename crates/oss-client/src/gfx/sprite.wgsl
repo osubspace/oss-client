@@ -61,9 +61,100 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return c;
 }
 
+// The read through the sampler, for comparing costs. Same pixels as `fs_main`
+// for every quad it draws: the quads drawn at a middle scale go through
+// `fs_sharp` whichever of these two is chosen.
 @fragment
 fn fs_sampled(in: VsOut) -> @location(0) vec4<f32> {
     let c = textureSample(tex, samp, in.uv) * in.color;
+    if (c.a <= 0.0) {
+        discard;
+    }
+    return c;
+}
+
+// Quads drawn at a middle scale: a sprite stretched to a number of screen
+// pixels that is not a whole multiple of its texels, such as a 16-pixel tile
+// drawn 24 pixels wide at scale 1.5.
+//
+// Nearest sampling gives such a texel either one screen pixel or two, so a
+// stripe one texel wide comes out alternately thin and thick and text looks
+// ragged. Here each screen pixel is the average of the texels it covers,
+// weighted by how much of it each covers: a texel is then always exactly 1.5
+// pixels of light wide, and the only pixel that blends is the one a texel edge
+// passes through. A pixel wholly inside one texel is that texel, read once,
+// exactly as `fs_main` reads it.
+//
+// The quad's own rectangle and texture region come through unchanged to every
+// pixel, so the scale is that quad's own, and no read ever strays outside its
+// region into a neighbour in the atlas.
+
+struct VsSharpOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) @interpolate(flat, either) rect: vec4<f32>,
+    @location(2) @interpolate(flat, either) uv: vec4<f32>,
+};
+
+@vertex
+fn vs_sharp(v: VsIn) -> VsSharpOut {
+    var out: VsSharpOut;
+    let right = v.corner == 1u || v.corner == 3u || v.corner == 4u;
+    let bottom = v.corner == 2u || v.corner == 4u || v.corner == 5u;
+    let pos = vec2<f32>(select(v.rect.x, v.rect.z, right), select(v.rect.y, v.rect.w, bottom));
+    let ndc = pos / globals.screen * 2.0 - vec2<f32>(1.0, 1.0);
+    out.clip = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
+    out.color = v.color;
+    out.rect = v.rect;
+    out.uv = v.uv;
+    return out;
+}
+
+fn premul(c: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(c.rgb * c.a, c.a);
+}
+
+@fragment
+fn fs_sharp(in: VsSharpOut) -> @location(0) vec4<f32> {
+    let size = vec2<f32>(textureDimensions(tex, 0));
+    // The region in whole texels: its first, and one past its last.
+    let lo = round(in.uv.xy * size);
+    let hi = round(in.uv.zw * size);
+    let texels = hi - lo;
+    let span = in.rect.zw - in.rect.xy;
+    // Screen pixels to a texel along each axis.
+    let k = abs(span / texels);
+    // This pixel's centre in texels, and where it sits in its texel: -0.5 at
+    // the texel's left (or top) edge, 0 at its middle, 0.5 at its right.
+    let p = lo + (in.clip.xy - in.rect.xy) / span * texels;
+    let cell = floor(p);
+    let d = p - cell - 0.5;
+    // A pixel whose centre is within `r` of its texel's middle lies wholly
+    // inside the texel. Beyond that, `e` is the share of the pixel that lies
+    // in the next texel over, signed towards it. Along an axis drawn at one
+    // pixel to the texel or fewer, `r` is the whole texel, so nothing blends
+    // there: a quad that is only being shrunk keeps the nearest read.
+    let r = select(0.5 - 0.5 / k, vec2<f32>(0.5), k <= vec2<f32>(1.0));
+    let e = (d - clamp(d, -r, r)) * k;
+    let first = vec2<i32>(lo);
+    let last = vec2<i32>(hi) - vec2<i32>(1);
+    let a = clamp(vec2<i32>(cell), first, last);
+    var c: vec4<f32>;
+    if (e.x == 0.0 && e.y == 0.0) {
+        c = textureLoad(tex, a, 0);
+    } else {
+        let b = clamp(a + vec2<i32>(sign(e)), first, last);
+        let w = abs(e);
+        // Mixed with their colours weighted by their opacity, so a clear
+        // texel, whatever colour it holds, adds no colour at an edge, only
+        // clearness: no dark fringe round a sprite.
+        let m = premul(textureLoad(tex, a, 0)) * (1.0 - w.x) * (1.0 - w.y)
+            + premul(textureLoad(tex, vec2<i32>(b.x, a.y), 0)) * w.x * (1.0 - w.y)
+            + premul(textureLoad(tex, vec2<i32>(a.x, b.y), 0)) * (1.0 - w.x) * w.y
+            + premul(textureLoad(tex, b, 0)) * w.x * w.y;
+        c = vec4<f32>(m.rgb / max(m.a, 1e-6), m.a);
+    }
+    c = c * in.color;
     if (c.a <= 0.0) {
         discard;
     }
