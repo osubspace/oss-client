@@ -27,7 +27,7 @@ use super::balls::{BallAction, BallPlayer, BallRules, Balls};
 use super::chat::{self, ChatContext, ChatLog, ChatPlayer, Line, Message};
 use super::flags::{Flags, Toucher};
 use super::hud::{self, RadarCache};
-use super::input::{Action, InputState, Stroke};
+use super::input::{Action, InputState, Stroke, TickPresses};
 use super::lvz::{Lvz, ScreenRefs};
 use super::online::Online;
 use super::start_spots::Rect;
@@ -158,6 +158,9 @@ pub struct Sandbox {
     /// Game time a clock correction still owes, in nanoseconds: positive to run
     /// ahead, negative to hold back ([`clock_slew`]).
     slew: i64,
+    /// Presses of the ship's keys waiting for a tick to read them: a frame that
+    /// runs none leaves them for the next.
+    presses: TickPresses,
     /// How other players' ships are drawn, by id: their headings eased between
     /// reports, their places sprung. Drawing only; the world keeps what the
     /// reports said.
@@ -566,6 +569,7 @@ impl Sandbox {
             radar_line: String::new(),
             slew_tick: 0,
             slew: 0,
+            presses: TickPresses::default(),
             drawn: Default::default(),
             drawn_ids: Vec::new(),
             said_slow: false,
@@ -972,14 +976,17 @@ impl Sandbox {
         // on past where it was.
         let mut ticks = 0;
         if let ClockStep::Run(_) = self.sync_clock() {
-            ticks += self.run_ticks(None, &mut edges, u32::MAX);
+            ticks += self.run_ticks(None, u32::MAX);
         }
         self.pump_network();
 
         if self.leaving && self.can_leave() {
             self.leave = true;
         }
-        ticks += self.run_ticks(Some(input), &mut edges, MAX_TICKS_PER_FRAME);
+        // Whatever the screen and the menus left of this frame's presses waits
+        // for the ship's next tick, which may be a frame or two away.
+        self.presses.carry(&edges);
+        ticks += self.run_ticks(Some(input), MAX_TICKS_PER_FRAME);
         self.step_safety(ticks);
         self.send_position_if_due();
         // The report leaves now, with any shots the ticks queued, as the original
@@ -1019,9 +1026,9 @@ impl Sandbox {
     /// pressed this frame are left for the ticks that follow. A catch-up also
     /// stops at its time budget ([`catch_up_continues`]), so a machine too slow to
     /// keep pace keeps short frames and carries the rest over.
-    fn run_ticks(&mut self, input: Option<&InputState>, edges: &mut Vec<Action>, max: u32) -> u32 {
+    fn run_ticks(&mut self, input: Option<&InputState>, max: u32) -> u32 {
         // A catch-up leaves one tick for the frame's own pass, which takes the
-        // keys pressed this frame; with none left they were lost.
+        // keys pressed this frame; with none left they would wait a frame.
         let floor = if input.is_some() { TICK } else { TICK * 2 };
         let started = Instant::now();
         let mut ticks = 0;
@@ -1029,8 +1036,16 @@ impl Sandbox {
             && ticks < max
             && (input.is_some() || catch_up_continues(ticks, started.elapsed()))
         {
+            // The presses waiting go to the first tick that takes the keys, and
+            // only to it; a spectator's are dropped there too, so none is
+            // saved up to fire on getting into a ship.
+            let pressed = if input.is_some() {
+                self.presses.take()
+            } else {
+                Vec::new()
+            };
             let mut ship_input = if let Some(input) = input.filter(|_| !self.spectating) {
-                let mut i = input.ship_input(edges);
+                let mut i = input.ship_input(&pressed);
                 if !self.chat.input.is_empty() {
                     // Tab completes names while typing rather than firing. The rest
                     // of the ship keys carry on: in SubSpace you fly while you talk.
@@ -1061,10 +1076,6 @@ impl Sandbox {
                 }
                 ship_input.gun &= self.ball_rules.allow_guns;
                 ship_input.bomb &= self.ball_rules.allow_bombs;
-            }
-            // Edge-triggered actions apply to one tick only.
-            if input.is_some() {
-                edges.clear();
             }
             let mut inputs = vec![ShipInput::default(); self.world.ships.len()];
             let me = self.me_index();

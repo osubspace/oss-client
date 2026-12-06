@@ -148,6 +148,44 @@ impl Action {
             .into_iter()
             .find(|a| a.name().eq_ignore_ascii_case(name))
     }
+
+    /// Whether the ship reads this action as held, tick by tick: flying, the
+    /// afterburner and every weapon and item that fires while its key is down.
+    pub fn held_by_ship(self) -> bool {
+        matches!(
+            self,
+            Action::Forward
+                | Action::Backward
+                | Action::Left
+                | Action::Right
+                | Action::Afterburner
+                | Action::Gun
+                | Action::Bomb
+                | Action::Mine
+                | Action::Repel
+                | Action::Burst
+                | Action::Thor
+                | Action::Decoy
+                | Action::Rocket
+                | Action::Brick
+        )
+    }
+
+    /// Whether the ship reads this action at all: the held ones, and the ones it
+    /// acts on once per press (warp, portal and the five toggles).
+    pub fn read_by_ship(self) -> bool {
+        self.held_by_ship()
+            || matches!(
+                self,
+                Action::Portal
+                    | Action::Warp
+                    | Action::Multifire
+                    | Action::Stealth
+                    | Action::Cloak
+                    | Action::XRadar
+                    | Action::Antiwarp
+            )
+    }
 }
 
 /// Which modifier state a binding needs.
@@ -530,6 +568,33 @@ pub fn yields_to_chat(b: Binding) -> bool {
     b.mods != Mods::Ctrl && types_text(b.key)
 }
 
+/// Whether binding `b` of `action` is down with these modifiers held.
+///
+/// **A weapon fires with more modifiers down than its key names.** Ctrl is the
+/// gun and Shift the afterburner, so a player firing while afterburning holds
+/// Shift+Ctrl -- which is also the repel's key. Read strictly, as every other
+/// binding is, Shift+Ctrl was the repel alone: the guns went quiet the moment
+/// the afterburner went on, and came back only once Shift was let go, which
+/// is a fire key that does not fire until it is pressed again. The original
+/// fires both: a held action's key counts whenever the modifiers it names are
+/// down, extra ones or not, and the ship then picks one weapon a tick, the
+/// repel before the gun and the mine before the bomb (nullspace `main.cpp`
+/// `OnKeyboardChange` and `ShipController::FireWeapons`, MIT) -- the order
+/// `oss_sim` already fires in. `DisableFastShooting`, "If firing bullets, bombs,
+/// or thors is disabled after using afterburners" (ASSS's user guide), exists
+/// only because they fire while the afterburner is held.
+///
+/// The keys the ship acts on once -- Home, End, Insert, Delete -- keep the
+/// strict reading, so Shift+Home cloaks without also turning on stealth: the
+/// original acts on one action per press, the one that names the most
+/// modifiers.
+fn binding_matches(action: Action, b: Binding, shift: bool, ctrl: bool) -> bool {
+    if action.held_by_ship() && b.mods == Mods::None {
+        return true;
+    }
+    mods_match(b.mods, shift, ctrl, b.key)
+}
+
 fn mods_match(mods: Mods, shift: bool, ctrl: bool, key: KeyCode) -> bool {
     // A modifier key never counts as its own modifier (Ctrl alone is not "Ctrl+Ctrl").
     let is_shift = matches!(key, KeyCode::ShiftLeft | KeyCode::ShiftRight);
@@ -763,13 +828,48 @@ impl Stroke {
     }
 }
 
+/// Presses of the ship's keys, kept from the frame they arrive in until the
+/// simulation's next tick reads them.
+///
+/// The game draws a frame as often as the screen takes one and runs its
+/// simulation at 100 ticks a second, so above 100 frames a second some frames
+/// run no tick at all. The presses each frame collected were the frame's own,
+/// read by its ticks and then dropped -- on a frame with no tick, unread. At
+/// 500 frames a second four presses in five went that way, which is Insert or
+/// Home having to be pressed four or five times before it did anything; at 60
+/// every frame runs a tick and nothing was lost, which is why it went unseen
+/// until frames got fast. Kept here, every press reaches exactly one tick
+/// whatever the frame rate.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TickPresses {
+    pending: Vec<Action>,
+}
+
+impl TickPresses {
+    /// Keeps this frame's presses of the ship's keys for the next tick. A key
+    /// pressed twice before a tick runs counts once.
+    pub fn carry(&mut self, edges: &[Action]) {
+        for &a in edges {
+            if a.read_by_ship() && !self.pending.contains(&a) {
+                self.pending.push(a);
+            }
+        }
+    }
+
+    /// The presses for one tick, which leaves none for the next.
+    pub fn take(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
 pub struct InputState {
     pub bindings: Bindings,
     pub pad_bindings: PadBindings,
     /// Gamepad buttons held.
     pad_held: HashSet<PadButton>,
     held: HashSet<KeyCode>,
-    /// Actions whose key went down since the last tick (edge-triggered actions).
+    /// Actions whose key went down since the frame last took them. The ship's
+    /// own wait in a [`TickPresses`] for a tick to read them.
     edges: Vec<Action>,
     /// Keystrokes since the UI last looked, in the order they arrived — menus,
     /// the chat line and every form field read these.
@@ -827,7 +927,7 @@ impl InputState {
                 for a in Action::ALL {
                     if self.bindings.get(a).iter().any(|b| {
                         b.key == code
-                            && mods_match(b.mods, shift, ctrl, code)
+                            && binding_matches(a, *b, shift, ctrl)
                             && !(typing && yields_to_chat(*b))
                     }) {
                         self.edges.push(a);
@@ -947,7 +1047,7 @@ impl InputState {
         let (shift, ctrl) = (self.shift(), self.ctrl());
         self.bindings.get(action).iter().any(|b| {
             self.held(b.key)
-                && mods_match(b.mods, shift, ctrl, b.key)
+                && binding_matches(action, *b, shift, ctrl)
                 && !(self.typing && yields_to_chat(*b))
         }) || self
             .pad_bindings
@@ -974,11 +1074,16 @@ impl InputState {
         std::mem::take(&mut self.edges)
     }
 
-    /// Builds one tick of ship input from held keys, the gamepad and the given edges.
+    /// Builds one tick of ship input from held keys, the gamepad and `edges`,
+    /// the presses since the last tick ([`TickPresses`]).
+    ///
+    /// A press counts as held for the tick that reads it, so a key that went
+    /// down and came back up between two ticks still fires its weapon once:
+    /// read from what is held alone, a tap that short was never seen.
     pub fn ship_input(&self, edges: &[Action]) -> ShipInput {
         let pad = self.pad;
-        let h = |a| self.action_held(a);
         let e = |a| edges.contains(&a);
+        let h = |a| self.action_held(a) || e(a);
         ShipInput {
             forward: h(Action::Forward) || pad.stick_y < -DEAD_ZONE,
             backward: h(Action::Backward) || pad.stick_y > DEAD_ZONE,
@@ -1207,13 +1312,16 @@ mod tests {
         let mut i = InputState::default();
         i.key(KeyCode::Tab, true);
         assert!(i.action_held(Action::Bomb) && !i.action_held(Action::Mine));
+        // Shift adds the mine and keeps the bomb: the ship fires the mine first,
+        // as the original does.
         i.key(KeyCode::ShiftLeft, true);
-        assert!(i.action_held(Action::Mine) && !i.action_held(Action::Bomb));
+        assert!(i.action_held(Action::Mine) && i.action_held(Action::Bomb));
         assert!(i.action_held(Action::Afterburner));
         i.key(KeyCode::ControlLeft, true);
-        assert!(i.action_held(Action::Repel) && !i.action_held(Action::Gun));
+        assert!(i.action_held(Action::Repel) && i.action_held(Action::Gun));
         i.key(KeyCode::ShiftLeft, false);
         assert!(i.action_held(Action::Gun) && !i.action_held(Action::Repel));
+        assert!(!i.action_held(Action::Mine));
         // Arrows work whatever modifiers are held.
         i.key(KeyCode::ShiftLeft, true);
         i.key(KeyCode::ArrowUp, true);
@@ -1248,6 +1356,235 @@ mod tests {
         assert!(input.gun && !input.bomb);
         assert_eq!(P::from_name("DPAD_UP"), Some(P::DPadUp));
         assert_eq!(P::from_gilrs(gilrs::Button::LeftTrigger2), Some(P::L2));
+    }
+
+    /// Plays `script` -- (milliseconds, key, down) -- through frames `frame_us`
+    /// apart for `ms` milliseconds, the way `Sandbox::update` runs them: each
+    /// frame takes its presses, then runs every 10 ms tick due, each building one
+    /// tick of ship input. With `carry` the presses wait in a [`TickPresses`] for
+    /// a tick; without it they are the frame's own and go when the frame does,
+    /// which is how dev14 ran. Returns the input of every tick.
+    fn play(
+        script: &[(u64, KeyCode, bool)],
+        frame_us: u64,
+        ms: u64,
+        carry: bool,
+    ) -> Vec<ShipInput> {
+        let mut i = InputState::default();
+        let mut presses = TickPresses::default();
+        let mut ticks = Vec::new();
+        let (mut acc, mut at, mut next) = (0u64, 0u64, 0usize);
+        while at < ms * 1000 {
+            at += frame_us;
+            acc += frame_us;
+            while let Some(&(t, key, down)) = script.get(next) {
+                if t * 1000 > at {
+                    break;
+                }
+                i.key(key, down);
+                next += 1;
+            }
+            let mut frame_edges = i.take_edges();
+            if carry {
+                presses.carry(&frame_edges);
+            }
+            while acc >= 10_000 {
+                let edges = if carry {
+                    presses.take()
+                } else {
+                    std::mem::take(&mut frame_edges)
+                };
+                ticks.push(i.ship_input(&edges));
+                acc -= 10_000;
+            }
+        }
+        ticks
+    }
+
+    /// `count` presses of `key`, `hold` milliseconds each, starting `gap` apart.
+    fn taps(key: KeyCode, count: u64, gap: u64, hold: u64) -> Vec<(u64, KeyCode, bool)> {
+        (0..count)
+            .flat_map(|n| [(7 + n * gap, key, true), (7 + n * gap + hold, key, false)])
+            .collect()
+    }
+
+    /// Frame times, in microseconds, from a 30 Hz screen to 3,000 frames a
+    /// second, with some that do not divide a tick evenly.
+    const FRAMES: [u64; 8] = [33_333, 16_667, 6_944, 4_167, 3_000, 2_000, 1_000, 333];
+
+    /// The fault, as dev14 ran: a frame with no tick dropped its presses. On a
+    /// 60 Hz screen every frame runs a tick and nothing is lost; at 500 frames a
+    /// second four presses in five were, which is the four or five presses Insert
+    /// and Home were taking.
+    #[test]
+    fn presses_on_frames_with_no_tick_were_lost() {
+        let warps = |frame_us| {
+            let script = taps(KeyCode::Insert, 50, 97, 60);
+            play(&script, frame_us, 5_000, false)
+                .iter()
+                .filter(|t| t.warp)
+                .count()
+        };
+        assert_eq!(warps(16_667), 50, "60 frames a second: none lost");
+        let at_500 = warps(2_000);
+        assert!(
+            (5..=15).contains(&at_500),
+            "500 frames a second: about one press in five lands, {at_500} of 50"
+        );
+    }
+
+    /// Every press of every key the ship acts on once reaches exactly one tick,
+    /// at any frame rate: a toggle that saw a press twice would turn itself back
+    /// off, and one that saw none would look like a key that did nothing.
+    #[test]
+    fn every_press_reaches_exactly_one_tick_at_any_frame_rate() {
+        type Read = fn(&ShipInput) -> bool;
+        let keys: [(KeyCode, bool, Read); 7] = [
+            (KeyCode::Insert, false, |t| t.warp),
+            (KeyCode::Insert, true, |t| t.portal),
+            (KeyCode::Delete, false, |t| t.toggle_multifire),
+            (KeyCode::Home, false, |t| t.toggle_stealth),
+            (KeyCode::Home, true, |t| t.toggle_cloak),
+            (KeyCode::End, false, |t| t.toggle_xradar),
+            (KeyCode::End, true, |t| t.toggle_antiwarp),
+        ];
+        for frame_us in FRAMES {
+            for (key, shift, read) in keys {
+                let mut script = Vec::new();
+                if shift {
+                    script.push((1, KeyCode::ShiftLeft, true));
+                }
+                script.extend(taps(key, 30, 113, 45));
+                let ticks = play(&script, frame_us, 4_000, true);
+                let seen = ticks.iter().filter(|t| read(t)).count();
+                assert_eq!(
+                    seen, 30,
+                    "{key:?} shift {shift}, frames {frame_us} us apart"
+                );
+            }
+        }
+    }
+
+    /// The same for a gamepad button, whose presses go the same way.
+    #[test]
+    fn a_pad_press_reaches_exactly_one_tick() {
+        for frame_us in FRAMES {
+            let mut i = InputState::default();
+            let mut presses = TickPresses::default();
+            let (mut acc, mut toggles) = (0u64, 0);
+            for frame in 0..2_000u64 {
+                let at_ms = frame * frame_us / 1000;
+                // North (multifire by default) down for 40 ms every 100 ms.
+                i.pad_button(PadButton::North, at_ms % 100 < 40);
+                presses.carry(&i.take_edges());
+                acc += frame_us;
+                while acc >= 10_000 {
+                    toggles += i.ship_input(&presses.take()).toggle_multifire as u32;
+                    acc -= 10_000;
+                }
+            }
+            let ms = 2_000 * frame_us / 1000;
+            let presses_made = ms.div_ceil(100) as u32;
+            assert!(
+                toggles.abs_diff(presses_made) <= 1,
+                "frames {frame_us} us apart: {toggles} toggles for {presses_made} presses"
+            );
+        }
+    }
+
+    /// A tap shorter than a tick -- down and up again between two ticks -- still
+    /// fires once. Read only from what is held when a tick runs, it was never
+    /// seen at all.
+    #[test]
+    fn a_tap_shorter_than_a_tick_fires_once() {
+        type Read = fn(&ShipInput) -> bool;
+        let keys: [(KeyCode, Read); 7] = [
+            (KeyCode::ControlLeft, |t| t.gun),
+            (KeyCode::Tab, |t| t.bomb),
+            (KeyCode::F3, |t| t.rocket),
+            (KeyCode::F4, |t| t.brick),
+            (KeyCode::F5, |t| t.decoy),
+            (KeyCode::F6, |t| t.thor),
+            (KeyCode::Insert, |t| t.warp),
+        ];
+        for (key, read) in keys {
+            // Down at 1 ms, up at 4 ms: the ticks are at 10 ms, 20 ms...
+            let script = [(1, key, true), (4, key, false)];
+            let ticks = play(&script, 1_000, 100, true);
+            assert_eq!(ticks.iter().filter(|t| read(t)).count(), 1, "{key:?}");
+            let lost = play(&script, 1_000, 100, false);
+            assert!(
+                !lost.iter().any(read),
+                "{key:?}: before, a tap this short was missed"
+            );
+        }
+    }
+
+    /// A held fire key fires on every tick it is down, at every frame rate, and
+    /// with Shift held too: afterburning does not silence the guns.
+    #[test]
+    fn a_held_fire_key_fires_every_tick() {
+        for frame_us in FRAMES {
+            let script = [
+                (5, KeyCode::ControlLeft, true),
+                (505, KeyCode::ControlLeft, false),
+            ];
+            let ticks = play(&script, frame_us, 1_000, true);
+            let firing = ticks.iter().filter(|t| t.gun).count();
+            assert!(
+                (49..=51).contains(&firing),
+                "frames {frame_us} us apart: {firing} ticks of 50"
+            );
+        }
+        let script = [
+            (1, KeyCode::ShiftLeft, true),
+            (5, KeyCode::ControlLeft, true),
+            (505, KeyCode::ControlLeft, false),
+        ];
+        let ticks = play(&script, 2_000, 1_000, true);
+        let firing = ticks.iter().filter(|t| t.gun && t.afterburner).count();
+        assert!(
+            (49..=51).contains(&firing),
+            "afterburning: {firing} ticks of 50"
+        );
+    }
+
+    /// A key the ship does not read waits for no tick: F12 and the menu keys are
+    /// acted on by the frame that sees them, and a press saved up for them would
+    /// act again later.
+    #[test]
+    fn only_the_ship_s_keys_wait_for_a_tick() {
+        let mut presses = TickPresses::default();
+        presses.carry(&[Action::ShowFps, Action::Warp, Action::Menu, Action::Warp]);
+        assert_eq!(
+            presses.take(),
+            vec![Action::Warp],
+            "once, and only the ship's"
+        );
+        assert!(presses.take().is_empty(), "taken by one tick");
+        for a in Action::ALL {
+            assert!(!a.held_by_ship() || a.read_by_ship(), "{a:?}");
+        }
+    }
+
+    /// The keys acted on once keep their modifiers strictly: Shift+Home cloaks
+    /// and does not also turn on stealth, Shift+Insert places a portal and does
+    /// not also warp, Shift+Delete bursts and does not also switch multifire.
+    #[test]
+    fn a_once_key_with_shift_is_its_shifted_action_only() {
+        for (key, plain, shifted) in [
+            (KeyCode::Home, Action::Stealth, Action::Cloak),
+            (KeyCode::End, Action::XRadar, Action::Antiwarp),
+            (KeyCode::Insert, Action::Warp, Action::Portal),
+            (KeyCode::Delete, Action::Multifire, Action::Burst),
+        ] {
+            let mut i = InputState::default();
+            i.key(KeyCode::ShiftLeft, true);
+            i.key(key, true);
+            let edges = i.take_edges();
+            assert!(edges.contains(&shifted), "{key:?}");
+            assert!(!edges.contains(&plain), "{key:?}");
+        }
     }
 
     #[test]
