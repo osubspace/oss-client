@@ -10,6 +10,7 @@
 //! ```ini
 //! [video]
 //! scale = 0          ; 0 = from the display's scaling; or 1, 1.25, 1.5, 2 ...
+//! middle_scales = sharp ; or nearest
 //! [accessibility]
 //! palette = standard ; or deuteranopia, protanopia, tritanopia, high_contrast
 //! [keys]
@@ -41,9 +42,45 @@ pub const FILE_NAME: &str = "oss-client.ini";
 /// at every step a tile, a glyph and a ship land on whole screen pixels, so
 /// the map has no seams and nothing changes shape as it moves. The file
 /// accepts any quarter from 1 to 8; these are the ones a key steps to.
+///
+/// Inside a tile at a middle step the game pixels are not whole screen
+/// pixels. A monitor stretching 1280x720 smooths them; the renderer gives each
+/// its exact share of the screen and blends only the pixel an edge crosses
+/// (`fs_sharp` in `gfx/sprite.wgsl`), so lines keep one width.
 pub const SCALE_CHOICES: [f32; 14] = [
     0.0, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0,
 ];
+
+/// How a middle scale (1.25, 1.5 ...) draws game pixels that do not fall on
+/// whole screen pixels. Whole scales are drawn the same either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MiddleScales {
+    /// Every game pixel the same width; a screen pixel that a game pixel's
+    /// edge crosses is the mix of the two.
+    #[default]
+    Sharp,
+    /// Each screen pixel the game pixel nearest it, as before the sharp look:
+    /// game pixels by turns one and two screen pixels wide.
+    Nearest,
+}
+
+impl MiddleScales {
+    /// The word in the settings file and on the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sharp => "sharp",
+            Self::Nearest => "nearest",
+        }
+    }
+
+    pub fn from_name(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "sharp" => Some(Self::Sharp),
+            "nearest" => Some(Self::Nearest),
+            _ => None,
+        }
+    }
+}
 
 /// The largest pixel scale; the renderer takes no more.
 pub const SCALE_MAX: f32 = 8.0;
@@ -131,6 +168,8 @@ pub struct Config {
     /// Pixel scale, a quarter from 1 to 8 (see [`SCALE_CHOICES`]); `None`
     /// takes it from the display.
     pub scale: Option<f32>,
+    /// How the middle scales draw (`[video] middle_scales`).
+    pub middle_scales: MiddleScales,
     pub vsync: bool,
     pub fullscreen: bool,
     pub mute: bool,
@@ -163,6 +202,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             scale: None,
+            middle_scales: MiddleScales::Sharp,
             vsync: false,
             fullscreen: false,
             mute: false,
@@ -275,6 +315,9 @@ impl Config {
                         }
                     })
                     .map(|n| c.scale = n),
+                ("video", "middle_scales") => MiddleScales::from_name(value)
+                    .map(|m| c.middle_scales = m)
+                    .ok_or_else(|| format!("expected sharp or nearest, got `{value}`")),
                 ("video", "vsync") => flag(value).map(|b| c.vsync = b),
                 ("video", "fullscreen") => flag(value).map(|b| c.fullscreen = b),
                 ("audio", "mute") => flag(value).map(|b| c.mute = b),
@@ -383,6 +426,11 @@ impl Config {
             "scale = {}          ; 1 = a screen pixel per game pixel, as the originals draw;\n\
              \x20                  ; 1.25, 1.5, 1.75, 2, 2.5 ... 8 draw larger; 0 = from the display\n",
             self.scale.unwrap_or(0.0)
+        );
+        s += &format!(
+            "middle_scales = {}  ; at 1.25, 1.5 ...: sharp = every game pixel the same width,\n\
+             \x20                      ; only its edges blended; nearest = some one screen pixel wide, some two\n",
+            self.middle_scales.name()
         );
         s += &format!(
             "vsync = {}\nfullscreen = {}\n\n",
@@ -692,6 +740,7 @@ mod tests {
         assert_eq!(back, c);
         let custom = Config {
             scale: Some(1.25),
+            middle_scales: MiddleScales::Nearest,
             vsync: true,
             mute: true,
             volume: 25,
@@ -792,6 +841,18 @@ mod tests {
         let (back, warnings) = Config::parse(&c.to_text(&MechanismRegistry::builtin()));
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(back.name, None, "so the seed is spent, not kept in sync");
+    }
+
+    /// `middle_scales` takes its two words in any case, and keeps its default
+    /// over a word it does not know, saying so.
+    #[test]
+    fn middle_scales_reads_its_two_words() {
+        let (c, warnings) = Config::parse("[video]\nmiddle_scales = Nearest\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(c.middle_scales, MiddleScales::Nearest);
+        let (c, warnings) = Config::parse("[video]\nmiddle_scales = soft\n");
+        assert_eq!(c.middle_scales, MiddleScales::Sharp);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
     #[test]

@@ -65,6 +65,15 @@ and 1.75 sit between 1 and 2, and 1.5 on a 1920x1080 screen shows what Continuum
 1280x720. The default, 0, takes the scale from the display's own scaling setting to the
 nearest quarter: 1 at 100%, 1.5 at 150%. `Ctrl +/-` steps through the same scales in game.
 
+At a whole scale every game pixel is a square of whole screen pixels, drawn as it is. At a
+middle one a game pixel is not a whole number of screen pixels wide, and copying each from its
+nearest screen pixel would make some one pixel wide and the next two, so lines and text would
+look ragged. Instead each game pixel is given exactly its share of the screen, and a screen
+pixel that a game pixel's edge passes through takes the mix of the two: edges are a little
+soft, but every line is as wide as every other. `[video] middle_scales = nearest` (or
+`--middle-scales nearest` for one run) draws middle scales the old way instead; `sharp` is the
+default. `OSS_GFX_FILTER=nearest` in the environment does the same whatever the file says.
+
 `[accessibility] palette` picks a colour-blind or high-contrast palette; `ui_scale` draws the
 interface larger than the world, in quarters from 0 to 4, so the chat, stat box and menus can
 be read at a size that suits you without zooming the game: 0.5 gives a 12x18 font in place of

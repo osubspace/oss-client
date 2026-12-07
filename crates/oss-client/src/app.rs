@@ -149,6 +149,8 @@ pub struct Options {
     pub continuum_dir: Option<PathBuf>,
     /// Pixel scale, a quarter from 1 to 8; `None` takes it from the display.
     pub scale: Option<f32>,
+    /// How the middle scales draw: `--middle-scales`, else the settings file's.
+    pub middle_scales: Option<crate::config::MiddleScales>,
     pub vsync: bool,
     pub fullscreen: bool,
     /// Save a frame to this file after a short warm-up, then exit.
@@ -561,6 +563,7 @@ impl ApplicationHandler for App {
             Ok(r) => r,
             Err(e) => return self.fail(event_loop, format!("graphics: {e}")),
         };
+        renderer.set_middle_scales(self.options.middle_scales.unwrap_or_default());
         let scale = wanted_scale(self.options.scale, window.scale_factor());
         let screen = match &self.options.mode {
             Mode::Sandbox { ship, .. } => {
@@ -1446,6 +1449,7 @@ impl App {
         // Apply what can change now.
         let o = &mut self.options;
         o.scale = cfg.scale;
+        o.middle_scales = Some(cfg.middle_scales);
         o.vsync = cfg.vsync;
         o.mute = cfg.mute;
         o.volume = cfg.volume;
@@ -1471,6 +1475,7 @@ impl App {
             // the two cannot answer differently.
             let wanted = wanted_scale(cfg.scale, run.window.scale_factor());
             run.scale = wanted;
+            run.renderer.set_middle_scales(cfg.middle_scales);
             if let Screen::Game(game) = &mut run.screen {
                 game.apply_settings(
                     Some(wanted),
