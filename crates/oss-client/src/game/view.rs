@@ -1,10 +1,11 @@
 //! Drawing the world: tiles, map objects, greens, bricks, projectiles, ships, effects.
 
-use oss_sim::{Pos, ProjectileKind, fixed::ROTATION_UNITS, tile, toggle};
+use oss_sim::{Green, Pos, ProjectileKind, fixed::ROTATION_UNITS, tile, toggle};
 
 use oss_proto::objects::layer;
 
 use super::art::{Art, anim_frame, once_frame};
+use super::flags::Flag;
 use super::sandbox::{EffectKind, Sandbox};
 use crate::gfx::{Region, Renderer, TextureId};
 
@@ -481,6 +482,26 @@ impl TileView {
     }
 }
 
+/// The flags [`draw_world`] draws this frame in `view` (and the blink log
+/// watches): lying on the map, not hidden or blanked, in view with
+/// [`FLAG_MARGIN`], and only when there is a flag sheet to draw them from.
+pub fn drawn_flags(s: &Sandbox, view: TileView) -> impl Iterator<Item = &Flag> {
+    let hidden = s.flags_hidden() || s.art.flag.frame_count(16, 16) / 2 == 0;
+    let clock = s.clock;
+    s.flags
+        .flags
+        .iter()
+        .filter(move |f| !hidden && f.visible(clock) && view.contains(f.x, f.y, FLAG_MARGIN))
+}
+
+/// The prizes (greens) [`draw_world`] draws this frame in `view`.
+pub fn drawn_greens(s: &Sandbox, view: TileView) -> impl Iterator<Item = &Green> {
+    s.world
+        .greens()
+        .iter()
+        .filter(move |g| view.contains(g.x as i32, g.y as i32, 0))
+}
+
 /// Draws everything in world space.
 pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha: f32) {
     let a = &s.art;
@@ -588,17 +609,8 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
     }
 
     // --- Flags (yours in the sheet's second half) -------------------------------------
-    let hide_flags = s.flags_hidden();
     let flag_frames = a.flag.frame_count(16, 16) / 2;
-    for f in s
-        .flags
-        .flags
-        .iter()
-        .filter(|f| f.visible(s.clock) && !hide_flags)
-    {
-        if !visible(f.x, f.y, FLAG_MARGIN) || flag_frames == 0 {
-            continue;
-        }
+    for f in drawn_flags(s, view) {
         let first = if f.owner == me.freq { flag_frames } else { 0 };
         let region = anim_frame(a.flag, 16, 16, first, flag_frames, 1.0, t);
         c.world(r, region, (f.x * 16) as f32, (f.y * 16) as f32);
@@ -608,15 +620,13 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
 
     // --- Greens ------------------------------------------------------------------------
     let prize_frames = a.prizes.frame_count(16, 16);
-    for g in world.greens() {
-        if visible(g.x as i32, g.y as i32, 0) {
-            c.world(
-                r,
-                anim_frame(a.prizes, 16, 16, 0, prize_frames, 1.0, t),
-                g.x as f32 * 16.0,
-                g.y as f32 * 16.0,
-            );
-        }
+    for g in drawn_greens(s, view) {
+        c.world(
+            r,
+            anim_frame(a.prizes, 16, 16, 0, prize_frames, 1.0, t),
+            g.x as f32 * 16.0,
+            g.y as f32 * 16.0,
+        );
     }
 
     // --- Portal (yours) ----------------------------------------------------------------

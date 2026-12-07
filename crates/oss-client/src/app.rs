@@ -185,6 +185,9 @@ pub struct Options {
     /// end as its clock passes them.
     pub send: Vec<(f32, String)>,
     pub mute: bool,
+    /// `--blink-log`, or `[debug] blink_log`: keep the blink log (see
+    /// `game::blink_log`).
+    pub blink_log: bool,
     /// Master volume 0-100.
     pub volume: u32,
     /// `--config`: the settings file, if not the default one. It has to exist
@@ -584,6 +587,7 @@ impl ApplicationHandler for App {
                             }
                         }
                         s.macros = self.options.macros.clone();
+                        s.blink = blink_log(&self.options);
                         s.palette = self.options.palette;
                         s.ui_scale_extra = self.options.ui_scale;
                         Screen::Game(Box::new(s))
@@ -998,6 +1002,7 @@ impl App {
                     match Sandbox::new(&mut run.renderer, &self.dir, &level, 0, run.scale, audio) {
                         Ok(mut s) => {
                             s.macros = self.options.macros.clone();
+                            s.blink = blink_log(&self.options);
                             s.palette = self.options.palette;
                             s.ui_scale_extra = self.options.ui_scale;
                             run.screen = Screen::Game(Box::new(s));
@@ -1222,6 +1227,7 @@ impl App {
                         }
                     }
                     s.macros = self.options.macros.clone();
+                    s.blink = blink_log(&self.options);
                     s.palette = self.options.palette;
                     s.ui_scale_extra = self.options.ui_scale;
                     run.screen = Screen::Game(Box::new(s));
@@ -1959,6 +1965,21 @@ fn apply_settings(o: &Options, opts: &mut ServerOptions) {
         .and_then(std::path::Path::parent)
         .map(|d| d.join(oss_session::machine::MACHINE_ID_FILE));
 }
+
+/// The blink log, if it was asked for: its lines go to the log and to
+/// [`BLINK_LOG_FILE`] beside the settings file.
+pub(crate) fn blink_log(o: &Options) -> Option<crate::game::blink_log::BlinkLogFile> {
+    let path = o
+        .settings_path
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .map(|d| d.join(BLINK_LOG_FILE));
+    o.blink_log
+        .then(|| crate::game::blink_log::BlinkLogFile::open(path.as_deref()))
+}
+
+/// The blink log's file, in the settings folder.
+pub const BLINK_LOG_FILE: &str = "blink-log.txt";
 
 /// `identities.txt` beside the settings file for your OpenSec identity keys, unless
 /// identities are off.

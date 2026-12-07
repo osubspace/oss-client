@@ -75,6 +75,10 @@ Options:
   --vsync                   Cap frame rate to the display refresh
   --fullscreen              Borderless fullscreen
   --mute                    No sound
+  --blink-log               Log every flag or prize that stops being drawn and
+                            is drawn again within ten seconds, with what went on
+                            in between, to the log and to blink-log.txt beside
+                            the settings file (also [debug] blink_log = yes)
   --settings                Open the settings window at start (sandbox). It
                             reads --press and --click like every other screen:
                             Tab, the arrows, Enter, Ctrl+S (--hold ControlLeft
@@ -225,6 +229,7 @@ pub(crate) fn parse_args(
     let mut autopilot = false;
     let mut send: Vec<(f32, String)> = Vec::new();
     let mut mute = false;
+    let mut blink_log = false;
     let mut config = None;
     let mut lvz = Vec::new();
     let mut follow = None;
@@ -342,6 +347,7 @@ pub(crate) fn parse_args(
                 send.push((at, line.to_string()));
             }
             "--mute" => mute = true,
+            "--blink-log" => blink_log = true,
             "--config" => config = Some(PathBuf::from(value("--config")?)),
             "--lvz" => lvz.push(PathBuf::from(value("--lvz")?)),
             "--follow" => follow = Some(value("--follow")?),
@@ -515,6 +521,7 @@ pub(crate) fn parse_args(
             pointer: pointer.clone(),
             send: send.clone(),
             mute,
+            blink_log,
             volume: 60,
             config,
             bindings: Default::default(),
@@ -603,6 +610,7 @@ pub(crate) fn parse_args(
         pointer,
         send,
         mute,
+        blink_log,
         volume: 60,
         config,
         bindings: Default::default(),
@@ -698,6 +706,7 @@ fn finish_options(opts: &mut app::Options, cfg: config::Config) -> Result<(), St
     opts.vsync |= cfg.vsync;
     opts.fullscreen |= cfg.fullscreen;
     opts.mute |= cfg.mute;
+    opts.blink_log |= cfg.blink_log;
     opts.volume = cfg.volume;
     opts.bindings = cfg.bindings;
     opts.macros = cfg.macros;
@@ -762,6 +771,24 @@ mod tests {
 
     /// `--version` on its own is the version; among other options it is
     /// refused, rather than taken for the help or ignored. The help lists it.
+    /// The blink log is off unless the command line or the settings file asks.
+    #[test]
+    fn the_blink_log_is_asked_for_by_the_flag_or_the_settings_file() {
+        let mut o = parse("--sandbox").unwrap().unwrap();
+        finish_options(&mut o, config::Config::default()).unwrap();
+        assert!(!o.blink_log, "off to begin with");
+        let mut o = parse("--sandbox --blink-log").unwrap().unwrap();
+        finish_options(&mut o, config::Config::default()).unwrap();
+        assert!(o.blink_log);
+        let cfg = config::Config {
+            blink_log: true,
+            ..Default::default()
+        };
+        let mut o = parse("--sandbox").unwrap().unwrap();
+        finish_options(&mut o, cfg).unwrap();
+        assert!(o.blink_log);
+    }
+
     #[test]
     fn version_is_asked_for_on_its_own() {
         let args = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();

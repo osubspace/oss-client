@@ -120,6 +120,7 @@ pub(crate) fn run(
             return Err(e);
         }
     };
+    game.blink = crate::app::blink_log(options);
     let entered = virt;
     log::info!(
         "bench: {w}x{h} at scale {scale}, {} frames a second of game time, arena entered {:.2}s in",

@@ -211,6 +211,8 @@ pub struct Sandbox {
     /// Bricks the server has reported, by id, with the server tick each went
     /// down: each sounds once.
     seen_bricks: std::collections::HashMap<u16, u32>,
+    /// The blink log, when asked for (`--blink-log`; see [`super::blink_log`]).
+    pub blink: Option<super::blink_log::BlinkLogFile>,
     /// The wait is over: the app takes you back to the front end.
     pub leave: bool,
     /// The player chose Options in the menu; the app opens the settings window.
@@ -605,6 +607,7 @@ impl Sandbox {
             rocket_sound: false,
             alarm: false,
             seen_bricks: Default::default(),
+            blink: None,
             leave: false,
             open_settings: false,
             screenshot_request: false,
@@ -1030,6 +1033,9 @@ impl Sandbox {
         self.lvz.expire(clock);
         self.jitter_left = (self.jitter_left - dt.as_secs_f32()).max(0.0);
         self.update_engine_sound(input.action_held(Action::Afterburner));
+        if let Some(b) = self.blink.as_mut() {
+            b.log.frame_ran();
+        }
     }
 
     /// Runs the ticks due, at most `max` of them; returns how many ran. The rest
@@ -1822,6 +1828,10 @@ impl Sandbox {
                 } => {
                     self.world.prize_seed = green_seed;
                     self.world.reset_green_timer();
+                    let clock = self.clock;
+                    if let Some(b) = self.blink.as_mut() {
+                        b.log.mark(clock, "new prize and door seeds (reseed)");
+                    }
                     sim_events.extend(self.world.sync_doors(door_seed, timestamp));
                 }
                 SessionEvent::FlagLocation { id, x, y, freq } => {
@@ -2471,6 +2481,10 @@ impl Sandbox {
     fn enter_arena(&mut self) {
         // A list of the arenas seen from the last one is stale in this one.
         self.arena_list = None;
+        let clock = self.clock;
+        if let Some(b) = self.blink.as_mut() {
+            b.log.mark(clock, "arena entered (world rebuilt)");
+        }
         let Some(net) = self.net.as_ref() else { return };
         let (Some((_, map_bytes)), Some(settings)) =
             (net.map.clone(), net.session.settings().cloned())
@@ -2629,6 +2643,11 @@ impl Sandbox {
             ClockStep::Jump => {
                 log::debug!("clock: moved {behind} ticks to the server's");
                 self.world.move_clock(target);
+                let clock = self.clock;
+                if let Some(b) = self.blink.as_mut() {
+                    b.log
+                        .mark(clock, format!("clock moved {behind} ticks to the server's"));
+                }
             }
             ClockStep::Keep | ClockStep::Run(_) => {}
         }
@@ -2749,6 +2768,61 @@ impl Sandbox {
                 &own_position(&self.world.ships[i], None),
             );
         }
+    }
+
+    /// The blink log's look at this frame, when it is on: what is drawn, and
+    /// what an LVZ image is drawn over.
+    fn watch_blinks(&mut self, c: &view::Canvas, ui: &view::Canvas) {
+        use super::blink_log::{Frame, Item, Kind};
+        let Some(mut b) = self.blink.take() else {
+            return;
+        };
+        let tiles = view::TileView::of(c);
+        // The middle of a tile, in screen pixels.
+        let middle = |x: i32, y: i32| {
+            let (ux, uy) = c.world_to_ui(x as f32 * 16.0 + 8.0, y as f32 * 16.0 + 8.0);
+            (ux * c.scale, uy * c.scale)
+        };
+        let mut drawn = Vec::new();
+        let mut covered = Vec::new();
+        // Flags are drawn before the AFTER_TILES layer, prizes after it.
+        let flags = view::drawn_flags(self, tiles).map(|f| (Kind::Flag, f.x, f.y));
+        let greens = view::drawn_greens(self, tiles).map(|g| (Kind::Prize, g.x as i32, g.y as i32));
+        for (kind, x, y) in flags.chain(greens) {
+            let item = Item { kind, x, y };
+            drawn.push(item);
+            let above = match kind {
+                Kind::Flag => layer::AFTER_TILES,
+                Kind::Prize => layer::AFTER_WEAPONS,
+            };
+            if let Some(id) = self
+                .lvz
+                .drawn_over(above, middle(x, y), c, ui, &self.screen_refs)
+            {
+                covered.push((item, id));
+            }
+        }
+        let quiet_ms = self
+            .net
+            .as_ref()
+            .map(|n| n.session.ms_since_data(n.now_ms()));
+        let frame = Frame {
+            clock: self.clock,
+            quiet_ms,
+            drawn: &drawn,
+            covered: &covered,
+        };
+        let lines = b.log.frame(&frame, |i| {
+            let margin = match i.kind {
+                Kind::Flag => view::FLAG_MARGIN,
+                Kind::Prize => 0,
+            };
+            tiles.contains(i.x, i.y, margin)
+        });
+        for line in lines {
+            b.write(&line);
+        }
+        self.blink = Some(b);
     }
 
     // --- Sound and effects -------------------------------------------------------------------
@@ -2985,6 +3059,7 @@ impl Sandbox {
             &self.radar_line,
         );
         self.blank_flags_on_silence(view::TileView::of(&c));
+        self.watch_blinks(&c, &ui);
         view::draw_world(self, &c, &ui, r, alpha);
         hud::draw(self, &ui, r);
         let (clock, refs) = (self.clock, self.screen_refs);

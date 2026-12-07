@@ -645,6 +645,48 @@ impl Lvz {
     }
 }
 
+impl Lvz {
+    /// For the blink log: the first object shown on `from_layer` or a later one
+    /// whose image rectangle, placed as [`Lvz::draw`] places it, takes in the
+    /// screen point `at` (screen pixels). The image's clear parts count, so this
+    /// says only that it may cover the point.
+    pub fn drawn_over(
+        &self,
+        from_layer: u8,
+        at: (f32, f32),
+        c: &Canvas,
+        ui: &Canvas,
+        refs: &ScreenRefs,
+    ) -> Option<u16> {
+        self.refresh_shown();
+        let lists = self.shown_by_layer.borrow();
+        lists
+            .iter()
+            .skip(usize::from(from_layer))
+            .flatten()
+            .map(|&i| &self.objects[i as usize])
+            .find(|o| {
+                let Some(img) = self.images.get(o.image) else {
+                    return false;
+                };
+                if img.texture.is_none() {
+                    return false;
+                }
+                let (x, y, s) = if o.map {
+                    let (ux, uy) = c.world_to_ui(o.x as f32, o.y as f32);
+                    (ux * c.scale, uy * c.scale, c.scale)
+                } else {
+                    let rx = o.x_ref.axis(refs, ui.view_w, |p| p.0) + o.x as f32;
+                    let ry = o.y_ref.axis(refs, ui.view_h, |p| p.1) + o.y as f32;
+                    (rx * ui.scale, ry * ui.scale, ui.scale)
+                };
+                let (w, h) = (img.frame_w as f32 * s, img.frame_h as f32 * s);
+                at.0 >= x && at.0 < x + w && at.1 >= y && at.1 < y + h
+            })
+            .map(|o| o.id)
+    }
+}
+
 /// Continuum's layer names, for reference in draw order.
 #[allow(dead_code)]
 pub const LAYER_NAMES: [(u8, &str); 8] = [

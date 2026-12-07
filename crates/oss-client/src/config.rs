@@ -157,6 +157,8 @@ pub struct Config {
     pub security: String,
     /// Offer zones an OpenSec identity key (one per zone) they can use for bans.
     pub identity: bool,
+    /// `[debug] blink_log`: keep the blink log (see `game::blink_log`).
+    pub blink_log: bool,
 }
 
 impl Default for Config {
@@ -176,6 +178,7 @@ impl Default for Config {
             directories: DEFAULT_DIRECTORIES.iter().map(|&s| s.to_owned()).collect(),
             security: oss_session::security::AUTO.to_owned(),
             identity: true,
+            blink_log: false,
         }
     }
 }
@@ -286,6 +289,7 @@ impl Config {
                     quarter(value, 0.0, INTERFACE_MAX).map(|n| c.ui_scale = n)
                 }
                 ("network", "identity") => flag(value).map(|b| c.identity = b),
+                ("debug", "blink_log") => flag(value).map(|b| c.blink_log = b),
                 // Kept as written: which words are good depends on the mechanisms
                 // the build has, and a word this build does not know is not this
                 // build's to throw away.
@@ -428,6 +432,16 @@ impl Config {
             } else {
                 self.directories.join(", ")
             }
+        );
+        s += &format!(
+            "[debug]
+             ; Log every flag or prize that stops being drawn and is drawn again
+             ; within ten seconds, with what went on in between, to the log and to
+             ; blink-log.txt in this folder. For reporting a fault; costs nothing off.
+             blink_log = {}
+
+",
+            self.blink_log
         );
         // No `[player] name`. The name is the start-up screen's and is
         // remembered in `login.ini`; a file that still carries the key is read
@@ -909,6 +923,29 @@ spectate = F10
                 .0
                 .macros,
             c.macros
+        );
+    }
+
+    #[test]
+    fn the_blink_log_is_a_debug_setting_off_by_default_and_written_out() {
+        let builtin = MechanismRegistry::builtin();
+        assert!(!Config::default().blink_log);
+        let (c, warnings) = Config::parse(
+            "[debug]
+blink_log = yes
+",
+        );
+        assert!(c.blink_log && warnings.is_empty(), "{warnings:?}");
+        let text = c.to_text(&builtin);
+        assert!(
+            text.contains("[debug]") && text.contains("blink_log = true"),
+            "{text}"
+        );
+        assert!(Config::parse(&text).0.blink_log);
+        assert!(
+            !Config::parse(&Config::default().to_text(&builtin))
+                .0
+                .blink_log
         );
     }
 

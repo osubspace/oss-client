@@ -9,8 +9,9 @@ rewriting it.
 
 It holds video and audio settings, your player name, every key and gamepad binding, macro
 keys (`[macros]`, e.g. `Ctrl+F1 = 'help at base`), the accessibility palette and interface
-scale, the directory servers for the zone browser (`[directory] servers = host:port`), and
-the encryption policy (`[network] security`, `[network] identity`).
+scale, the directory servers for the zone browser (`[directory] servers = host:port`),
+the encryption policy (`[network] security`, `[network] identity`), and the blink log
+(`[debug] blink_log`, [below](#the-blink-log)).
 
 `known_servers.txt` and `identities.txt` sit beside it (see [encryption.md](encryption.md)),
 Print Screen saves into a `screenshots` folder there, and maps, LVZ files and zone
@@ -102,3 +103,30 @@ oss-client --sandbox path/to/map.lvl --lvz path/to/art.lvz
 ```
 
 `--lvz` is repeatable and also works in a zone, on top of whatever the arena sends.
+
+## The blink log
+
+For reporting flags or prizes that vanish and come back. Off unless asked for, in either
+of two ways:
+
+- on the command line: `oss-client --blink-log` (with whatever else you start it with);
+- or in the settings file, a section of its own:
+
+  ```ini
+  [debug]
+  blink_log = yes
+  ```
+
+With it on, every flag or prize that stops being drawn and is drawn again on the same tile
+within ten seconds gets one line: the time, what it was and its tile, how long it was gone,
+how long since the server was last heard (when it went, and the most while it was gone), on
+how many of the frames it was missing the world was drawn at all, and any clock correction,
+reseed or arena change in between. A flag or prize that an LVZ image is drawn over (judged by
+the image's rectangle over the middle of its tile) for less than ten seconds gets a line too.
+One that goes out of view while it is missing is left out: that is the camera moving.
+
+The lines go to the client's ordinary log, and are added to the end of `blink-log.txt` in the
+settings folder, which is the file to send. Each run starts with a `blink log started` line.
+
+Off, the client never builds the log: what is left is a check that it is absent, once a frame
+and at each clock correction, reseed and arena entry.
