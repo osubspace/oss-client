@@ -599,6 +599,8 @@ pub enum SessionEvent {
     TurfFlags(Vec<i16>),
     /// Periodic flag reward: (freq, points per player) (S2C `0x23`).
     FlagReward(Vec<(i16, i16)>),
+    /// The speed game ended and its results came (S2C `0x24`).
+    SpeedGameOver,
     /// A ball's position, carrier or shooter (S2C `0x2E`).
     Ball(BallPosition),
     /// A team scored a goal (S2C `0x0B`).
@@ -1000,10 +1002,18 @@ impl Session {
     }
 
     /// Playback: applies one replay record at session time `now_ms`.
+    ///
+    /// Only a server packet counts as hearing from the server, so a recording
+    /// shows the zone's silences as they were. The recorder's own positions
+    /// come about ten times a second and used to count as well, which hid every
+    /// silence: nothing that depends on one (`Flag:FlagBlankDelay`, for one)
+    /// could be seen in a replay.
     pub fn feed(&mut self, now_ms: u64, rec: &oss_formats::replay::Record) {
         use oss_formats::replay::RecordKind;
         self.last_now_ms = now_ms;
-        self.last_data_ms = now_ms;
+        if rec.kind == RecordKind::ServerPacket {
+            self.last_data_ms = now_ms;
+        }
         match rec.kind {
             RecordKind::ServerPacket => self.handle_packet(now_ms, &rec.data),
             RecordKind::Meta => {
@@ -1876,6 +1886,7 @@ impl Session {
                 prize: g.prize,
             }),
             S2CPacket::KeepAlive(_) => {}
+            S2CPacket::SpeedStats(_) => self.events.push_back(SessionEvent::SpeedGameOver),
             S2CPacket::ArenaList(list) => {
                 let arenas = list
                     .arenas
@@ -2783,9 +2794,15 @@ impl Session {
 
     /// Sends a chat message. `target` is the player id for private messages.
     pub fn send_chat(&mut self, kind: u8, target: i16, text: &str) {
+        self.send_chat_with_sound(kind, target, text, 0);
+    }
+
+    /// Sends a chat message that carries a sound for everyone who receives it (0
+    /// for none; see [`SessionEvent::Chat`]).
+    pub fn send_chat_with_sound(&mut self, kind: u8, target: i16, text: &str, sound: u8) {
         let body = ChatBody {
             kind,
-            sound: 0,
+            sound,
             pid: target,
             text: text.as_bytes().to_vec(),
         };
@@ -3339,6 +3356,35 @@ mod tests {
         assert_eq!(s.ms_since_data(1_500), 500);
         s.handle_datagram(1_600, &[0, 0]);
         assert_eq!(s.ms_since_data(1_650), 50);
+    }
+
+    /// In playback the server is heard only in its own packets: the recorder's
+    /// positions and the replay's notes do not end a silence.
+    #[test]
+    fn playback_hears_the_server_only_in_its_packets() {
+        use oss_formats::replay::{Record, RecordKind};
+        let mut s = Session::new(SessionConfig::default(), 0, 1);
+        let server = Record {
+            kind: RecordKind::ServerPacket,
+            time_ms: 1_000,
+            data: vec![0x00, 0x00],
+        };
+        s.feed(1_000, &server);
+        assert_eq!(s.ms_since_data(1_000), 0);
+        let mine = Record {
+            kind: RecordKind::ClientPacket,
+            time_ms: 2_000,
+            data: vec![0x03, 0x00],
+        };
+        s.feed(2_000, &mine);
+        s.feed(2_500, &Record::meta(2_500, "note", "x"));
+        assert_eq!(
+            s.ms_since_data(3_000),
+            2_000,
+            "silent since the server's packet"
+        );
+        s.feed(3_000, &server);
+        assert_eq!(s.ms_since_data(3_100), 100);
     }
 
     #[test]
@@ -4227,6 +4273,25 @@ mod tests {
                 listed("empty", 0, false),
             ])]
         );
+    }
+
+    /// The speed game's results are the client's cue that the game is over: the
+    /// original rings the bell for them.
+    #[test]
+    fn the_speed_games_results_end_it() {
+        let stats = s2c::SpeedStats {
+            personal_best: 0,
+            rank: 3,
+            score: 120,
+            top_scores: [300, 200, 120, 0, 0],
+            top_pids: [4, 9, 7, -1, -1],
+        };
+        let mut data = Vec::new();
+        stats.encode(&mut data);
+        let mut s = Session::new(SessionConfig::default(), 0, 1);
+        s.handle_packet(0, &data);
+        let got: Vec<_> = s.events.into_iter().collect();
+        assert_eq!(got, vec![SessionEvent::SpeedGameOver]);
     }
 
     /// A redirect used to reach the game as "some other packet", which it

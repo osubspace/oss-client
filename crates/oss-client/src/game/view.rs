@@ -1,11 +1,12 @@
 //! Drawing the world: tiles, map objects, greens, bricks, projectiles, ships, effects.
 
 use oss_session::sim::DrawnShip;
-use oss_sim::{Pos, ProjectileKind, Ship, fixed::ROTATION_UNITS, tile, toggle};
+use oss_sim::{Green, Pos, ProjectileKind, Ship, fixed::ROTATION_UNITS, tile, toggle};
 
 use oss_proto::objects::layer;
 
 use super::art::{Art, anim_frame, once_frame};
+use super::flags::Flag;
 use super::sandbox::{EffectKind, Sandbox};
 use crate::gfx::{Region, Renderer, TextureId};
 
@@ -545,6 +546,57 @@ pub fn lerp_direction(prev: u32, cur: u32, t: f32) -> u8 {
     (r / 1000) as u8
 }
 
+/// The tiles a frame draws: the view's tile rectangle with one tile spare on
+/// each side, in tile coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileView {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+/// How far left of and above [`TileView`] a flag still counts as in view (tiles).
+pub const FLAG_MARGIN: i32 = 1;
+
+impl TileView {
+    /// The tiles `c`'s view covers.
+    pub fn of(c: &Canvas) -> Self {
+        Self {
+            x0: ((c.cam.0 - c.view_w / 2.0) / 16.0).floor() as i32 - 1,
+            y0: ((c.cam.1 - c.view_h / 2.0) / 16.0).floor() as i32 - 1,
+            x1: ((c.cam.0 + c.view_w / 2.0) / 16.0).ceil() as i32 + 1,
+            y1: ((c.cam.1 + c.view_h / 2.0) / 16.0).ceil() as i32 + 1,
+        }
+    }
+
+    /// Whether tile (x, y) is drawn, with `margin` more tiles to the left and above
+    /// for things that reach into the view from there.
+    pub fn contains(&self, x: i32, y: i32, margin: i32) -> bool {
+        x >= self.x0 - margin && x <= self.x1 && y >= self.y0 - margin && y <= self.y1
+    }
+}
+
+/// The flags [`draw_world`] draws this frame in `view` (and the blink log
+/// watches): lying on the map, not hidden or blanked, in view with
+/// [`FLAG_MARGIN`], and only when there is a flag sheet to draw them from.
+pub fn drawn_flags(s: &Sandbox, view: TileView) -> impl Iterator<Item = &Flag> {
+    let hidden = s.flags_hidden() || s.art.flag.frame_count(16, 16) / 2 == 0;
+    let clock = s.clock;
+    s.flags
+        .flags
+        .iter()
+        .filter(move |f| !hidden && f.visible(clock) && view.contains(f.x, f.y, FLAG_MARGIN))
+}
+
+/// The prizes (greens) [`draw_world`] draws this frame in `view`.
+pub fn drawn_greens(s: &Sandbox, view: TileView) -> impl Iterator<Item = &Green> {
+    s.world
+        .greens()
+        .iter()
+        .filter(move |g| view.contains(g.x as i32, g.y as i32, 0))
+}
+
 /// Draws everything in world space.
 pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha: f32) {
     let a = &s.art;
@@ -558,10 +610,8 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
     }
 
     // --- Tiles -------------------------------------------------------------------------
-    let tx0 = ((c.cam.0 - c.view_w / 2.0) / 16.0).floor() as i32 - 1;
-    let ty0 = ((c.cam.1 - c.view_h / 2.0) / 16.0).floor() as i32 - 1;
-    let tx1 = ((c.cam.0 + c.view_w / 2.0) / 16.0).ceil() as i32 + 1;
-    let ty1 = ((c.cam.1 + c.view_h / 2.0) / 16.0).ceil() as i32 + 1;
+    let view = TileView::of(c);
+    let (tx0, ty0, tx1, ty1) = (view.x0, view.y0, view.x1, view.y1);
     let tile_at = |x: i32, y: i32| -> u8 {
         if (-1..=1024).contains(&x) && (-1..=1024).contains(&y) {
             world.map.get(x, y)
@@ -608,9 +658,7 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
             }
         }
     }
-    let visible = |x: i32, y: i32, margin: i32| {
-        x >= tx0 - margin && x <= tx1 && y >= ty0 - margin && y <= ty1
-    };
+    let visible = |x: i32, y: i32, margin: i32| view.contains(x, y, margin);
 
     // --- Bricks ------------------------------------------------------------------------
     let half = a.wall.frame_count(16, 16) / 2;
@@ -656,17 +704,8 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
     }
 
     // --- Flags (yours in the sheet's second half) -------------------------------------
-    let hide_flags = (s.spectating && s.hide_flags()) || !s.flags_visible();
     let flag_frames = a.flag.frame_count(16, 16) / 2;
-    for f in s
-        .flags
-        .flags
-        .iter()
-        .filter(|f| f.visible(s.clock) && !hide_flags)
-    {
-        if !visible(f.x, f.y, 1) || flag_frames == 0 {
-            continue;
-        }
+    for f in drawn_flags(s, view) {
         let first = if f.owner == me.freq { flag_frames } else { 0 };
         let region = anim_frame(a.flag, 16, 16, first, flag_frames, 1.0, t);
         c.world(r, region, (f.x * 16) as f32, (f.y * 16) as f32);
@@ -676,15 +715,13 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
 
     // --- Greens ------------------------------------------------------------------------
     let prize_frames = a.prizes.frame_count(16, 16);
-    for g in world.greens() {
-        if visible(g.x as i32, g.y as i32, 0) {
-            c.world(
-                r,
-                anim_frame(a.prizes, 16, 16, 0, prize_frames, 1.0, t),
-                g.x as f32 * 16.0,
-                g.y as f32 * 16.0,
-            );
-        }
+    for g in drawn_greens(s, view) {
+        c.world(
+            r,
+            anim_frame(a.prizes, 16, 16, 0, prize_frames, 1.0, t),
+            g.x as f32 * 16.0,
+            g.y as f32 * 16.0,
+        );
     }
 
     // --- Portal (yours) ----------------------------------------------------------------
