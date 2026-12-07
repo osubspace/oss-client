@@ -1002,10 +1002,18 @@ impl Session {
     }
 
     /// Playback: applies one replay record at session time `now_ms`.
+    ///
+    /// Only a server packet counts as hearing from the server, so a recording
+    /// shows the zone's silences as they were. The recorder's own positions
+    /// come about ten times a second and used to count as well, which hid every
+    /// silence: nothing that depends on one (`Flag:FlagBlankDelay`, for one)
+    /// could be seen in a replay.
     pub fn feed(&mut self, now_ms: u64, rec: &oss_formats::replay::Record) {
         use oss_formats::replay::RecordKind;
         self.last_now_ms = now_ms;
-        self.last_data_ms = now_ms;
+        if rec.kind == RecordKind::ServerPacket {
+            self.last_data_ms = now_ms;
+        }
         match rec.kind {
             RecordKind::ServerPacket => self.handle_packet(now_ms, &rec.data),
             RecordKind::Meta => {
@@ -3348,6 +3356,35 @@ mod tests {
         assert_eq!(s.ms_since_data(1_500), 500);
         s.handle_datagram(1_600, &[0, 0]);
         assert_eq!(s.ms_since_data(1_650), 50);
+    }
+
+    /// In playback the server is heard only in its own packets: the recorder's
+    /// positions and the replay's notes do not end a silence.
+    #[test]
+    fn playback_hears_the_server_only_in_its_packets() {
+        use oss_formats::replay::{Record, RecordKind};
+        let mut s = Session::new(SessionConfig::default(), 0, 1);
+        let server = Record {
+            kind: RecordKind::ServerPacket,
+            time_ms: 1_000,
+            data: vec![0x00, 0x00],
+        };
+        s.feed(1_000, &server);
+        assert_eq!(s.ms_since_data(1_000), 0);
+        let mine = Record {
+            kind: RecordKind::ClientPacket,
+            time_ms: 2_000,
+            data: vec![0x03, 0x00],
+        };
+        s.feed(2_000, &mine);
+        s.feed(2_500, &Record::meta(2_500, "note", "x"));
+        assert_eq!(
+            s.ms_since_data(3_000),
+            2_000,
+            "silent since the server's packet"
+        );
+        s.feed(3_000, &server);
+        assert_eq!(s.ms_since_data(3_100), 100);
     }
 
     #[test]
