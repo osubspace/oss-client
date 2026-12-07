@@ -630,6 +630,25 @@ mod tests {
             &wall,
         );
         assert_eq!(balls.throws.len(), 1);
+        // Your own throw comes back from the server the same way.
+        let mut mine = Balls::default();
+        mine.report(
+            &report(2, 80, 80, 0, 1, 0),
+            100,
+            &me(80, 80),
+            &r,
+            carrier,
+            &OPEN,
+        );
+        mine.report(
+            &report(2, 80, 80, 900, 1, 100),
+            100,
+            &me(80, 80),
+            &r,
+            carrier,
+            &OPEN,
+        );
+        assert_eq!(mine.throws, vec![(80, 80)]);
         // A ball lying still that is reported again is not thrown.
         let mut still = Balls::default();
         still.report(

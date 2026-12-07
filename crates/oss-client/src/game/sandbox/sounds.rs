@@ -130,8 +130,9 @@ impl Sandbox {
         self.rocket_sound = false;
     }
 
-    /// Every loop silenced: the arena left.
+    /// Every loop silenced, and the bricks heard forgotten: the arena left.
     pub(super) fn stop_all_loops(&mut self) {
+        self.seen_bricks.clear();
         self.stop_victory_music();
         self.stop_rocket_sound();
         if let Some(a) = self.audio.as_mut() {
@@ -171,7 +172,8 @@ impl Sandbox {
     }
 
     /// S2C `0x21`: `wall` where each brick the client has not seen yet goes down
-    /// (at its first end). An empty list clears what has been seen.
+    /// (at its first end). A brick id seen before with another start time is a
+    /// new brick. An empty list clears what has been seen.
     pub(super) fn brick_sounds(&mut self, bricks: &[oss_proto::common::Brick]) {
         if bricks.is_empty() {
             self.seen_bricks.clear();
@@ -182,7 +184,7 @@ impl Sandbox {
         self.seen_bricks
             .retain(|_, start| now.wrapping_sub(*start) < life.max(1));
         for b in bricks {
-            if self.seen_bricks.insert(b.brick_id, b.start_time).is_none() {
+            if self.seen_bricks.insert(b.brick_id, b.start_time) != Some(b.start_time) {
                 let at = Pos::from_pixels(i32::from(b.x1) * 16, i32::from(b.y1) * 16);
                 self.sound("wall", 1.0, Some(at));
             }
@@ -194,6 +196,23 @@ impl Sandbox {
 mod tests {
     use super::{Loop, engine, sounds_alarm, take_sound};
     use oss_session::chat_type;
+
+    /// Every sound the game asks for by name is in the shipped set, so none of
+    /// them is silent for a misspelling or a missing file.
+    #[test]
+    fn every_sound_the_game_plays_ships_in_the_classic_set() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/classic/sound");
+        let bongs = (1..=32).map(|n| format!("bong{n}"));
+        let names = super::super::SOUNDS
+            .iter()
+            .map(|s| s.to_string())
+            .chain(bongs);
+        for name in names {
+            let file = dir.join(format!("{name}.wa2"));
+            assert!(file.is_file(), "{name} is not in the classic set");
+        }
+    }
 
     #[test]
     fn idle_hums_thrust_revs_and_the_afterburner_roars() {

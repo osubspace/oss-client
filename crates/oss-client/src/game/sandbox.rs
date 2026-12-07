@@ -525,6 +525,9 @@ impl Sandbox {
     ) -> Result<Self, String> {
         if let Some(a) = audio.as_mut() {
             a.preload(SOUNDS);
+            // The chat sounds, `bong1` to `bong32`.
+            let bongs: Vec<String> = (1..=32).map(|n| format!("bong{n}")).collect();
+            a.preload(&bongs.iter().map(String::as_str).collect::<Vec<_>>());
         }
         let (art, atlas_size, atlas_pixels) = art::load(dir, tileset)?;
         let atlas = renderer.create_texture(atlas_size, atlas_size, &atlas_pixels);
