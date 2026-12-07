@@ -1,6 +1,7 @@
 //! Drawing the world: tiles, map objects, greens, bricks, projectiles, ships, effects.
 
-use oss_sim::{Pos, ProjectileKind, fixed::ROTATION_UNITS, tile, toggle};
+use oss_session::sim::DrawnShip;
+use oss_sim::{Pos, ProjectileKind, Ship, fixed::ROTATION_UNITS, tile, toggle};
 
 use oss_proto::objects::layer;
 
@@ -66,6 +67,9 @@ const FALLBACK: [[f32; 4]; 5] = [
 ///
 /// At scale 1 this is what both original clients do: whole pixels, the ship and
 /// the camera each rounded (nullspace `Game.cpp`, `PlayerManager.cpp`).
+///
+/// Ships are the exception while they move against the map, and with each ship
+/// its name and a ball it carries: see [`Canvas::held`].
 pub struct Canvas {
     pub atlas: TextureId,
     pub white: Region,
@@ -75,6 +79,11 @@ pub struct Canvas {
     pub scale: f32,
     /// Camera centre in game pixels.
     pub cam: (f32, f32),
+    /// How far the camera moves in this tick, in game pixels, when it follows a
+    /// ship: what [`Canvas::held`] weighs a ship's own movement against. `None`,
+    /// the default, draws every ship on the map, as the free spectator camera
+    /// does: the keys move that between ticks, so a tick says nothing of it.
+    pub cam_step: Option<(f32, f32)>,
     cam_phys: (f32, f32),
     half: (f32, f32),
     /// Screen size in screen pixels.
@@ -107,6 +116,7 @@ impl Canvas {
             colors: art.colors,
             scale,
             cam,
+            cam_step: None,
             cam_phys: ((cam.0 * scale).round(), (cam.1 * scale).round()),
             half: (
                 (screen.0 as f32 / 2.0).floor(),
@@ -117,6 +127,66 @@ impl Canvas {
             view_h: screen.1 as f32 / scale,
             tints: None,
         }
+    }
+
+    /// Where to draw a ship at world position (x, y) that moves `step` game
+    /// pixels in this tick, so that it moves more evenly on the screen.
+    ///
+    /// Rounded apart, a ship and the camera each lose up to half a pixel, at
+    /// different moments, so another ship that is flying lands up to a pixel off
+    /// its line on the screen in either direction: its steps from frame to frame
+    /// went 5, 6, 4, 5 where the map's went 5, 5, 5, 5. Measured with two of our
+    /// clients chasing each other at an even 60 frames a second, a step more
+    /// than two pixels out of line came on 14% of frames; the map's on under 1%.
+    /// Another ship is what the eye follows, so it looked less smooth than your
+    /// own, which never leaves the centre.
+    ///
+    /// Rounded once against the camera instead, a ship flying beside you keeps
+    /// its pixel on the screen, but a still one then moves a pixel back and forth
+    /// against the map as you fly past. So each ship is held to whichever it moves
+    /// less against: the camera's rounding is taken into its place in the
+    /// proportion `still / (still + moving)`, where `moving` is how fast it moves
+    /// against the camera and `still` against the map. A ship still on the map is
+    /// drawn exactly as everything else on the map is; one flying with you,
+    /// exactly as your own ship is; in that chase, between the two (a step more
+    /// than two pixels out of line on 3% of frames, and the ship against the map
+    /// on 5%). Below [`HELD_FADE`] in all, the weight fades towards the map with
+    /// the speed, rather than jumping there when the last of the speed is gone.
+    ///
+    /// The place moves by at most half a screen pixel, and only changes the
+    /// pixel it is rounded to. Drawing only: the world, hit tests and shots are
+    /// not touched, and exhaust and shots are drawn on the map as before.
+    /// nullspace rounds the ship and the camera apart (`PlayerManager.cpp`,
+    /// `Game.cpp`, MIT); this goes beyond it.
+    pub fn held(&self, x: f32, y: f32, step: (f32, f32)) -> (f32, f32) {
+        let Some(cam) = self.cam_step else {
+            return (x, y);
+        };
+        let moving = (step.0 - cam.0).hypot(step.1 - cam.1);
+        let still = step.0.hypot(step.1);
+        let total = moving + still;
+        if !total.is_finite() {
+            return (x, y);
+        }
+        let k = still / total.max(HELD_FADE) / self.scale;
+        (
+            x + k * (self.cam_phys.0 - self.cam.0 * self.scale),
+            y + k * (self.cam_phys.1 - self.cam.1 * self.scale),
+        )
+    }
+
+    /// [`Canvas::held`] for `ship` as `s` draws it, `alpha` of the way through
+    /// the tick.
+    fn held_ship(&self, s: &Sandbox, ship: &Ship, alpha: f32) -> (f32, f32) {
+        self.held_motion(ship.prev_pos, ship.pos, s.drawn_of(ship), alpha)
+    }
+
+    /// [`Canvas::held`] for a ship drawn as [`drawn_at`] has it: its place
+    /// `alpha` of the way through the tick, and how far that moves in the tick.
+    fn held_motion(&self, prev: Pos, pos: Pos, d: Option<&DrawnShip>, alpha: f32) -> (f32, f32) {
+        let (x, y) = drawn_at(prev, pos, d, alpha);
+        let (a, b) = (drawn_at(prev, pos, d, 0.0), drawn_at(prev, pos, d, 1.0));
+        self.held(x, y, (b.0 - a.0, b.1 - a.1))
     }
 
     fn to_screen(&self, x: f32, y: f32) -> (f32, f32) {
@@ -423,6 +493,25 @@ fn base_layer_tile(id: u8) -> bool {
     matches!(id, 1..=169 | tile::SAFE | tile::FIRST_FLY_OVER..=tile::LAST_FLY_OVER)
 }
 
+/// Game pixels a tick, five game pixels a second (a third of a tile): below
+/// this much movement in all, against the camera and the map together,
+/// [`Canvas::held`] fades a ship's weight towards the map with its speed.
+pub const HELD_FADE: f32 = 0.05;
+
+/// Where a ship moving from `prev` to `pos` in this tick is drawn, `alpha` of
+/// the way through it: with `d`, another player's sprung place ([`DrawnShip`]),
+/// or else the world's.
+pub fn drawn_at(prev: Pos, pos: Pos, d: Option<&DrawnShip>, alpha: f32) -> (f32, f32) {
+    let (x, y) = lerp_pos(prev, pos, alpha);
+    match d {
+        Some(d) => {
+            let (dx, dy) = d.offset_at(alpha);
+            (x + dx, y + dy)
+        }
+        None => (x, y),
+    }
+}
+
 /// Between the last two ticks' positions, `t` of the way (0 to 1). Past 1 there is
 /// no position to draw yet, only a guess: a frame that leaves ticks still to run
 /// (a catch-up stopped by its time budget) draws at the last one.
@@ -679,7 +768,8 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
                 .iter()
                 .find(|sh| sh.id == pid as u16 && sh.is_alive())
                 .map(|sh| {
-                    let (x, y) = s.drawn_pos(sh, alpha);
+                    // With its carrier's picture ([`Canvas::held`]).
+                    let (x, y) = c.held_ship(s, sh, alpha);
                     let radius = world.settings.ships[sh.kind as usize % 8].radius_pixels();
                     (x, y, s.drawn_direction(sh, alpha), radius)
                 })
@@ -729,7 +819,7 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
         if cloaked && !is_me && !xradar {
             continue;
         }
-        let (x, y) = s.drawn_pos(ship, alpha);
+        let (x, y) = c.held_ship(s, ship, alpha);
         let dir = s.drawn_direction(ship, alpha);
         let alpha_tint = if cloaked { 0.35 } else { 1.0 };
         let region = a.ship(ship.kind, dir);
@@ -907,6 +997,211 @@ mod tests {
                 }
             }
             assert_eq!(gaps.len(), 1, "scale {scale}: {gaps:?}");
+        }
+    }
+
+    /// A canvas at `scale` whose camera is at `cam` and moves `cam_step` in this
+    /// tick.
+    fn moving_canvas(
+        art: &crate::game::art::Art,
+        scale: f32,
+        cam: (f32, f32),
+        cam_step: (f32, f32),
+    ) -> Canvas {
+        let mut c = Canvas::new(
+            art,
+            crate::gfx::TextureId::for_test(0),
+            (1920, 1080),
+            scale,
+            cam,
+        );
+        c.cam_step = Some(cam_step);
+        c
+    }
+
+    /// Where `at` lands on the screen, against the screen's centre, for a ship
+    /// `w` screen pixels wide: x, then y.
+    fn on_screen(c: &Canvas, at: (f32, f32), w: f32) -> (f32, f32) {
+        (
+            screen_edge(at.0, w, c.scale, c.cam_phys.0, c.half.0) - c.half.0,
+            screen_edge(at.1, w, c.scale, c.cam_phys.1, c.half.1) - c.half.1,
+        )
+    }
+
+    /// Another ship flying beside you, as fast as you, keeps its pixel on the
+    /// screen as your own ship does, on both axes. Rounded apart from the
+    /// camera, it sat on two pixels and stepped between them as the two
+    /// roundings fell apart.
+    #[test]
+    fn a_ship_flying_beside_you_keeps_its_place_on_screen() {
+        let art = crate::game::art::Art::default();
+        let v = (2.373, -1.119);
+        for scale in SCALES {
+            let w = (36.0 * scale).round();
+            let (mut held, mut apart) = (Vec::new(), Vec::new());
+            for i in 0..3000 {
+                let cam = (6000.0 + i as f32 * v.0, 7000.0 + i as f32 * v.1);
+                let c = moving_canvas(&art, scale, cam, v);
+                let at = (cam.0 + 123.37, cam.1 - 61.81);
+                for (seen, at) in [(&mut held, c.held(at.0, at.1, v)), (&mut apart, at)] {
+                    let px = on_screen(&c, at, w);
+                    if !seen.contains(&px) {
+                        seen.push(px);
+                    }
+                }
+            }
+            assert_eq!(held.len(), 1, "scale {scale}: {held:?}");
+            assert!(apart.len() > 1, "scale {scale}: rounded apart, {apart:?}");
+        }
+    }
+
+    /// A ship that is not moving is drawn exactly where everything else on the
+    /// map is, so it stays still against the map while you fly past.
+    #[test]
+    fn a_still_ship_is_held_to_the_map() {
+        let art = crate::game::art::Art::default();
+        for scale in SCALES {
+            let w = (36.0 * scale).round();
+            let mut gaps = Vec::new();
+            for i in 0..2000 {
+                let cam = (5000.0 + i as f32 * 0.53, 5000.0 - i as f32 * 0.29);
+                let c = moving_canvas(&art, scale, cam, (0.53, -0.29));
+                let at = c.held(5123.4, 4987.6, (0.0, 0.0));
+                assert_eq!(at, (5123.4, 4987.6));
+                let ship = on_screen(&c, at, w);
+                let tile = on_screen(&c, (5120.0, 4976.0), 0.0);
+                let gap = (ship.0 - tile.0, ship.1 - tile.1);
+                if !gaps.contains(&gap) {
+                    gaps.push(gap);
+                }
+            }
+            assert_eq!(gaps.len(), 1, "scale {scale}: {gaps:?}");
+        }
+    }
+
+    /// A ship moving against both the camera and the map takes the camera's
+    /// rounding in proportion: here 2 game pixels a tick against the map and
+    /// 2.5 against the camera, so four ninths of it, on each axis.
+    #[test]
+    fn a_ship_moving_against_both_is_held_in_proportion() {
+        let art = crate::game::art::Art::default();
+        let c = moving_canvas(&art, 1.0, (5000.3, 6000.2), (0.0, 1.5));
+        let (x, y) = c.held(5100.0, 6100.0, (2.0, 0.0));
+        let k = 2.0 / (2.0 + 2.5);
+        assert!((x - (5100.0 + k * (5000.0 - 5000.3))).abs() < 1e-3, "{x}");
+        assert!((y - (6100.0 + k * (6000.0 - 6000.2))).abs() < 1e-3, "{y}");
+        // The camera's movement on the other axis gives a different weight.
+        let c = moving_canvas(&art, 1.0, (5000.3, 6000.2), (1.5, 0.0));
+        let (x, _) = c.held(5100.0, 6100.0, (2.0, 0.0));
+        let k = 2.0 / (2.0 + 0.5);
+        assert!((x - (5100.0 + k * (5000.0 - 5000.3))).abs() < 1e-3, "{x}");
+    }
+
+    /// As a ship and the camera both come to a stop, the ship's place moves
+    /// smoothly onto the map instead of jumping there when the last of the
+    /// speed is gone.
+    #[test]
+    fn a_ship_coming_to_rest_fades_onto_the_map() {
+        let art = crate::game::art::Art::default();
+        let mut last: Option<f32> = None;
+        for i in 0..=200 {
+            // Down by a tenth a step, the last one still.
+            let v = if i == 200 { 0.0 } else { 0.9f32.powi(i) };
+            let c = moving_canvas(&art, 1.0, (5000.4, 5000.4), (0.0, 0.0));
+            let (x, _) = c.held(5100.0, 5100.0, (v, v));
+            if let Some(was) = last {
+                assert!((x - was).abs() < 0.05, "{was} -> {x} at {v}");
+            }
+            last = Some(x);
+        }
+        assert_eq!(last, Some(5100.0));
+    }
+
+    /// The free spectator camera, or a canvas nobody gave a camera step, draws
+    /// every ship on the map.
+    #[test]
+    fn without_a_camera_step_ships_are_on_the_map() {
+        let art = crate::game::art::Art::default();
+        let mut c = moving_canvas(&art, 1.0, (5000.4, 5000.4), (2.0, 2.0));
+        c.cam_step = None;
+        assert_eq!(c.held(5100.0, 5100.0, (2.0, 2.0)), (5100.0, 5100.0));
+    }
+
+    /// Holding a ship moves it by at most half a screen pixel, whatever it and
+    /// the camera are doing, so it only ever changes which pixel the ship is
+    /// rounded to; and nothing that is not a number gets in.
+    #[test]
+    fn holding_a_ship_moves_it_at_most_half_a_screen_pixel() {
+        let art = crate::game::art::Art::default();
+        let mut seed = 0x2545_f491_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32
+        };
+        for scale in SCALES {
+            for _ in 0..5000 {
+                let cam = (100.0 + next() * 16000.0, 100.0 + next() * 16000.0);
+                let cam_step = (next() * 8.0 - 4.0, next() * 8.0 - 4.0);
+                let c = moving_canvas(&art, scale, cam, cam_step);
+                let (x, y) = (100.0 + next() * 16000.0, 100.0 + next() * 16000.0);
+                let step = (next() * 8.0 - 4.0, next() * 8.0 - 4.0);
+                let (hx, hy) = c.held(x, y, step);
+                assert!(hx.is_finite() && hy.is_finite());
+                assert!(
+                    (hx - x).abs() * scale <= 0.5 + 0.01,
+                    "{x} -> {hx} at {scale}"
+                );
+                assert!(
+                    (hy - y).abs() * scale <= 0.5 + 0.01,
+                    "{y} -> {hy} at {scale}"
+                );
+            }
+        }
+        let c = moving_canvas(&art, 1.0, (5000.3, 5000.3), (0.0, 0.0));
+        assert_eq!(c.held(5000.0, 5000.0, (0.0, 0.0)), (5000.0, 5000.0));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(c.held(5000.0, 5000.0, (bad, 1.0)), (5000.0, 5000.0));
+            assert_eq!(c.held(5000.0, 5000.0, (1.0, bad)), (5000.0, 5000.0));
+        }
+    }
+
+    /// Another player's ship is held by its sprung place and that place's own
+    /// movement in the tick, the spring's included: flying beside you while its
+    /// spring settles, it keeps its pixel on the screen.
+    #[test]
+    fn a_sprung_ship_beside_you_keeps_its_place_on_screen() {
+        let art = crate::game::art::Art::default();
+        let mut d = DrawnShip::new(0);
+        let (v, spring) = (Pos::from_pixels(3, -1), (-0.37f32, 0.21f32));
+        let step = (3.0 + spring.0, -1.0 + spring.1);
+        for scale in SCALES {
+            let w = (36.0 * scale).round();
+            let mut seen = Vec::new();
+            for i in 0..1500i32 {
+                let prev = Pos::from_pixels(5000 + 3 * i, 6000 - i);
+                let pos = Pos::new(prev.x + v.x, prev.y + v.y);
+                d.prev_offset = (4.0 + spring.0 * i as f32, -2.0 + spring.1 * i as f32);
+                d.offset = (d.prev_offset.0 + spring.0, d.prev_offset.1 + spring.1);
+                for alpha in [0.0, 0.31, 0.77] {
+                    let at = drawn_at(prev, pos, Some(&d), alpha);
+                    let cam = (at.0 - 211.3, at.1 + 87.9);
+                    let c = moving_canvas(&art, scale, cam, step);
+                    let held = c.held_motion(prev, pos, Some(&d), alpha);
+                    // Weighed by the drawn place's own step, the spring's in it.
+                    let want = c.held(at.0, at.1, step);
+                    assert!(
+                        (held.0 - want.0).abs() < 2e-3 && (held.1 - want.1).abs() < 2e-3,
+                        "{held:?} against {want:?}"
+                    );
+                    let px = on_screen(&c, held, w);
+                    if !seen.contains(&px) {
+                        seen.push(px);
+                    }
+                }
+            }
+            assert_eq!(seen.len(), 1, "scale {scale}: {seen:?}");
         }
     }
 
