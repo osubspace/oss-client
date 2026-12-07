@@ -1620,6 +1620,8 @@ impl Sandbox {
                         self.place_spawn(freq as u16);
                         let i = self.me_index();
                         self.world.ships.remove(i);
+                        // Your shots go with the old ship, as everyone's do.
+                        self.world.clear_weapons(self.me_id);
                         add_own_ship(&mut self.world, self.me_id, ship, freq as u16);
                         self.spectating = ship == SPECTATOR;
                         if !self.spectating {
@@ -1636,6 +1638,11 @@ impl Sandbox {
                     }
                 }
                 SessionEvent::FreqChanged { pid, freq } => {
+                    // A shot keeps the freq it was fired on: the original client
+                    // takes away a player's shots when they change freq
+                    // (nullspace `PlayerManager`, MIT), or one would hit their new
+                    // team.
+                    self.world.clear_weapons(pid as u16);
                     if let Some(i) = self.world.ship_index(pid as u16) {
                         let tick = self.world.tick;
                         let ship = &mut self.world.ships[i];
@@ -1685,7 +1692,7 @@ impl Sandbox {
                         self.drawn.insert(ship.id, DrawnShip::new(ship.rotation));
                     }
                     if let Some(w) = pos.weapon.and_then(remote_weapon) {
-                        let age = shot_age(age, self.sync_rtt_ticks());
+                        let age = shot_age(self.world.tick, &pos, self.sync_rtt_ticks());
                         self.world.fire_remote(i, &st, age, w, &mut sim_events);
                     }
                 }
@@ -1705,11 +1712,7 @@ impl Sandbox {
                     let Some(w) = pos.weapon.and_then(remote_weapon) else {
                         continue;
                     };
-                    let rtt = self.net.as_ref().map_or(0, |n| n.session.rtt_ms());
-                    let age = shot_age(
-                        remote_age(self.world.tick, &pos, rtt),
-                        self.sync_rtt_ticks(),
-                    );
+                    let age = shot_age(self.world.tick, &pos, self.sync_rtt_ticks());
                     self.world
                         .fire_remote(i, &remote_state(&pos), age, w, &mut sim_events);
                 }

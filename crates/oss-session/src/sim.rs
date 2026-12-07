@@ -341,18 +341,23 @@ pub fn remote_age(tick: u32, p: &RemotePosition, rtt_ms: u64) -> u32 {
     since + p.c2s_latency as u32
 }
 
-/// How many ticks to carry a weapon in a remote report forward, for
-/// [`World::fire_remote`]: the report's own age ([`remote_age`]) and this client's
-/// one-way ping on top, in whole ticks rounded up. `rtt_ticks` is the round trip
-/// of the clock-sync exchange, the measure the original client takes its ping
-/// from; none yet, nothing is added.
+/// How many ticks to carry the weapon in remote report `p` forward when it is
+/// fired into a world at `tick`, for [`World::fire_remote`]: the time since the
+/// server stamped the report, the latency byte, and this client's one-way ping,
+/// in whole ticks rounded up. `rtt_ticks` is the round trip of the clock-sync
+/// exchange, the measure the original client takes its ping from; none yet,
+/// nothing is added.
 ///
-/// As the original client does it: a weapon's fire tick is taken back by the
-/// latency byte and its own ping as well as by the time since the server's
-/// stamp, where a ship's position is taken back by the first two only
-/// (nullspace `WeaponManager::OnWeaponPacket` against `GetTimestampDiff`, MIT).
-pub fn shot_age(position_age: u32, rtt_ticks: Option<u32>) -> u32 {
-    position_age.saturating_add(rtt_ticks.map_or(0, |rtt| rtt.div_ceil(2)))
+/// As the original client does it (nullspace `WeaponManager::OnWeaponPacket`,
+/// MIT): the three are summed as they are, and a total below zero means no
+/// catching up. Unlike a position's age ([`remote_age`]), a stamp that is ahead
+/// of the world or implausibly old is not replaced by a guess from the round
+/// trip; [`World::fire_remote`] carries a shot forward at most a second.
+pub fn shot_age(tick: u32, p: &RemotePosition, rtt_ticks: Option<u32>) -> u32 {
+    let since = i64::from(tick.wrapping_sub(p.server_ticks) as i32);
+    let ping = i64::from(rtt_ticks.map_or(0, |rtt| rtt.div_ceil(2)));
+    let age = since + i64::from(p.c2s_latency) + ping;
+    u32::try_from(age.max(0)).unwrap_or(u32::MAX)
 }
 
 /// The weapon in a weapon packet, for [`World::fire_remote`].
@@ -886,11 +891,19 @@ mod tests {
     /// ping, rounded up to a tick: 2 ticks for a 30 ms round trip.
     #[test]
     fn a_shot_is_aged_by_its_report_and_the_one_way_ping() {
-        assert_eq!(shot_age(15, None), 15);
-        assert_eq!(shot_age(15, Some(0)), 15);
-        assert_eq!(shot_age(15, Some(3)), 17);
-        assert_eq!(shot_age(15, Some(20)), 25);
-        assert_eq!(shot_age(u32::MAX, Some(20)), u32::MAX);
+        let p = RemotePosition {
+            server_ticks: 1_000,
+            c2s_latency: 6,
+            ..Default::default()
+        };
+        assert_eq!(shot_age(1_009, &p, None), 9 + 6);
+        assert_eq!(shot_age(1_009, &p, Some(0)), 9 + 6);
+        assert_eq!(shot_age(1_009, &p, Some(3)), 9 + 6 + 2);
+        assert_eq!(shot_age(1_009, &p, Some(20)), 9 + 6 + 10);
+        // A stamp ahead of the world counts against the rest, as it is, with
+        // no guess from the round trip in its place.
+        assert_eq!(shot_age(998, &p, Some(3)), 6);
+        assert_eq!(shot_age(990, &p, Some(3)), 0);
     }
 
     /// A recording sink the test can read back while the session still holds it.
