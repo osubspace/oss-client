@@ -341,6 +341,25 @@ pub fn remote_age(tick: u32, p: &RemotePosition, rtt_ms: u64) -> u32 {
     since + p.c2s_latency as u32
 }
 
+/// How many ticks to carry the weapon in remote report `p` forward when it is
+/// fired into a world at `tick`, for [`World::fire_remote`]: the time since the
+/// server stamped the report, the latency byte, and this client's one-way ping,
+/// in whole ticks rounded up. `rtt_ticks` is the round trip of the clock-sync
+/// exchange, the measure the original client takes its ping from; none yet,
+/// nothing is added.
+///
+/// As the original client does it (nullspace `WeaponManager::OnWeaponPacket`,
+/// MIT): the three are summed as they are, and a total below zero means no
+/// catching up. Unlike a position's age ([`remote_age`]), a stamp that is ahead
+/// of the world or implausibly old is not replaced by a guess from the round
+/// trip; [`World::fire_remote`] carries a shot forward at most a second.
+pub fn shot_age(tick: u32, p: &RemotePosition, rtt_ticks: Option<u32>) -> u32 {
+    let since = i64::from(tick.wrapping_sub(p.server_ticks) as i32);
+    let ping = i64::from(rtt_ticks.map_or(0, |rtt| rtt.div_ceil(2)));
+    let age = since + i64::from(p.c2s_latency) + ping;
+    u32::try_from(age.max(0)).unwrap_or(u32::MAX)
+}
+
 /// The weapon in a weapon packet, for [`World::fire_remote`].
 pub fn remote_weapon(w: WeaponInfo) -> Option<RemoteWeapon> {
     let kind = match w.kind() {
@@ -866,6 +885,25 @@ mod tests {
         assert_eq!(remote_age(998, &p, 2_000), 15 + 6);
         // Implausibly old.
         assert_eq!(remote_age(1_000 + 4_001, &p, 0), 6);
+    }
+
+    /// A shot is carried forward by its report's age and this client's one-way
+    /// ping, rounded up to a tick: 2 ticks for a 30 ms round trip.
+    #[test]
+    fn a_shot_is_aged_by_its_report_and_the_one_way_ping() {
+        let p = RemotePosition {
+            server_ticks: 1_000,
+            c2s_latency: 6,
+            ..Default::default()
+        };
+        assert_eq!(shot_age(1_009, &p, None), 9 + 6);
+        assert_eq!(shot_age(1_009, &p, Some(0)), 9 + 6);
+        assert_eq!(shot_age(1_009, &p, Some(3)), 9 + 6 + 2);
+        assert_eq!(shot_age(1_009, &p, Some(20)), 9 + 6 + 10);
+        // A stamp ahead of the world counts against the rest, as it is, with
+        // no guess from the round trip in its place.
+        assert_eq!(shot_age(998, &p, Some(3)), 6);
+        assert_eq!(shot_age(990, &p, Some(3)), 0);
     }
 
     /// A recording sink the test can read back while the session still holds it.

@@ -13,7 +13,7 @@ use oss_proto::objects::layer;
 use oss_session::sim::{
     ClockStep, DrawnShip, apply_clock_step, arena_world_of, catch_up_continues, clock_slew,
     clock_step, drawn_apart, drawn_step, own_position, placed_anew, remote_age, remote_state,
-    remote_weapon, report_tick, ticks_pending,
+    remote_weapon, report_tick, shot_age, ticks_pending,
 };
 use oss_session::{SPECTATOR, SessionEvent, chat_type};
 use oss_sim::{
@@ -656,9 +656,14 @@ impl Sandbox {
     /// 200 ms and moves an eighth of the way per acknowledged reliable packet,
     /// so a few seconds in it read 279 ms against a zone on the same machine.
     pub(super) fn ping_ms(&self) -> Option<u64> {
+        Some(u64::from(self.sync_rtt_ticks()?) * 10)
+    }
+
+    /// The round trip of the last clock-sync exchange, in ticks, online and not
+    /// in a replay: see [`Self::ping_ms`].
+    fn sync_rtt_ticks(&self) -> Option<u32> {
         let net = self.net.as_ref().filter(|n| !n.is_replay())?;
-        let ticks = net.session.connection().sync_rtt_ticks()?;
-        Some(u64::from(ticks) * 10)
+        net.session.connection().sync_rtt_ticks()
     }
 
     /// Camera centre (game pixels) for the current frame.
@@ -1615,6 +1620,8 @@ impl Sandbox {
                         self.place_spawn(freq as u16);
                         let i = self.me_index();
                         self.world.ships.remove(i);
+                        // Your shots go with the old ship, as everyone's do.
+                        self.world.clear_weapons(self.me_id);
                         add_own_ship(&mut self.world, self.me_id, ship, freq as u16);
                         self.spectating = ship == SPECTATOR;
                         if !self.spectating {
@@ -1631,6 +1638,11 @@ impl Sandbox {
                     }
                 }
                 SessionEvent::FreqChanged { pid, freq } => {
+                    // A shot keeps the freq it was fired on: the original client
+                    // takes away a player's shots when they change freq
+                    // (nullspace `PlayerManager`, MIT), or one would hit their new
+                    // team.
+                    self.world.clear_weapons(pid as u16);
                     if let Some(i) = self.world.ship_index(pid as u16) {
                         let tick = self.world.tick;
                         let ship = &mut self.world.ships[i];
@@ -1671,8 +1683,8 @@ impl Sandbox {
                         continue;
                     }
                     let (shown, before) = (self.world.ships[i].is_alive(), self.world.ships[i].pos);
-                    self.world
-                        .place_remote(i, &remote_state(&pos), age, pos.c2s_latency as u32);
+                    let st = remote_state(&pos);
+                    self.world.place_remote(i, &st, age, pos.c2s_latency as u32);
                     let ship = &self.world.ships[i];
                     // Just shown, or jumped there: drawn as the report has it, not
                     // eased round or sprung from before.
@@ -1680,11 +1692,12 @@ impl Sandbox {
                         self.drawn.insert(ship.id, DrawnShip::new(ship.rotation));
                     }
                     if let Some(w) = pos.weapon.and_then(remote_weapon) {
-                        self.world.fire_remote(i, w, &mut sim_events);
+                        let age = shot_age(self.world.tick, &pos, self.sync_rtt_ticks());
+                        self.world.fire_remote(i, &st, age, w, &mut sim_events);
                     }
                 }
                 // A shot in a report that was out of order: fired from where that
-                // report says, the ship left where it is.
+                // report says, as every shot is, the ship left where it is.
                 SessionEvent::PlayerShot(pid, pos) => {
                     let Some(i) = self
                         .world
@@ -1699,16 +1712,9 @@ impl Sandbox {
                     let Some(w) = pos.weapon.and_then(remote_weapon) else {
                         continue;
                     };
-                    let rtt = self.net.as_ref().map_or(0, |n| n.session.rtt_ms());
-                    let age = remote_age(self.world.tick, &pos, rtt);
-                    self.world.fire_remote_from(
-                        i,
-                        &remote_state(&pos),
-                        age,
-                        pos.c2s_latency as u32,
-                        w,
-                        &mut sim_events,
-                    );
+                    let age = shot_age(self.world.tick, &pos, self.sync_rtt_ticks());
+                    self.world
+                        .fire_remote(i, &remote_state(&pos), age, w, &mut sim_events);
                 }
                 SessionEvent::Kill {
                     killer,
