@@ -70,8 +70,9 @@ middle one a game pixel is not a whole number of screen pixels wide, and copying
 nearest screen pixel would make some one pixel wide and the next two, so lines and text would
 look ragged. Instead each game pixel is given exactly its share of the screen, and a screen
 pixel that a game pixel's edge passes through takes the mix of the two: edges are a little
-soft, but every line is as wide as every other. `OSS_GFX_FILTER=nearest` in the environment
-draws middle scales the old way, for comparison.
+soft, but every line is as wide as every other. `[video] middle_scales = nearest` (or
+`--middle-scales nearest` for one run) draws middle scales the old way instead; `sharp` is the
+default. `OSS_GFX_FILTER=nearest` in the environment does the same whatever the file says.
 
 `[accessibility] palette` picks a colour-blind or high-contrast palette; `ui_scale` draws the
 interface larger than the world, in quarters from 0 to 4, so the chat, stat box and menus can

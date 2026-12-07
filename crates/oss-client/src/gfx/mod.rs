@@ -71,6 +71,12 @@ struct GpuTexture {
     bind_group: wgpu::BindGroup,
     width: u32,
     height: u32,
+    /// Holds a texel neither wholly clear nor wholly opaque, which the one
+    /// filtered read cannot mix (see `fs_sharp_one`): such a texture's middle
+    /// quads take the four-read shader on every adapter. Set from what was
+    /// uploaded; once a part-update brings one, kept until a whole upload says
+    /// otherwise.
+    partly_clear: bool,
 }
 
 /// One slot in [`Slots`]. A freed slot keeps its generation and is handed out again.
@@ -135,6 +141,14 @@ impl<T> Slots<T> {
             .and_then(|s| s.value.as_ref())
     }
 
+    /// [`Slots::get`], to change.
+    fn get_mut(&mut self, id: TextureId) -> Option<&mut T> {
+        self.slots
+            .get_mut(id.slot as usize)
+            .filter(|s| s.generation == id.generation)
+            .and_then(|s| s.value.as_mut())
+    }
+
     /// Replaces what `id` refers to, keeping the handle valid. Does nothing to a
     /// stale handle.
     fn replace(&mut self, id: TextureId, value: T) -> bool {
@@ -193,6 +207,67 @@ fn between_texels(len: f32, texels: u32) -> bool {
     }
     let k = len.abs() / texels as f32;
     k > 1.0 && k.is_finite() && k.fract() != 0.0
+}
+
+/// Whether a texel is wholly clear but holds a colour.
+fn stray(px: &[u8; 4]) -> bool {
+    px[3] == 0 && px[..3] != [0, 0, 0]
+}
+
+/// Whether a texel is neither wholly clear nor wholly opaque.
+fn partly_clear(px: &[u8; 4]) -> bool {
+    px[3] != 0 && px[3] != 255
+}
+
+/// What an upload holds that the middle-scale reads care about: a clear
+/// texel with a colour, and a texel only partly clear. One pass.
+fn survey(rgba: &[u8]) -> (bool, bool) {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .fold((false, false), |(s, p), px| {
+            (s || stray(px), p || partly_clear(px))
+        })
+}
+
+/// `rgba` with every wholly clear texel black, borrowed when it already is.
+///
+/// A clear texel's colour is never seen through a direct read: it is
+/// discarded. The filtered read at a middle scale weighs it in, though, and
+/// what that read relies on to leave no dark fringe is that a clear texel adds
+/// nothing but clearness, which it does when it is black. Art keyed on black
+/// is already so; an image with its own transparency may not be.
+fn clear_is_black(rgba: &[u8], strays: bool) -> std::borrow::Cow<'_, [u8]> {
+    if !strays {
+        return std::borrow::Cow::Borrowed(rgba);
+    }
+    let mut out = rgba.to_vec();
+    for px in out.as_chunks_mut::<4>().0 {
+        if px[3] == 0 {
+            *px = [0; 4];
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Which of the two middle-scale shaders, which draw the same picture (to
+/// within one step of eight-bit colour) by different reads: `fs_sharp_one`,
+/// one filtered read a pixel, on a graphics card; `fs_sharp`, a direct read
+/// inside a texel and four at an edge, on a software adapter (`cpu`).
+///
+/// A card filters a read in its texture unit at the speed it reads one, so
+/// one read is the least it can be asked for. A software adapter filters in
+/// code: measured on WARP, Windows' own, at 1.5 over a recorded game, one
+/// filtered read a pixel took the card time from about 15 ms a frame to
+/// about 78, and four direct reads at the edges to 26-31. `OSS_GFX_SHARP=four` or `one` picks
+/// either on any machine, so the two can be compared on it.
+fn sharp_fs(cpu: bool) -> &'static str {
+    match std::env::var("OSS_GFX_SHARP").as_deref() {
+        Ok("four") => "fs_sharp",
+        Ok("one") => "fs_sharp_one",
+        _ if cpu => "fs_sharp",
+        _ => "fs_sharp_one",
+    }
 }
 
 /// `OSS_GFX_FILTER=nearest`: draw every quad with the nearest read, as before
@@ -332,15 +407,23 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     sprite_pipeline: wgpu::RenderPipeline,
-    /// What draws the quads [`between_texels`] picks out.
+    /// What draws the quads [`between_texels`] picks out: the shader
+    /// `sharp_fs` gives this adapter.
     sharp_pipeline: wgpu::RenderPipeline,
+    /// `fs_sharp`, for those quads of a texture with a partly clear texel,
+    /// on every adapter (see `GpuTexture::partly_clear`).
+    four_pipeline: wgpu::RenderPipeline,
+    /// The shader `sharp_pipeline` runs, for the bench to say.
+    sharp_fs: &'static str,
     star_pipeline: wgpu::RenderPipeline,
-    /// Set by `OSS_GFX_FILTER=nearest`: see [`nearest_only`].
+    /// Middle scales drawn nearest: by the settings ([`Renderer::set_middle_scales`]) or `OSS_GFX_FILTER=nearest`.
     nearest_only: bool,
     globals_buf: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// Linear, for `fs_sharp_one`.
+    linear: wgpu::Sampler,
     textures: Slots<GpuTexture>,
     vbuf: wgpu::Buffer,
     /// How many sprites `vbuf` holds.
@@ -609,7 +692,15 @@ impl Renderer {
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&device, &config);
-        Ok(Self::build(device, queue, config, Some(surface), None))
+        let sharp = sharp_fs(adapter.get_info().device_type == wgpu::DeviceType::Cpu);
+        Ok(Self::build(
+            device,
+            queue,
+            config,
+            Some(surface),
+            None,
+            sharp,
+        ))
     }
 
     /// A renderer with no window: it draws into a texture of its own, `width` by
@@ -621,6 +712,16 @@ impl Renderer {
     /// for a window, minus the swapchain; [`Renderer::finish`] then waits for the
     /// GPU, which a presenting surface would otherwise have paced.
     pub fn offscreen(width: u32, height: u32) -> Result<Self, String> {
+        Self::offscreen_with(width, height, None)
+    }
+
+    /// [`Renderer::offscreen`], drawing middle scales with the shader named,
+    /// or the one this adapter would be given when `None`.
+    fn offscreen_with(
+        width: u32,
+        height: u32,
+        sharp: Option<&'static str>,
+    ) -> Result<Self, String> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -665,7 +766,16 @@ impl Renderer {
             usage: config.usage,
             view_formats: &[],
         });
-        Ok(Self::build(device, queue, config, None, Some(target)))
+        let sharp = sharp
+            .unwrap_or_else(|| sharp_fs(adapter.get_info().device_type == wgpu::DeviceType::Cpu));
+        Ok(Self::build(
+            device,
+            queue,
+            config,
+            None,
+            Some(target),
+            sharp,
+        ))
     }
 
     fn device(
@@ -689,6 +799,7 @@ impl Renderer {
         config: wgpu::SurfaceConfiguration,
         surface: Option<wgpu::Surface<'static>>,
         offscreen: Option<wgpu::Texture>,
+        sharp: &'static str,
     ) -> Self {
         let format = config.format;
         let present_mode = config.present_mode;
@@ -729,6 +840,12 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -749,6 +866,12 @@ impl Renderer {
             label: Some("nearest"),
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let linear = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("linear"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
 
@@ -793,31 +916,35 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        let sharp_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sprite, middle scale"),
-            layout: Some(&sprite_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_sharp"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Sprite>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &sprite_attrs,
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_sharp"),
-                compilation_options: Default::default(),
-                targets: &target,
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let middle_pipeline = |entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&sprite_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_sharp"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Sprite>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &sprite_attrs,
+                    })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &target,
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let sharp_pipeline = middle_pipeline(sharp);
+        let four_pipeline = middle_pipeline("fs_sharp");
         let star_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("stars"),
             layout: Some(&star_layout),
@@ -858,12 +985,15 @@ impl Renderer {
             config,
             sprite_pipeline,
             sharp_pipeline,
+            four_pipeline,
+            sharp_fs: sharp,
             star_pipeline,
             nearest_only: nearest_only(),
             globals_buf,
             globals_bg,
             texture_layout,
             sampler,
+            linear,
             textures: Slots::default(),
             vbuf,
             vbuf_capacity,
@@ -906,6 +1036,23 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         surface.configure(&self.device, &self.config);
+    }
+
+    /// How the middle scales draw, from the settings (see
+    /// [`crate::config::MiddleScales`]). `OSS_GFX_FILTER=nearest` in the
+    /// environment still makes it nearest whatever the settings say.
+    pub fn set_middle_scales(&mut self, look: crate::config::MiddleScales) {
+        self.nearest_only = look == crate::config::MiddleScales::Nearest || nearest_only();
+    }
+
+    /// How middle scales are being drawn, in words, for a log line:
+    /// `nearest`, or `sharp` and the shader that does it.
+    pub fn middle_scales_said(&self) -> String {
+        if self.nearest_only {
+            "nearest".into()
+        } else {
+            format!("sharp, by {}", self.sharp_fs)
+        }
     }
 
     /// Uploads an RGBA8 texture and returns its handle.
@@ -967,6 +1114,10 @@ impl Renderer {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.linear),
+                },
             ],
         });
         GpuTexture {
@@ -974,6 +1125,7 @@ impl Renderer {
             bind_group,
             width,
             height,
+            partly_clear: false,
         }
     }
 
@@ -986,6 +1138,8 @@ impl Renderer {
             log::warn!("texture update with wrong size ignored");
             return;
         }
+        let (strays, partly) = survey(rgba);
+        let rgba = clear_is_black(rgba, strays);
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &t.texture,
@@ -993,7 +1147,7 @@ impl Renderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            rgba,
+            &rgba,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(t.width * 4),
@@ -1006,6 +1160,9 @@ impl Renderer {
             },
         );
         self.uploaded += rgba.len() as u64;
+        if let Some(t) = self.textures.get_mut(id) {
+            t.partly_clear = partly;
+        }
     }
 
     /// Replaces one rectangle of a texture, `rect` as (x, y, w, h) in texels,
@@ -1032,6 +1189,25 @@ impl Renderer {
             log::warn!("texture rectangle update out of bounds ignored");
             return;
         }
+        // The rectangle's rows; sent from where they are unless a clear
+        // texel in them holds a colour (see `clear_is_black`), when the
+        // rectangle alone is copied out and put right.
+        let rows = (y..y + h).map(|row| {
+            let at = ((row * width + x) * 4) as usize;
+            &rgba[at..at + (w * 4) as usize]
+        });
+        let (strays, partly) = rows.clone().fold((false, false), |(s, p), line| {
+            let (ls, lp) = survey(line);
+            (s || ls, p || lp)
+        });
+        let fixed: Option<Vec<u8>> = strays.then(|| {
+            rows.flat_map(|line| clear_is_black(line, true).into_owned())
+                .collect()
+        });
+        let (data, offset, stride) = match &fixed {
+            Some(packed) => (packed.as_slice(), 0, w * 4),
+            None => (rgba, u64::from(y * width + x) * 4, width * 4),
+        };
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &t.texture,
@@ -1039,10 +1215,10 @@ impl Renderer {
                 origin: wgpu::Origin3d { x, y, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
-            rgba,
+            data,
             wgpu::TexelCopyBufferLayout {
-                offset: u64::from(y * width + x) * 4,
-                bytes_per_row: Some(width * 4),
+                offset,
+                bytes_per_row: Some(stride),
                 rows_per_image: None,
             },
             wgpu::Extent3d {
@@ -1052,6 +1228,9 @@ impl Renderer {
             },
         );
         self.uploaded += u64::from(w * h * 4);
+        if partly && let Some(t) = self.textures.get_mut(id) {
+            t.partly_clear = true;
+        }
     }
 
     /// Queues a quad at physical-pixel rectangle (x, y, w, h) showing `region` of
@@ -1226,15 +1405,21 @@ impl Renderer {
             }
             if !self.batches.is_empty() {
                 let stride = std::mem::size_of::<Sprite>() as u64;
-                let mut sharp = None;
+                // 0 nearest, 1 the adapter's middle-scale shader, 2 four reads.
+                let mut set = None;
                 for b in &self.batches {
                     if let Some(t) = self.gpu(b.texture) {
-                        if sharp != Some(b.sharp) {
-                            sharp = Some(b.sharp);
-                            pass.set_pipeline(if b.sharp {
-                                &self.sharp_pipeline
-                            } else {
-                                &self.sprite_pipeline
+                        let which = match (b.sharp, t.partly_clear) {
+                            (false, _) => 0,
+                            (true, false) => 1,
+                            (true, true) => 2,
+                        };
+                        if set != Some(which) {
+                            set = Some(which);
+                            pass.set_pipeline(match which {
+                                0 => &self.sprite_pipeline,
+                                1 => &self.sharp_pipeline,
+                                _ => &self.four_pipeline,
                             });
                         }
                         pass.set_bind_group(1, &t.bind_group, &[]);

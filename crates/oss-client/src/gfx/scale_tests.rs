@@ -31,12 +31,21 @@ impl std::ops::DerefMut for Turn {
     }
 }
 
+/// The two middle-scale shaders: each test of a middle scale holds for both,
+/// whichever this machine's adapter would be given.
+const SHARP: [&str; 2] = ["fs_sharp", "fs_sharp_one"];
+
 /// An offscreen renderer `w` by `h`, or `None`, said aloud, where there is no
 /// adapter to make one with.
 fn renderer(w: u32, h: u32) -> Option<Turn> {
+    renderer_with(w, h, None)
+}
+
+/// [`renderer`], drawing middle scales with the shader named.
+fn renderer_with(w: u32, h: u32, sharp: Option<&'static str>) -> Option<Turn> {
     // A test that failed while it held the turn leaves nothing to put right.
     let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    match Renderer::offscreen(w, h) {
+    match Renderer::offscreen_with(w, h, sharp) {
         Ok(r) => Some(Turn { r, _turn: turn }),
         Err(e) => {
             eprintln!("skipped: no GPU adapter here ({e})");
@@ -130,11 +139,11 @@ fn coverage(rgba: &[u8], w: u32, n: u32, k: f32) -> Vec<f32> {
 }
 
 /// Draws [`stripes`] at `k` screen pixels to the texel, in a picture at a
-/// middle scale or not, and measures it.
-fn stripe_coverage(k: f32, middle: bool) -> Option<Vec<f32>> {
+/// middle scale or not, with the middle-scale shader named, and measures it.
+fn stripe_coverage(k: f32, middle: bool, sharp: &'static str) -> Option<Vec<f32>> {
     let n = 48;
     let w = (n as f32 * k).ceil() as u32 + 4;
-    let mut r = renderer(w, 4)?;
+    let mut r = renderer_with(w, 4, Some(sharp))?;
     let t = r.create_texture(n, 1, &stripes(n));
     let region = Region {
         x: 0,
@@ -156,18 +165,23 @@ fn stripe_coverage(k: f32, middle: bool) -> Option<Vec<f32>> {
 /// rounding of eight-bit colour. Run with `--nocapture` to see the numbers.
 #[test]
 fn every_texel_gets_the_same_share_of_the_screen_at_a_middle_scale() {
-    for k in [1.25_f32, 1.5, 1.75, 2.5] {
-        let Some(cov) = stripe_coverage(k, true) else {
-            return;
-        };
-        let shown: Vec<String> = cov.iter().map(|c| format!("{c:.2}")).collect();
-        eprintln!("scale {k}: screen pixels per texel {}", shown.join(" "));
-        for (i, c) in cov.iter().enumerate() {
-            assert!(
-                (c - k).abs() < 0.02,
-                "scale {k}: white texel {} came out {c} pixels wide",
-                i * 3
+    for sharp in SHARP {
+        for k in [1.25_f32, 1.5, 1.75, 2.5] {
+            let Some(cov) = stripe_coverage(k, true, sharp) else {
+                return;
+            };
+            let shown: Vec<String> = cov.iter().map(|c| format!("{c:.2}")).collect();
+            eprintln!(
+                "{sharp}, scale {k}: screen pixels per texel {}",
+                shown.join(" ")
             );
+            for (i, c) in cov.iter().enumerate() {
+                assert!(
+                    (c - k).abs() < 0.02,
+                    "{sharp}, scale {k}: white texel {} came out {c} pixels wide",
+                    i * 3
+                );
+            }
         }
     }
 }
@@ -178,12 +192,14 @@ fn every_texel_gets_the_same_share_of_the_screen_at_a_middle_scale() {
 /// 1, 2 ... pixels wide at 1.5.
 #[test]
 fn a_whole_scale_picture_never_blends_a_stretched_quad() {
-    let Some(cov) = stripe_coverage(1.5, false) else {
-        return;
-    };
-    for (i, c) in cov.iter().enumerate() {
-        let want = if i % 2 == 0 { 1.0 } else { 2.0 };
-        assert_eq!(*c, want, "white texel {} came out {c} pixels wide", i * 3);
+    for sharp in SHARP {
+        let Some(cov) = stripe_coverage(1.5, false, sharp) else {
+            return;
+        };
+        for (i, c) in cov.iter().enumerate() {
+            let want = if i % 2 == 0 { 1.0 } else { 2.0 };
+            assert_eq!(*c, want, "white texel {} came out {c} pixels wide", i * 3);
+        }
     }
 }
 
@@ -276,15 +292,24 @@ fn a_whole_scale_draws_every_texel_exactly_as_the_nearest_read() {
 
 /// A sprite's clear texels add no colour where they meet its opaque ones, so
 /// a white sprite on white stays white all the way to its edges: a clear
-/// texel's black does not seep in as a dark fringe.
+/// texel's colour does not seep in as a fringe. Clear black, as keyed art has
+/// it, and clear blue, as an image with its own transparency may.
 #[test]
-fn a_clear_texel_leaves_no_dark_fringe_at_a_middle_scale() {
-    // White, clear black, white, clear black ... one row.
+fn a_clear_texel_leaves_no_fringe_at_a_middle_scale() {
+    for sharp in SHARP {
+        for clear in [[0; 4], [0, 0, 255, 0]] {
+            no_fringe(sharp, clear);
+        }
+    }
+}
+
+fn no_fringe(sharp: &'static str, clear: [u8; 4]) {
+    // White, clear, white, clear ... one row.
     let n = 8;
     let tex: Vec<u8> = (0..n)
-        .flat_map(|i| if i % 2 == 0 { [255; 4] } else { [0; 4] })
+        .flat_map(|i| if i % 2 == 0 { [255; 4] } else { clear })
         .collect();
-    let Some(mut r) = renderer(16, 4) else {
+    let Some(mut r) = renderer_with(16, 4, Some(sharp)) else {
         return;
     };
     let t = r.create_texture(n, 1, &tex);
@@ -307,7 +332,47 @@ fn a_clear_texel_leaves_no_dark_fringe_at_a_middle_scale() {
     let got = frame(&mut r);
     for x in 0..12 {
         let i = x * 4;
-        assert_eq!(got[i..i + 3], [255, 255, 255], "pixel {x} darkened");
+        assert_eq!(
+            got[i..i + 3],
+            [255, 255, 255],
+            "{sharp}, clear {clear:?}: pixel {x} tinted"
+        );
+    }
+}
+
+/// A texel only partly clear keeps its own colour and clearness at a middle
+/// scale, inside and at its edges: grey at half opacity over black is the
+/// same picture drawn sharp as drawn nearest, since every texel is alike.
+#[test]
+fn a_partly_clear_texel_keeps_its_colour_at_a_middle_scale() {
+    let tex = [128u8; 4 * 8 * 4];
+    let region = Region {
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 4,
+    };
+    let mut want = None;
+    for (middle, sharp) in [(false, SHARP[0]), (true, SHARP[0]), (true, SHARP[1])] {
+        let Some(mut r) = renderer_with(16, 8, Some(sharp)) else {
+            return;
+        };
+        let t = r.create_texture(8, 4, &tex);
+        r.quad(t, region, 1.0, 1.0, 12.0, 6.0, [1.0; 4], middle);
+        let got = frame(&mut r);
+        match &want {
+            None => want = Some(got),
+            Some(w) => {
+                for (i, (g, w)) in got.chunks(4).zip(w.chunks(4)).enumerate() {
+                    let off = (0..3).map(|c| g[c].abs_diff(w[c])).max().unwrap_or(0);
+                    assert!(
+                        off <= 1,
+                        "{sharp}: pixel {} is {g:?}, drawn nearest {w:?}",
+                        i
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -315,6 +380,12 @@ fn a_clear_texel_leaves_no_dark_fringe_at_a_middle_scale() {
 /// it in the atlas, which belong to another sprite, never show at its edges.
 #[test]
 fn a_middle_scale_never_reads_outside_the_quads_region() {
+    for sharp in SHARP {
+        inside_the_region(sharp);
+    }
+}
+
+fn inside_the_region(sharp: &'static str) {
     // A 4x4 white region in the middle of a red 8x8 sheet.
     let tex: Vec<u8> = (0..64)
         .flat_map(|i| {
@@ -326,7 +397,7 @@ fn a_middle_scale_never_reads_outside_the_quads_region() {
             }
         })
         .collect();
-    let Some(mut r) = renderer(12, 12) else {
+    let Some(mut r) = renderer_with(12, 12, Some(sharp)) else {
         return;
     };
     let t = r.create_texture(8, 8, &tex);
@@ -340,8 +411,34 @@ fn a_middle_scale_never_reads_outside_the_quads_region() {
     r.quad(t, region, 0.5, 0.5, 6.0, 6.0, [1.0; 4], true);
     let got = frame(&mut r);
     for px in got.chunks(4) {
-        assert_eq!(px[1], px[0], "red from outside the region showed: {px:?}");
+        assert_eq!(
+            px[1], px[0],
+            "{sharp}: red from outside the region showed: {px:?}"
+        );
     }
+}
+
+/// `middle_scales = nearest` in the settings draws a middle scale the old
+/// way: no quad takes a middle-scale shader, and `sharp` puts it back.
+#[test]
+fn the_nearest_setting_turns_the_middle_scale_shader_off() {
+    let Some(mut r) = renderer(32, 4) else {
+        return;
+    };
+    let t = r.create_texture(16, 1, &stripes(16));
+    let region = Region {
+        x: 0,
+        y: 0,
+        w: 16,
+        h: 1,
+    };
+    r.set_middle_scales(crate::config::MiddleScales::Nearest);
+    r.quad(t, region, 0.0, 0.0, 24.0, 4.0, [1.0; 4], true);
+    assert!(r.batches.iter().all(|b| !b.sharp), "nearest");
+    r.clear_queue();
+    r.set_middle_scales(crate::config::MiddleScales::Sharp);
+    r.quad(t, region, 0.0, 0.0, 24.0, 4.0, [1.0; 4], true);
+    assert!(r.batches.iter().all(|b| b.sharp), "sharp");
 }
 
 /// The selector, without a card: which quads take the middle-scale shader.

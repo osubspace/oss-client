@@ -72,6 +72,9 @@ Options:
   --lvz <file.lvz>          Show an LVZ file, offline or in a zone (repeatable)
   --scale <n>               Pixel scale, 1 to 8 in quarters: 1, 1.25, 1.5 ...
                             (default: from the display's scaling)
+  --middle-scales <look>    At a middle scale (1.25, 1.5 ...): sharp, every game
+                            pixel the same width with its edges blended
+                            (default), or nearest, as before
   --vsync                   Cap frame rate to the display refresh
   --fullscreen              Borderless fullscreen
   --mute                    No sound
@@ -218,6 +221,7 @@ pub(crate) fn parse_args(
     let mut sandbox = false;
     let mut scale = None;
     let mut vsync = false;
+    let mut middle_scales = None;
     let mut fullscreen = false;
     let mut screenshot = None;
     let mut screenshot_at = 2.0f32;
@@ -311,6 +315,12 @@ pub(crate) fn parse_args(
                 )
             }
             "--vsync" => vsync = true,
+            "--middle-scales" => {
+                middle_scales = Some(
+                    config::MiddleScales::from_name(&value("--middle-scales")?)
+                        .ok_or("--middle-scales must be sharp or nearest")?,
+                )
+            }
             "--fullscreen" => fullscreen = true,
             "--screenshot" => screenshot = Some(PathBuf::from(value("--screenshot")?)),
             "--screenshot-at" => {
@@ -505,6 +515,7 @@ pub(crate) fn parse_args(
             assets_dir,
             continuum_dir,
             scale,
+            middle_scales,
             vsync,
             fullscreen,
             screenshot,
@@ -593,6 +604,7 @@ pub(crate) fn parse_args(
         assets_dir,
         continuum_dir,
         scale,
+        middle_scales,
         vsync,
         fullscreen,
         screenshot,
@@ -695,6 +707,7 @@ fn finish_options(opts: &mut app::Options, cfg: config::Config) -> Result<(), St
     // the command line over these values for this run only.
     opts.saved = cfg.clone();
     opts.scale = opts.scale.or(cfg.scale);
+    opts.middle_scales = opts.middle_scales.or(Some(cfg.middle_scales));
     opts.vsync |= cfg.vsync;
     opts.fullscreen |= cfg.fullscreen;
     opts.mute |= cfg.mute;
@@ -1030,6 +1043,30 @@ mod tests {
         assert!(parse("--hold 3:ArrowUp").is_err(), "no duration");
         assert!(parse("--hold 3:ArrowUp:0").is_err(), "a hold of nothing");
         assert!(parse("--hold 3:Nonesuch:1").is_err(), "no such key");
+    }
+
+    /// The middle-scale look: the flag wins for the run, the settings file's
+    /// word stands without it, and sharp is what neither saying gives.
+    #[test]
+    fn middle_scales_come_from_the_flag_then_the_file() {
+        use config::MiddleScales::{Nearest, Sharp};
+        let mut o = parse("--sandbox --middle-scales nearest").unwrap().unwrap();
+        finish_options(&mut o, config::Config::default()).unwrap();
+        assert_eq!(o.middle_scales, Some(Nearest), "the flag");
+        let file = config::Config {
+            middle_scales: Nearest,
+            ..Default::default()
+        };
+        let mut o = parse("--sandbox").unwrap().unwrap();
+        finish_options(&mut o, file.clone()).unwrap();
+        assert_eq!(o.middle_scales, Some(Nearest), "the file");
+        let mut o = parse("--sandbox --middle-scales sharp").unwrap().unwrap();
+        finish_options(&mut o, file).unwrap();
+        assert_eq!(o.middle_scales, Some(Sharp), "the flag over the file");
+        let mut o = parse("--sandbox").unwrap().unwrap();
+        finish_options(&mut o, config::Config::default()).unwrap();
+        assert_eq!(o.middle_scales, Some(Sharp), "neither");
+        assert!(parse("--sandbox --middle-scales blurry").is_err());
     }
 
     #[test]

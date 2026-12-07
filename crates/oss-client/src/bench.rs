@@ -79,6 +79,7 @@ pub(crate) fn run(
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let mut r = Renderer::offscreen(w, h)?;
+    r.set_middle_scales(options.middle_scales.unwrap_or_default());
     let step = Duration::from_secs_f64(1.0 / f64::from(bench.fps.max(1)));
     let base = Instant::now();
     let mut virt = Duration::ZERO;
@@ -122,7 +123,8 @@ pub(crate) fn run(
     };
     let entered = virt;
     log::info!(
-        "bench: {w}x{h} at scale {scale}, {} frames a second of game time, arena entered {:.2}s in",
+        "bench: {w}x{h} at scale {scale}, middle scales {}, {} frames a second of game time, arena entered {:.2}s in",
+        r.middle_scales_said(),
         bench.fps,
         entered.as_secs_f32()
     );
