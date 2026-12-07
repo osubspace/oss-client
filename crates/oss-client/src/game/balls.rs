@@ -353,22 +353,35 @@ impl Balls {
         out
     }
 
-    /// Ctrl/Tab while carrying: fires the ball unless `AllowGuns`/`AllowBombs` lets
-    /// that key fire weapons instead. Returns the shot, and the key should then not
-    /// fire a weapon.
+    /// The keys while carrying: returns the ball's shot, if they fire it.
+    ///
+    /// - The warp key (Insert) always passes it, whatever the settings, and the
+    ///   ship does not warp: Continuum's own tip is "use insert to pass the ball".
+    /// - The gun key (Ctrl) fires it unless `Soccer:AllowGuns` is on, when the
+    ///   guns fire and the ball is kept.
+    /// - The bomb and mine keys (Tab, Shift+Tab) fire it unless
+    ///   `Soccer:AllowBombs` is on, when the bomb or mine goes and the ball is
+    ///   kept.
+    ///
+    /// This is nullspace's `Soccer::FireBall` (MIT), and ASSS's documentation of
+    /// the two settings: "Whether the ball carrier can fire his guns" and "...his
+    /// bombs". The original's standard settings have both on, so in most zones
+    /// Ctrl and Tab fire weapons and only Insert passes. `bomb` is the bomb or the
+    /// mine key.
     pub fn fire(
         &mut self,
         me: &BallPlayer,
         rules: &BallRules,
         gun: bool,
         bomb: bool,
+        warp: bool,
         now: u32,
     ) -> Option<BallAction> {
         let id = self.carrying?;
         let id = id.0;
         let by_gun = gun && !rules.allow_guns;
         let by_bomb = bomb && !rules.allow_bombs;
-        if !(by_gun || by_bomb) {
+        if !(warp || by_gun || by_bomb) {
             return None;
         }
         self.carrying = None;
@@ -629,6 +642,63 @@ mod tests {
         assert_eq!(drawn(&balls, 0.3), 3200.0);
     }
 
+    /// Each key while carrying, under each combination of `Soccer:AllowGuns` and
+    /// `Soccer:AllowBombs`: Insert always passes; Ctrl and Tab pass only where
+    /// their weapon is not allowed, and otherwise fire it and keep the ball.
+    #[test]
+    fn which_key_shoots_the_ball_under_each_setting() {
+        let at = me(500, 500);
+        // (allow guns, allow bombs) -> does (Ctrl, Tab, Insert) shoot the ball?
+        let table = [
+            ((false, false), [true, true, true]),
+            ((true, false), [false, true, true]),
+            ((false, true), [true, false, true]),
+            ((true, true), [false, false, true]),
+        ];
+        for ((allow_guns, allow_bombs), want) in table {
+            let r = BallRules {
+                allow_guns,
+                allow_bombs,
+                ..rules()
+            };
+            let keys = [
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+            ];
+            for ((gun, bomb, warp), shoots) in keys.into_iter().zip(want) {
+                let mut balls = Balls::default();
+                // Out in the arena first, then reported carried by us.
+                balls.report(
+                    &report(2, 505, 505, 0, -1, 900),
+                    900,
+                    &at,
+                    &r,
+                    |_| None,
+                    &OPEN,
+                );
+                balls.report(
+                    &report(2, 0, 0, 0, 1, 0),
+                    1000,
+                    &at,
+                    &r,
+                    |_| Some((0, 0)),
+                    &OPEN,
+                );
+                assert_eq!(balls.carrying(), Some(2));
+                let shot = balls.fire(&at, &r, gun, bomb, warp, 1010);
+                let what =
+                    format!("guns {allow_guns} bombs {allow_bombs} keys {gun}/{bomb}/{warp}");
+                assert_eq!(shot.is_some(), shoots, "{what}");
+                assert_eq!(
+                    balls.carrying().is_some(),
+                    !shoots,
+                    "{what}: kept unless shot"
+                );
+            }
+        }
+    }
+
     #[test]
     fn pickup_waits_for_pass_delay_and_carry_then_fire() {
         let mut balls = Balls::default();
@@ -665,8 +735,8 @@ mod tests {
         assert_eq!(shown.len(), 1);
         assert!((shown[0].1.0 - 510.0).abs() < 0.5);
         // Bombs are allowed to fire normally; guns fire the ball.
-        assert_eq!(balls.fire(&at, &r, false, true, 1080), None);
-        let shot = balls.fire(&at, &r, true, false, 1080).unwrap();
+        assert_eq!(balls.fire(&at, &r, false, true, false, 1080), None);
+        let shot = balls.fire(&at, &r, true, false, false, 1080).unwrap();
         assert!(matches!(
             shot,
             BallAction::Fire {
