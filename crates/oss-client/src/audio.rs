@@ -1,4 +1,5 @@
-//! Minimal sound mixer on cpal: one-shot effects plus a few looping channels.
+//! Minimal sound mixer on cpal: one-shot effects plus a few channels, each holding
+//! one sound that loops or plays once.
 //!
 //! Sounds are decoded once, mixed down to mono and resampled to the device rate at
 //! load time. The audio callback owns all voices and receives commands over a channel,
@@ -14,10 +15,20 @@ use oss_assets::{AssetDirs, Sound};
 
 /// Most simultaneous one-shot voices; the oldest is dropped beyond this.
 const MAX_VOICES: usize = 48;
-/// Looping channels (engine thrust, reverse thrust, music).
-pub const LOOP_CHANNELS: usize = 3;
-/// The looping channel the flag game's music plays on.
-pub const MUSIC_CHANNEL: usize = 2;
+/// Channels: one sound each, looping or played once, which a new one replaces.
+pub const LOOP_CHANNELS: usize = 6;
+/// The engine's idle hum.
+pub const HUM_CHANNEL: usize = 0;
+/// The engine under ordinary thrust (`rev`).
+pub const REV_CHANNEL: usize = 1;
+/// The engine under afterburner (`thrust`).
+pub const THRUST_CHANNEL: usize = 2;
+/// A rocket's burn (`rocket2`).
+pub const ROCKET_CHANNEL: usize = 3;
+/// The zone's music: the flag game's loop and the chat codes that play it.
+pub const MUSIC_CHANNEL: usize = 4;
+/// A chat message's sound: a new one cuts the last one off.
+pub const CHAT_CHANNEL: usize = 5;
 
 type Samples = Arc<[f32]>;
 
@@ -31,6 +42,7 @@ enum Command {
         channel: usize,
         samples: Option<Samples>,
         gain: f32,
+        looping: bool,
     },
     Volume(f32),
 }
@@ -47,6 +59,8 @@ struct LoopVoice {
     samples: Option<Samples>,
     pos: usize,
     gain: f32,
+    /// Plays over and over; otherwise once, and the channel then falls silent.
+    looping: bool,
 }
 
 struct Mixer {
@@ -76,17 +90,23 @@ impl Mixer {
                     channel,
                     samples,
                     gain,
+                    looping,
                 } => {
                     if let Some(l) = self.loops.get_mut(channel) {
                         let same = match (&l.samples, &samples) {
                             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                             _ => false,
                         };
-                        if !same {
-                            l.pos = 0;
+                        // The original's sound buffers: one already looping is left
+                        // to run, whether asked to loop again or to play once; any
+                        // other start begins the sound again.
+                        if same && l.looping {
+                            continue;
                         }
+                        l.pos = 0;
                         l.samples = samples;
                         l.gain = gain;
+                        l.looping = looping;
                     }
                 }
             }
@@ -113,7 +133,14 @@ impl Mixer {
                     let s = samples[lp.pos % samples.len()] * lp.gain;
                     l += s;
                     r += s;
-                    lp.pos = (lp.pos + 1) % samples.len();
+                    lp.pos += 1;
+                    if lp.pos >= samples.len() {
+                        if lp.looping {
+                            lp.pos = 0;
+                        } else {
+                            lp.samples = None;
+                        }
+                    }
                 }
             }
             // Soft clip so many overlapping sounds don't wrap or crackle.
@@ -231,13 +258,25 @@ impl Audio {
             .send(Command::Volume(volume.min(100) as f32 / 100.0));
     }
 
-    /// Sets (or clears, with `None`) a looping channel.
+    /// Sets (or clears, with `None`) a looping channel. A channel already looping
+    /// `name` runs on undisturbed.
     pub fn set_loop(&mut self, channel: usize, name: Option<&str>, gain: f32) {
+        self.set_channel(channel, name, gain, true);
+    }
+
+    /// Plays `name` once on `channel`, cutting off what it held, unless the channel
+    /// is already looping that very sound, which runs on.
+    pub fn play_on(&mut self, channel: usize, name: &str, gain: f32) {
+        self.set_channel(channel, Some(name), gain, false);
+    }
+
+    fn set_channel(&mut self, channel: usize, name: Option<&str>, gain: f32, looping: bool) {
         let samples = name.and_then(|n| self.samples(n));
         let _ = self.tx.send(Command::Loop {
             channel,
             samples,
             gain,
+            looping,
         });
     }
 }
@@ -340,26 +379,39 @@ mod tests {
             volume: 1.0,
         };
         let samples: Samples = vec![0.25; 8].into();
-        let set = |s: Option<&Samples>| {
+        let set = |s: Option<&Samples>, looping: bool| {
             tx.send(Command::Loop {
                 channel: 2,
                 samples: s.cloned(),
                 gain: 1.0,
+                looping,
             })
             .unwrap()
         };
-        set(Some(&samples));
+        set(Some(&samples), true);
         let mut out = [0.0f32; 6];
         m.fill(&mut out, 2);
         assert_eq!(m.loops[2].pos, 3);
         // The same sound again, as the engine loops are every frame: no rewind.
-        set(Some(&samples));
+        set(Some(&samples), true);
         m.drain();
         assert_eq!(m.loops[2].pos, 3);
+        // Asked to play once while it loops: it loops on, as the original's does.
+        set(Some(&samples), false);
+        m.drain();
+        assert!(m.loops[2].looping && m.loops[2].pos == 3);
         // Cleared and set in one go, as the flag game's music restarts.
-        set(None);
-        set(Some(&samples));
+        set(None, true);
+        set(Some(&samples), true);
         m.drain();
         assert_eq!(m.loops[2].pos, 0);
+        // Played once on a cleared channel, it runs to its end and the channel
+        // falls silent.
+        set(None, false);
+        set(Some(&samples), false);
+        let mut out = [0.0f32; 18];
+        m.fill(&mut out, 2);
+        assert!(m.loops[2].samples.is_none());
+        assert_eq!(out[16], 0.0);
     }
 }

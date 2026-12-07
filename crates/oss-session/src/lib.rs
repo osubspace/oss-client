@@ -599,6 +599,8 @@ pub enum SessionEvent {
     TurfFlags(Vec<i16>),
     /// Periodic flag reward: (freq, points per player) (S2C `0x23`).
     FlagReward(Vec<(i16, i16)>),
+    /// The speed game ended and its results came (S2C `0x24`).
+    SpeedGameOver,
     /// A ball's position, carrier or shooter (S2C `0x2E`).
     Ball(BallPosition),
     /// A team scored a goal (S2C `0x0B`).
@@ -1876,6 +1878,7 @@ impl Session {
                 prize: g.prize,
             }),
             S2CPacket::KeepAlive(_) => {}
+            S2CPacket::SpeedStats(_) => self.events.push_back(SessionEvent::SpeedGameOver),
             S2CPacket::ArenaList(list) => {
                 let arenas = list
                     .arenas
@@ -2783,9 +2786,15 @@ impl Session {
 
     /// Sends a chat message. `target` is the player id for private messages.
     pub fn send_chat(&mut self, kind: u8, target: i16, text: &str) {
+        self.send_chat_with_sound(kind, target, text, 0);
+    }
+
+    /// Sends a chat message that carries a sound for everyone who receives it (0
+    /// for none; see [`SessionEvent::Chat`]).
+    pub fn send_chat_with_sound(&mut self, kind: u8, target: i16, text: &str, sound: u8) {
         let body = ChatBody {
             kind,
-            sound: 0,
+            sound,
             pid: target,
             text: text.as_bytes().to_vec(),
         };
@@ -4227,6 +4236,25 @@ mod tests {
                 listed("empty", 0, false),
             ])]
         );
+    }
+
+    /// The speed game's results are the client's cue that the game is over: the
+    /// original rings the bell for them.
+    #[test]
+    fn the_speed_games_results_end_it() {
+        let stats = s2c::SpeedStats {
+            personal_best: 0,
+            rank: 3,
+            score: 120,
+            top_scores: [300, 200, 120, 0, 0],
+            top_pids: [4, 9, 7, -1, -1],
+        };
+        let mut data = Vec::new();
+        stats.encode(&mut data);
+        let mut s = Session::new(SessionConfig::default(), 0, 1);
+        s.handle_packet(0, &data);
+        let got: Vec<_> = s.events.into_iter().collect();
+        assert_eq!(got, vec![SessionEvent::SpeedGameOver]);
     }
 
     /// A redirect used to reach the game as "some other packet", which it

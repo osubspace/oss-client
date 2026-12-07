@@ -42,6 +42,7 @@ mod help;
 mod menu;
 mod music;
 mod safety;
+mod sounds;
 
 const TICK: Duration = Duration::from_millis(10);
 /// Most sim ticks run per frame before we give up catching up (e.g. after a stall).
@@ -201,6 +202,15 @@ pub struct Sandbox {
     /// What remains of the flag game's loop, in hundredths; zero or less is not
     /// playing (see `sandbox/music.rs`).
     victory_music_left: i32,
+    /// The music channel may be playing (so a stop is sent).
+    music_on: bool,
+    /// Your rocket's burn is looping (see `sandbox/sounds.rs`).
+    rocket_sound: bool,
+    /// `?alarm`: private messages sound the alarm.
+    alarm: bool,
+    /// Bricks the server has reported, by id, with the server tick each went
+    /// down: each sounds once.
+    seen_bricks: std::collections::HashMap<u16, u32>,
     /// The wait is over: the app takes you back to the front end.
     pub leave: bool,
     /// The player chose Options in the menu; the app opens the settings window.
@@ -342,7 +352,7 @@ const SOUNDS: &[&str] = &[
     "ebomb3", "ebomb4", "mine1", "mine2", "mine3", "mine4", "explode0", "explode1", "explode2",
     "ebombex", "bounce", "warp", "multion", "multioff", "thrust", "rev", "prize", "repel", "burst",
     "thor", "decoy", "rocket1", "stealth", "cloak", "xradar", "antiwarp", "off", "warppnt", "flag",
-    "goal", "victory", "victoryl",
+    "goal", "victory", "victoryl", "hum", "wall", "rocket2", "alarm", "throw", "ballbnc", "catch",
 ];
 
 /// Distance (pixels) at which positional sounds fade out completely.
@@ -588,6 +598,10 @@ impl Sandbox {
             leaving: false,
             safety_left: 0,
             victory_music_left: 0,
+            music_on: false,
+            rocket_sound: false,
+            alarm: false,
+            seen_bricks: Default::default(),
             leave: false,
             open_settings: false,
             screenshot_request: false,
@@ -1012,7 +1026,7 @@ impl Sandbox {
         self.effects.retain(|e| clock - e.start < e.kind.params().2);
         self.lvz.expire(clock);
         self.jitter_left = (self.jitter_left - dt.as_secs_f32()).max(0.0);
-        self.update_engine_sound();
+        self.update_engine_sound(input.action_held(Action::Afterburner));
     }
 
     /// Runs the ticks due, at most `max` of them; returns how many ran. The rest
@@ -1332,6 +1346,8 @@ impl Sandbox {
         // Continuum's % substitutions happen before the line is read as a prefix,
         // so ":%tickname:hi" works.
         let expanded = self.expand_macros(line);
+        // A `%n` in the line sends sound n with it, and is taken out.
+        let (expanded, sound) = sounds::take_sound(&expanded);
         let line = expanded.as_str();
         let Some(net) = self.net.as_ref() else {
             self.local_command(line);
@@ -1381,11 +1397,13 @@ impl Sandbox {
                 } else {
                     kind
                 };
-                self.password_changed |= send_chat_line(net, kind, target, &text);
+                self.password_changed |= send_chat_line(net, kind, target, &text, sound);
                 // Servers don't echo your own messages; commands get their reply.
                 // Your own line is shown as the type it was sent as, so it takes
-                // the same colours and the same name column as everyone else's.
+                // the same colours and the same name column as everyone else's,
+                // and sounds as theirs would.
                 if let Some(echo) = echo {
+                    self.chat_sound(kind, true, sound);
                     self.chat_message(kind, Some(me_name.clone()), echo);
                 }
             }
@@ -1770,11 +1788,17 @@ impl Sandbox {
                     }
                 }
                 SessionEvent::Chat {
-                    kind, name, text, ..
+                    kind,
+                    pid,
+                    name,
+                    text,
+                    sound,
                 } => {
                     if let Some(from) = chat::private_sender(kind, name.as_deref(), &text) {
                         self.chat.saw_private(&from);
                     }
+                    // The original sounds a message before it shows it.
+                    self.chat_sound(kind, pid as u16 == self.me_id, sound);
                     self.chat_message(kind, name, text);
                 }
                 SessionEvent::News(text) => {
@@ -1820,7 +1844,7 @@ impl Sandbox {
                 }
                 SessionEvent::FlagVictory { freq, points } => {
                     self.flags.victory();
-                    self.flag_game_won();
+                    self.game_won();
                     self.flag_deadline = None;
                     self.message(
                         format!("Team {freq} won the flag game: {points} points"),
@@ -1833,7 +1857,12 @@ impl Sandbox {
                     if let Some(&(_, points)) = rewards.iter().find(|r| r.0 == mine) {
                         self.message(format!("Flag reward: {points} points"), color::GREEN);
                     }
+                    // SubSpace 1.35 rings the bell for every reward, and leaves
+                    // the flag game's music playing.
+                    self.sound("victory", 1.0, None);
                 }
+                // The bell, and the flag game's music stops, as for a flag win.
+                SessionEvent::SpeedGameOver => self.game_won(),
                 SessionEvent::Ball(p) => {
                     log::debug!("ball report {p:?} at tick {}", self.world.tick);
                     let me = self.ball_player();
@@ -1905,9 +1934,11 @@ impl Sandbox {
                         format!("Team {freq} scored a goal: {points} points"),
                         color::GREEN,
                     );
-                    self.sound("goal", 1.0, None);
+                    // No sound here: SubSpace 1.35 plays `goal` only for chat sound
+                    // 104, which servers send with their goal message.
                 }
                 SessionEvent::Bricks(bricks) => {
+                    self.brick_sounds(&bricks);
                     if bricks.is_empty() {
                         self.world.clear_bricks();
                     }
@@ -2175,14 +2206,35 @@ impl Sandbox {
             return;
         }
         let now = net.now_ms();
+        let mut caught = false;
         for a in actions {
             match a {
-                BallAction::Pickup { id, time } => net.session.pickup_ball(id, time),
+                BallAction::Pickup { id, time } => {
+                    net.session.pickup_ball(id, time);
+                    caught = true;
+                }
                 BallAction::Fire { id, pos, vel } => net.session.shoot_ball(now, id, pos, vel),
                 BallAction::Goal { id, x, y } => net.session.goal(id, x, y),
             }
         }
         net.flush();
+        // SubSpace 1.35 sounds your touch on a ball as it asks for it.
+        if caught {
+            self.sound("catch", 1.0, None);
+        }
+    }
+
+    /// Sounds where balls were thrown and where they hit walls.
+    fn ball_sounds(&mut self) {
+        let throws = std::mem::take(&mut self.balls.throws);
+        let bounces = std::mem::take(&mut self.balls.bounces);
+        for (name, at) in throws
+            .into_iter()
+            .map(|p| ("throw", p))
+            .chain(bounces.into_iter().map(|p| ("ballbnc", p)))
+        {
+            self.sound(name, 1.0, Some(Pos::from_pixels(at.0, at.1)));
+        }
     }
 
     /// One tick of the balls: movement, pickups, goals, the carry timer.
@@ -2202,6 +2254,7 @@ impl Sandbox {
         let goal = |x: i32, y: i32| world.map.get(x, y) == oss_sim::tile::GOAL;
         let actions = balls.step(now, &me, ball_rules, &solid, &goal);
         self.send_ball_actions(actions);
+        self.ball_sounds();
     }
 
     /// A player's team (yours if unknown).
@@ -2375,7 +2428,7 @@ impl Sandbox {
         );
         self.arena_change = true;
         self.safety_left = 0;
-        self.stop_victory_music();
+        self.stop_all_loops();
         let new_id = if self.is_replay() {
             self.me_id
         } else {
@@ -2697,20 +2750,6 @@ impl Sandbox {
 
     // --- Sound and effects -------------------------------------------------------------------
 
-    fn update_engine_sound(&mut self) {
-        let ship = self.me();
-        let (fwd, rev) = match (ship.is_alive() && !self.spectating, ship.thrusting) {
-            (true, 1) => (Some("thrust"), None),
-            (true, -1) => (None, Some("rev")),
-            _ => (None, None),
-        };
-        let gain = if ship.afterburning { 0.55 } else { 0.4 };
-        if let Some(a) = self.audio.as_mut() {
-            a.set_loop(0, fwd, gain);
-            a.set_loop(1, rev, gain);
-        }
-    }
-
     fn handle_events(&mut self, events: &[Event]) {
         let me = self.me_id;
         // A bomb went off this tick and you took damage: a bomb hit you.
@@ -2760,7 +2799,10 @@ impl Sandbox {
                     self.sound("decoy", 0.9, ship_pos(&self.world, *ship))
                 }
                 Event::RocketStarted { ship } => {
-                    self.sound("rocket1", 0.9, ship_pos(&self.world, *ship))
+                    self.sound("rocket1", 0.9, ship_pos(&self.world, *ship));
+                    if *ship == me {
+                        self.start_rocket_sound();
+                    }
                 }
                 Event::Repelled { ship, pos } => {
                     let (x, y) = pos.to_f32();
@@ -2769,10 +2811,16 @@ impl Sandbox {
                 }
                 Event::BrickDropped { ship, x, y, .. } => {
                     self.map_revision += 1;
-                    if *ship == me
-                        && let Some(net) = self.net.as_mut()
-                    {
-                        net.session.send_brick(*x as i16, *y as i16);
+                    if *ship == me {
+                        match self.net.as_mut() {
+                            Some(net) => net.session.send_brick(*x as i16, *y as i16),
+                            // Offline there is no server to report the brick, and
+                            // it sounds as it goes down.
+                            None => {
+                                let at = Pos::from_pixels(*x * 16, *y * 16);
+                                self.sound("wall", 1.0, Some(at));
+                            }
+                        }
                     }
                 }
                 Event::PortalPlaced { ship, .. } if *ship == me => self.sound("warppnt", 0.9, None),
@@ -2782,6 +2830,8 @@ impl Sandbox {
                     if *ship == me {
                         let (x, y) = to.to_f32();
                         self.effect(EffectKind::Warp, x, y);
+                        // Warping ends a rocket's burn in the original.
+                        self.stop_rocket_sound();
                         self.sound("warp", 1.0, None);
                     }
                 }
@@ -3266,8 +3316,14 @@ fn detach_from(
 /// password at the zone ([`chat::changes_own_password`]). The game sets
 /// [`Sandbox::password_changed`] from the answer, and the app deletes the
 /// saved password for this name when it sees that.
-pub(crate) fn send_chat_line(net: &mut Online, kind: u8, target: i16, text: &str) -> bool {
-    net.session.send_chat(kind, target, text);
+pub(crate) fn send_chat_line(
+    net: &mut Online,
+    kind: u8,
+    target: i16,
+    text: &str,
+    sound: u8,
+) -> bool {
+    net.session.send_chat_with_sound(kind, target, text, sound);
     net.flush();
     chat::changes_own_password(kind, text)
 }

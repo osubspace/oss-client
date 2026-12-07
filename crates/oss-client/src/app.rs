@@ -4126,7 +4126,7 @@ mod saved_password_on_the_form {
             else {
                 panic!("{line:?} is a chat line");
             };
-            send_chat_line(&mut net, kind, target, &text)
+            send_chat_line(&mut net, kind, target, &text, 0)
         };
         let mut front_end = None;
 

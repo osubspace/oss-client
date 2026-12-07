@@ -166,6 +166,12 @@ pub struct Balls {
     /// The ball you carry and the tick its carry time runs out (if timed).
     carrying: Option<(u8, Option<u32>)>,
     last_pickup_request: u32,
+    /// Where balls hit a wall since these were last taken (pixels), for the
+    /// `ballbnc` sound.
+    pub bounces: Vec<(i32, i32)>,
+    /// Where balls were thrown since these were last taken (pixels), for the
+    /// `throw` sound.
+    pub throws: Vec<(i32, i32)>,
 }
 
 impl Balls {
@@ -191,6 +197,9 @@ impl Balls {
         }
         let time = p.time & 0x7FFF_FFFF;
         let owner = (p.pid >= 0).then_some(p.pid);
+        // SubSpace 1.35 sounds a throw when a report with a time and a speed comes
+        // for a ball whose last report had no time (carried, or new).
+        let was_timed = self.balls[id].as_ref().is_some_and(|b| b.timestamp != 0);
         let fresh = match &self.balls[id] {
             None => true,
             Some(b) => {
@@ -250,8 +259,16 @@ impl Balls {
             } else {
                 after(now, time).clamp(0, MAX_CATCH_UP)
             };
+            let mut hit = false;
             for _ in 0..catch_up {
-                step_ball(ball, rules.bounce, solid);
+                hit |= step_ball(ball, rules.bounce, solid);
+            }
+            // A bounce well in the past is not heard.
+            if hit && catch_up < 10 {
+                self.bounces.push(ball.pixels());
+            }
+            if !was_timed && time != 0 && ball_moving(p) {
+                self.throws.push((i32::from(p.x), i32::from(p.y)));
             }
             // Placed, not moved: drawn where the report puts it, not slid there.
             ball.prev = (ball.x, ball.y);
@@ -299,7 +316,9 @@ impl Balls {
         for ball in self.balls.iter_mut().flatten() {
             ball.prev = (ball.x, ball.y);
             if ball.state == BallState::World {
-                step_ball(ball, rules.bounce, solid);
+                if step_ball(ball, rules.bounce, solid) {
+                    self.bounces.push(ball.pixels());
+                }
                 // A goal by a ball you last carried.
                 if ball.carrier == Some(me.pid) {
                     let (tx, ty) = (
@@ -451,12 +470,18 @@ fn clear_line(
     })
 }
 
+/// Whether a report gives the ball a speed.
+fn ball_moving(p: &BallPosition) -> bool {
+    p.x_speed != 0 || p.y_speed != 0
+}
+
 /// One tick of a free ball: each axis moves, and reverses on a wall (or stops, when
-/// balls don't bounce); then friction.
-fn step_ball(b: &mut Ball, bounce: bool, solid: &impl Fn(i32, i32, u16) -> bool) {
+/// balls don't bounce); then friction. Says whether it hit a wall.
+fn step_ball(b: &mut Ball, bounce: bool, solid: &impl Fn(i32, i32, u16) -> bool) -> bool {
     if b.friction <= 0 {
-        return;
+        return false;
     }
+    let mut hit = false;
     for axis in 0..2 {
         let previous = (b.x, b.y);
         if axis == 0 {
@@ -466,6 +491,7 @@ fn step_ball(b: &mut Ball, bounce: bool, solid: &impl Fn(i32, i32, u16) -> bool)
         }
         let (tx, ty) = (b.x.div_euclid(16_000) as i32, b.y.div_euclid(16_000) as i32);
         if solid(tx, ty, b.freq) {
+            hit = true;
             (b.x, b.y) = previous;
             if !bounce {
                 (b.vx, b.vy) = (0, 0);
@@ -482,6 +508,7 @@ fn step_ball(b: &mut Ball, bounce: bool, solid: &impl Fn(i32, i32, u16) -> bool)
     b.vx = b.vx * f / 1000;
     b.vy = b.vy * f / 1000;
     b.friction -= b.friction_delta;
+    hit
 }
 
 /// Whether goal tile (x, y) belongs to team `freq` under `Soccer:Mode` (nullspace's
@@ -564,6 +591,100 @@ mod tests {
 
     const OPEN: fn(i32, i32, u16) -> bool = |_, _, _| false;
     const NO_GOAL: fn(i32, i32) -> bool = |_, _| false;
+
+    #[test]
+    fn a_throw_and_each_wall_hit_are_marked_for_their_sounds() {
+        let mut balls = Balls::default();
+        let r = rules();
+        let wall = |x: i32, _: i32, _: u16| x == 101;
+        let carrier = |_| Some((1, 2));
+        // Carried first (no time), then thrown: a throw where the report puts it.
+        balls.report(
+            &report(0, 1600, 800, 0, 7, 0),
+            100,
+            &me(0, 0),
+            &r,
+            carrier,
+            &wall,
+        );
+        assert!(
+            balls.throws.is_empty(),
+            "a new ball with no time is not a throw"
+        );
+        balls.report(
+            &report(0, 1600, 800, 1000, 7, 100),
+            100,
+            &me(0, 0),
+            &r,
+            carrier,
+            &wall,
+        );
+        assert_eq!(balls.throws, vec![(1600, 800)]);
+        // A later report of the same flight is not another throw.
+        balls.report(
+            &report(0, 1605, 800, 1000, 7, 105),
+            105,
+            &me(0, 0),
+            &r,
+            carrier,
+            &wall,
+        );
+        assert_eq!(balls.throws.len(), 1);
+        // A ball lying still that is reported again is not thrown.
+        let mut still = Balls::default();
+        still.report(
+            &report(1, 50, 50, 0, -1, 0),
+            100,
+            &me(0, 0),
+            &r,
+            carrier,
+            &wall,
+        );
+        still.report(
+            &report(1, 50, 50, 0, -1, 100),
+            100,
+            &me(0, 0),
+            &r,
+            carrier,
+            &wall,
+        );
+        assert!(still.throws.is_empty());
+        // It hits the wall at tile 101 once on the way out.
+        for t in 0..20 {
+            balls.step(106 + t, &me(0, 0), &r, &wall, &NO_GOAL);
+        }
+        assert_eq!(balls.bounces.len(), 1, "{:?}", balls.bounces);
+        assert!(balls.bounces[0].0 < 101 * 16);
+    }
+
+    #[test]
+    fn a_bounce_caught_up_from_long_ago_is_not_heard() {
+        let r = rules();
+        let wall = |x: i32, _: i32, _: u16| x == 101;
+        let carrier = |_| Some((1, 2));
+        // Thrown 5 ticks ago, 10 px from the wall: the catch-up hits it.
+        let mut near = Balls::default();
+        near.report(
+            &report(0, 1606, 800, 3000, 7, 95),
+            100,
+            &me(0, 0),
+            &r,
+            carrier,
+            &wall,
+        );
+        assert_eq!(near.bounces.len(), 1);
+        // Thrown 50 ticks ago: the wall was hit, but long before.
+        let mut late = Balls::default();
+        late.report(
+            &report(0, 1606, 800, 3000, 7, 50),
+            100,
+            &me(0, 0),
+            &r,
+            carrier,
+            &wall,
+        );
+        assert!(late.bounces.is_empty());
+    }
 
     #[test]
     fn free_ball_moves_slows_and_bounces() {

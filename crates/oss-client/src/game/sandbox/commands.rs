@@ -51,6 +51,12 @@ impl Sandbox {
                 self.go_to_arena(rest);
                 true
             }
+            // SubSpace 1.35's: a private message that brings no sound of its own
+            // sounds the alarm while it is on.
+            "?alarm" if rest.is_empty() => {
+                self.toggle_alarm();
+                true
+            }
             "?namelen" if !rest.is_empty() => {
                 let reply = self.chat.set_namelen(rest);
                 self.message(reply, color::GREEN);
