@@ -450,6 +450,9 @@ pub struct Renderer {
     uploaded: u64,
     /// The last frame handed to the GPU, for [`Renderer::finish`].
     last_submission: Option<wgpu::SubmissionIndex>,
+    /// A hash of everything handed to the card so far, when one is kept: see
+    /// [`Renderer::watch_input`].
+    fed: Option<u64>,
     /// What times the card's own work on a frame, on an offscreen renderer
     /// whose card can write timestamps; `None` otherwise.
     pass_timer: Option<PassTimer>,
@@ -575,9 +578,27 @@ fn write_screenshot(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) {
 }
 
 fn pixel_hash(rgba: &[u8]) -> u64 {
-    rgba.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+    hash_on(0xcbf2_9ce4_8422_2325, rgba)
+}
+
+/// FNV-1a carried on from `h` over `bytes`.
+fn hash_on(h: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(h, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
+}
+
+/// Carries the card-input hash, when one is kept, on over `parts`: see
+/// [`Renderer::watch_input`].
+fn feed(fed: &mut Option<u64>, parts: &[&[u8]]) {
+    if let Some(h) = fed.as_mut() {
+        *h = parts.iter().fold(*h, |h, part| hash_on(h, part));
+    }
+}
+
+/// `words` as bytes, for [`feed`].
+fn words<const N: usize>(words: [u32; N]) -> [[u8; 4]; N] {
+    words.map(u32::to_le_bytes)
 }
 
 #[derive(Debug)]
@@ -1007,6 +1028,7 @@ impl Renderer {
             quad_px: 0,
             uploaded: 0,
             last_submission: None,
+            fed: None,
             pass_timer,
             saving: Vec::new(),
         }
@@ -1055,10 +1077,34 @@ impl Renderer {
         }
     }
 
+    /// Keeps a hash, from now on, of everything this renderer hands the card:
+    /// every texture made, freed and uploaded, with its pixels as sent, and for
+    /// every frame its globals, its sprites, and each draw's texture, range and
+    /// shader. Two runs whose hashes agree gave the card the same work in the
+    /// same order, so with the same shaders they drew the same pictures: on
+    /// any card, and for every frame rather than the ones saved. `--bench-shots`
+    /// turns it on, to show that a change to the game's own code leaves the
+    /// card's input as it was.
+    pub fn watch_input(&mut self) {
+        self.fed.get_or_insert(0xcbf2_9ce4_8422_2325);
+    }
+
+    /// The hash [`Renderer::watch_input`] keeps, if it was asked for.
+    pub fn input_hash(&self) -> Option<u64> {
+        self.fed
+    }
+
     /// Uploads an RGBA8 texture and returns its handle.
     pub fn create_texture(&mut self, width: u32, height: u32, rgba: &[u8]) -> TextureId {
         let t = self.make_texture(width, height);
         let id = self.textures.insert(t);
+        feed(
+            &mut self.fed,
+            &[
+                b"new",
+                words([id.slot, id.generation, width, height]).as_flattened(),
+            ],
+        );
         self.update_texture(id, rgba);
         id
     }
@@ -1067,13 +1113,25 @@ impl Renderer {
     /// drawing anything; the arena change that freed them drops them in the same
     /// breath.
     pub fn free_texture(&mut self, id: TextureId) {
-        self.textures.free(id);
+        if self.textures.free(id) {
+            feed(
+                &mut self.fed,
+                &[b"free", words([id.slot, id.generation]).as_flattened()],
+            );
+        }
     }
 
     /// Replaces a texture with a new one of a different size, keeping its handle.
     pub fn recreate_texture(&mut self, id: TextureId, width: u32, height: u32, rgba: &[u8]) {
         let t = self.make_texture(width, height);
         if self.textures.replace(id, t) {
+            feed(
+                &mut self.fed,
+                &[
+                    b"resized",
+                    words([id.slot, id.generation, width, height]).as_flattened(),
+                ],
+            );
             self.update_texture(id, rgba);
         }
     }
@@ -1160,6 +1218,14 @@ impl Renderer {
             },
         );
         self.uploaded += rgba.len() as u64;
+        feed(
+            &mut self.fed,
+            &[
+                b"whole",
+                words([id.slot, id.generation, u32::from(partly)]).as_flattened(),
+                &rgba,
+            ],
+        );
         if let Some(t) = self.textures.get_mut(id) {
             t.partly_clear = partly;
         }
@@ -1228,6 +1294,23 @@ impl Renderer {
             },
         );
         self.uploaded += u64::from(w * h * 4);
+        if self.fed.is_some() {
+            feed(
+                &mut self.fed,
+                &[
+                    b"part",
+                    words([id.slot, id.generation, x, y, w, h, u32::from(partly)]).as_flattened(),
+                ],
+            );
+            // The rows as they were sent, whichever of the two forms that was.
+            for row in 0..h {
+                let at = match &fixed {
+                    Some(_) => (row * w * 4) as usize,
+                    None => offset as usize + (row * stride) as usize,
+                };
+                feed(&mut self.fed, &[&data[at..at + (w * 4) as usize]]);
+            }
+        }
         if partly && let Some(t) = self.textures.get_mut(id) {
             t.partly_clear = true;
         }
@@ -1366,6 +1449,14 @@ impl Renderer {
             self.queue
                 .write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&self.sprites));
         }
+        feed(
+            &mut self.fed,
+            &[
+                b"frame",
+                bytemuck::bytes_of(&globals),
+                bytemuck::cast_slice(&self.sprites),
+            ],
+        );
 
         self.perf.end(Stage::Write);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1374,6 +1465,8 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let mut drawn = 0u32;
         let stars_drawn;
+        // A copy, carried through the pass and put back after it.
+        let mut fed = self.fed;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main"),
@@ -1399,6 +1492,13 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.globals_bg, &[]);
             let starred = stars.is_some() && !self.skip_stars;
+            feed(
+                &mut fed,
+                &[
+                    words([self.config.width, self.config.height, u32::from(starred)])
+                        .as_flattened(),
+                ],
+            );
             if starred {
                 pass.set_pipeline(&self.star_pipeline);
                 pass.draw(0..3, 0..1);
@@ -1431,11 +1531,18 @@ impl Renderer {
                         pass.set_vertex_buffer(0, self.vbuf.slice(from..to));
                         pass.draw(0..6, 0..b.count);
                         drawn += 1;
+                        let texture = [b.texture.slot, b.texture.generation];
+                        feed(
+                            &mut fed,
+                            &[words([texture[0], texture[1], b.start, b.count, which])
+                                .as_flattened()],
+                        );
                     }
                 }
             }
             stars_drawn = starred;
         }
+        self.fed = fed;
         if let Some(t) = self.pass_timer.as_mut() {
             encoder.resolve_query_set(&t.set, 0..2, &t.resolved, 0);
             encoder.copy_buffer_to_buffer(&t.resolved, 0, &t.read, 0, t.read.size());
@@ -1619,6 +1726,29 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hash logged with a saved frame is FNV-1a, as it has been, and the
+    /// card-input hash is the same hash carried on from part to part: over
+    /// "ab" and then "c", "" and "d" it is the hash of "abcd". Left off, it
+    /// stays off.
+    #[test]
+    fn the_card_input_hash_carries_on_from_part_to_part() {
+        assert_eq!(
+            pixel_hash(b"a"),
+            0xaf63_dc4c_8601_ec8c,
+            "FNV-1a's own vector"
+        );
+        let mut fed = Some(pixel_hash(b"ab"));
+        feed(&mut fed, &[b"c", b"", b"d"]);
+        assert_eq!(fed, Some(pixel_hash(b"abcd")));
+        let mut off = None;
+        feed(&mut off, &[b"x"]);
+        assert_eq!(off, None);
+        assert_eq!(
+            words([1, 0x0403_0201]).as_flattened(),
+            [1, 0, 0, 0, 1, 2, 3, 4]
+        );
+    }
 
     /// The frame that would not stop.
     ///

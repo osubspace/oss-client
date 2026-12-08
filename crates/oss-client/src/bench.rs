@@ -6,7 +6,10 @@
 //! than the wall clock, so the frame drawn at a given point of a recording is the
 //! same picture on every run and every build: `--bench-shots` saves frames at
 //! fixed points and logs a hash of each, which is how a change to the drawing
-//! code is shown to leave the picture as it was.
+//! code is shown to leave the picture as it was. With them it logs a hash of
+//! everything the card was handed, frame by frame (`Renderer::watch_input`):
+//! where that agrees between two builds with the same shaders, every frame of
+//! the run was the same picture, the unsaved ones included.
 //!
 //! What it reports, per frame, with the distribution `OSS_PERF` keeps:
 //! `update` (input, network, simulation), `draw` (the game building its quads),
@@ -80,6 +83,12 @@ pub(crate) fn run(
     }
     let mut r = Renderer::offscreen(w, h)?;
     r.set_middle_scales(options.middle_scales.unwrap_or_default());
+    // With the saved frames, a hash of everything the card is handed: see
+    // `Renderer::watch_input`. Left off otherwise, so a timed run does not pay
+    // for it.
+    if bench.shots.is_some() {
+        r.watch_input();
+    }
     let step = Duration::from_secs_f64(1.0 / f64::from(bench.fps.max(1)));
     let base = Instant::now();
     let mut virt = Duration::ZERO;
@@ -134,6 +143,7 @@ pub(crate) fn run(
     let secs = bench.secs.or(replay_end.is_none().then_some(20.0));
     let mut next_shot = bench.from;
     let mut timing = false;
+    let mut frames = 0u64;
     loop {
         tick(&mut virt);
         let t = (virt - entered).as_secs_f32();
@@ -160,6 +170,11 @@ pub(crate) fn run(
             && t >= next_shot
         {
             r.capture = Some(shots.join(format!("frame-{next_shot:07.2}s.png")));
+            // Up to the frame before this one, so a difference between two
+            // runs can be placed between two saved frames.
+            if let Some(hash) = r.input_hash() {
+                log::info!("bench: card input {hash:016x} before the frame at {next_shot:.2}s");
+            }
             next_shot += bench.shot_every.max(0.01);
         }
         match r.render(Some(stars), 0.0) {
@@ -171,8 +186,12 @@ pub(crate) fn run(
         }
         r.finish();
         r.perf().frame_done(frame_at.elapsed());
+        frames += 1;
     }
     crate::clock::fix(None);
+    if let Some(hash) = r.input_hash() {
+        log::info!("bench: card input {hash:016x} over {frames} frames");
+    }
     // The report is the recording's own, written when the renderer goes.
     drop(r);
     Ok(())
