@@ -359,6 +359,38 @@ pub fn to_mono_resampled(snd: &Sound, rate: u32) -> Samples {
     }
     let step = snd.sample_rate as f64 / rate as f64;
     let out_len = ((mono.len() - 1) as f64 / step).floor() as usize + 1;
+    // Every sound the game has goes through here on the way into an arena,
+    // some millions of samples, so two things are spared each one. The place
+    // in the sound is never negative, so cutting its fraction off is the same
+    // whole number as rounding it down, without asking the system's maths
+    // library for it. And the samples are made where they will be kept,
+    // rather than in a buffer that is then copied there.
+    (0..out_len)
+        .map(|i| {
+            let p = i as f64 * step;
+            let i0 = p as usize;
+            let i1 = (i0 + 1).min(mono.len() - 1);
+            let t = (p - i0 as f64) as f32;
+            mono[i0] * (1.0 - t) + mono[i1] * t
+        })
+        .collect()
+}
+
+/// [`to_mono_resampled`] as it was first written, a sample at a time: what a
+/// test holds the quicker one to, sample for sample.
+#[cfg(test)]
+fn to_mono_resampled_plainly(snd: &Sound, rate: u32) -> Samples {
+    let ch = snd.channels.max(1) as usize;
+    let mono: Vec<f32> = snd
+        .samples
+        .chunks(ch)
+        .map(|f| f.iter().map(|&s| s as f32 / 32768.0).sum::<f32>() / ch as f32)
+        .collect();
+    if snd.sample_rate == rate || mono.len() < 2 || rate == 0 {
+        return mono.into();
+    }
+    let step = snd.sample_rate as f64 / rate as f64;
+    let out_len = ((mono.len() - 1) as f64 / step).floor() as usize + 1;
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
         let p = i as f64 * step;
@@ -446,6 +478,58 @@ mod tests {
                 Arc::ptr_eq(&first, ahead.cache["bomb3"].as_ref().unwrap()),
                 "a sound already loaded is not loaded again"
             );
+        }
+    }
+
+    /// Sounds that ship, short and long, stretched or squeezed to the rates
+    /// a device is likely to have and one it is not, are sample for sample
+    /// what the plain version makes of them; and so are made-up sounds of
+    /// awkward lengths, in one channel and in two, at many more rates.
+    #[test]
+    fn resampling_is_the_plain_resampling_sample_for_sample() {
+        let bits = |s: &Samples| s.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let rates = [
+            48_000, 44_100, 96_000, 192_000, 22_050, 11_025, 8_000, 7_919, 1, 0,
+        ];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/classic");
+        let dir = AssetDirs::from_roots(vec![dir]);
+        let mut seen = 0usize;
+        for name in ["gun1", "bomb3", "thrust", "hum", "alarm", "bong1", "bong17"] {
+            let sound = dir.load_sound(name).unwrap();
+            for rate in [48_000, 44_100, 22_050, 7_919] {
+                let (quick, plain) = (
+                    to_mono_resampled(&sound, rate),
+                    to_mono_resampled_plainly(&sound, rate),
+                );
+                assert!(bits(&quick) == bits(&plain), "{name} at {rate}");
+                seen += quick.len();
+            }
+        }
+        assert!(seen > 100_000, "the shipped sounds were read: {seen}");
+        // Invented: every length from none to a few dozen, both channel
+        // counts, a source rate above and below the device's.
+        for len in 0..40usize {
+            for channels in [1u16, 2] {
+                for sample_rate in [4_000u32, 8_000, 11_025, 22_050, 44_100, 48_000] {
+                    let sound = Sound {
+                        sample_rate,
+                        channels,
+                        samples: (0..len)
+                            .map(|i| (i * 7919 % 65_536) as u16 as i16)
+                            .collect(),
+                    };
+                    for rate in rates {
+                        let (quick, plain) = (
+                            to_mono_resampled(&sound, rate),
+                            to_mono_resampled_plainly(&sound, rate),
+                        );
+                        assert!(
+                            bits(&quick) == bits(&plain),
+                            "{len} samples, {channels} channels, {sample_rate} to {rate}"
+                        );
+                    }
+                }
+            }
         }
     }
 
