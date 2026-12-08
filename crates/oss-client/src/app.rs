@@ -1391,8 +1391,8 @@ impl App {
 }
 
 fn load_art(dir: &AssetDirs, renderer: &mut Renderer) -> Result<(Art, TextureId), String> {
-    let (art, size, pixels) = art::load(dir, None)?;
-    let atlas = renderer.create_texture(size, size, &pixels);
+    let (art, (width, height), pixels) = art::load(dir, None)?;
+    let atlas = renderer.create_texture(width, height, &pixels);
     Ok((art, atlas))
 }
 

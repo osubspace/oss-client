@@ -6,7 +6,9 @@ use oss_assets::{AssetDirs, Image, decode_image};
 
 use crate::gfx::{AtlasBuilder, Region};
 
-/// Atlas side length. Every stock Continuum sheet fits comfortably.
+/// The atlas's width, and the most it may be tall. Every stock Continuum sheet
+/// fits comfortably; it is made only as tall as the sheets given it need
+/// (`AtlasBuilder::into_pixels`).
 const ATLAS_SIZE: u32 = 4096;
 
 /// Tileset grid: 19×10 tiles of 16×16 pixels (ids 1..=190).
@@ -140,9 +142,12 @@ pub fn prepare_tileset(mut img: Image) -> Image {
     img
 }
 
+/// The art, the atlas's width and height, and its pixels.
+pub type Loaded = (Art, (u32, u32), Vec<u8>);
+
 /// Builds the atlas. `level_tileset` is the `.lvl`'s embedded BMP, if any; otherwise
 /// the install's `tiles.bm2` is used.
-pub fn load(dir: &AssetDirs, level_tileset: Option<&[u8]>) -> Result<(Art, u32, Vec<u8>), String> {
+pub fn load(dir: &AssetDirs, level_tileset: Option<&[u8]>) -> Result<Loaded, String> {
     load_with(dir, level_tileset, &HashMap::new())
 }
 
@@ -152,7 +157,7 @@ pub fn load_with(
     dir: &AssetDirs,
     level_tileset: Option<&[u8]>,
     overrides: &HashMap<String, Image>,
-) -> Result<(Art, u32, Vec<u8>), String> {
+) -> Result<Loaded, String> {
     let mut atlas = AtlasBuilder::new(ATLAS_SIZE);
     let mut add = |img: &Image| {
         atlas
@@ -243,6 +248,6 @@ pub fn load_with(
         }
     }
 
-    let size = atlas.size();
-    Ok((art, size, atlas.into_pixels()))
+    let (size, pixels) = atlas.into_pixels();
+    Ok((art, size, pixels))
 }
