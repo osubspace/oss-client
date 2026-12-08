@@ -209,25 +209,47 @@ fn between_texels(len: f32, texels: u32) -> bool {
     k > 1.0 && k.is_finite() && k.fract() != 0.0
 }
 
-/// Whether a texel is wholly clear but holds a colour.
+/// Whether a texel is wholly clear but holds a colour: what [`survey`] looks
+/// for, said plainly, and what a test holds it to.
+#[cfg(test)]
 fn stray(px: &[u8; 4]) -> bool {
     px[3] == 0 && px[..3] != [0, 0, 0]
 }
 
-/// Whether a texel is neither wholly clear nor wholly opaque.
+/// Whether a texel is neither wholly clear nor wholly opaque: the other thing
+/// [`survey`] looks for.
+#[cfg(test)]
 fn partly_clear(px: &[u8; 4]) -> bool {
     px[3] != 0 && px[3] != 255
 }
 
 /// What an upload holds that the middle-scale reads care about: a clear
 /// texel with a colour, and a texel only partly clear. One pass.
+///
+/// The atlas is millions of texels and is read here on the way into every
+/// arena, so the pass is written for the processor to take several texels in
+/// an instruction: a texel is read as one number, both questions are asked
+/// of it without a branch, and a block's answers are gathered before anything
+/// is decided. A texture that has shown both is read no further.
 fn survey(rgba: &[u8]) -> (bool, bool) {
-    rgba.as_chunks::<4>()
-        .0
-        .iter()
-        .fold((false, false), |(s, p), px| {
-            (s || stray(px), p || partly_clear(px))
-        })
+    let mut found = (false, false);
+    for block in rgba.as_chunks::<4>().0.chunks(4096) {
+        let (mut strays, mut partly) = (false, false);
+        for px in block {
+            // Red in the low byte and opacity in the high one.
+            let texel = u32::from_le_bytes(*px);
+            let opacity = texel >> 24;
+            // Clear, and yet not nothing: what is left is a colour.
+            strays |= (opacity == 0) & (texel != 0);
+            // From 1 to 254.
+            partly |= opacity.wrapping_sub(1) < 254;
+        }
+        found = (found.0 | strays, found.1 | partly);
+        if found == (true, true) {
+            break;
+        }
+    }
+    found
 }
 
 /// `rgba` with every wholly clear texel black, borrowed when it already is.
@@ -1778,6 +1800,48 @@ mod tests {
             words([1, 0x0403_0201]).as_flattened(),
             [1, 0, 0, 0, 1, 2, 3, 4]
         );
+    }
+
+    /// The quick survey of an upload answers as the plain questions do: for
+    /// one texel of every opacity, with and without a colour; for either kind
+    /// of texel alone at each place in a long run of plain ones, across the
+    /// blocks it is read in; with both kinds, in either order, which is where
+    /// it stops reading; and for no texels at all.
+    #[test]
+    fn the_survey_of_an_upload_is_the_plain_one() {
+        let plain = |rgba: &[u8]| {
+            let texels = rgba.as_chunks::<4>().0;
+            (texels.iter().any(stray), texels.iter().any(partly_clear))
+        };
+        for opacity in 0..=255u8 {
+            for colour in [[0, 0, 0], [0, 0, 1], [0, 1, 0], [1, 0, 0], [255, 255, 255]] {
+                let px = [colour[0], colour[1], colour[2], opacity];
+                assert_eq!(survey(&px), plain(&px), "{px:?}");
+            }
+        }
+        assert_eq!(survey(&[]), (false, false));
+        let opaque = [9, 9, 9, 255];
+        let clear = [0, 0, 0, 0];
+        let stray_one = [0, 7, 0, 0];
+        let partly_one = [7, 7, 7, 128];
+        let run: Vec<u8> = (0..9000)
+            .flat_map(|i| if i % 2 == 0 { opaque } else { clear })
+            .collect();
+        assert_eq!(survey(&run), (false, false));
+        for at in [0, 1, 4095, 4096, 4097, 8191, 8192, 8999] {
+            for (odd, wanted) in [(stray_one, (true, false)), (partly_one, (false, true))] {
+                let mut rgba = run.clone();
+                rgba[at * 4..at * 4 + 4].copy_from_slice(&odd);
+                assert_eq!(survey(&rgba), wanted, "texel {at}");
+                assert_eq!(survey(&rgba), plain(&rgba), "texel {at}");
+            }
+        }
+        for (first, second) in [(stray_one, partly_one), (partly_one, stray_one)] {
+            let mut rgba = run.clone();
+            rgba[40..44].copy_from_slice(&first);
+            rgba[8500 * 4..8500 * 4 + 4].copy_from_slice(&second);
+            assert_eq!(survey(&rgba), (true, true));
+        }
     }
 
     /// The frame that would not stop.
