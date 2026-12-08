@@ -102,6 +102,10 @@ pub(crate) fn run(
     let scale = crate::config::to_quarter(options.scale.unwrap_or(1.0))
         .clamp(1.0, crate::config::SCALE_MAX);
     let mut replay_end = None;
+    // The arena's own making -- its art read and packed, its map and its
+    // textures -- is timed by the wall clock, apart from the frames: a player
+    // waits through it once, on the way in.
+    let mut making = Instant::now();
     let built = match &options.mode {
         Mode::Replay(path) => {
             let end = oss_session::replay::Player::open(path)?.duration_ms();
@@ -118,6 +122,7 @@ pub(crate) fn run(
                 tick(&mut virt);
                 net.pump();
             }
+            making = Instant::now();
             Sandbox::new_online(&mut r, dir, net, scale, None)
         }
         Mode::Sandbox { ship, .. } => Sandbox::new(&mut r, dir, level, *ship, scale, None),
@@ -131,6 +136,10 @@ pub(crate) fn run(
         }
     };
     game.blink = crate::app::blink_log(options);
+    log::info!(
+        "bench: the arena was made in {:.1} ms",
+        making.elapsed().as_secs_f64() * 1000.0
+    );
     let entered = virt;
     log::info!(
         "bench: {w}x{h} at scale {scale}, middle scales {}, {} frames a second of game time, arena entered {:.2}s in",
