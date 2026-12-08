@@ -458,3 +458,60 @@ fn only_a_quad_between_whole_scales_takes_the_middle_scale_shader() {
     assert!(between_texels(-12.0, 8), "scale 1.5, flipped");
     assert!(between_texels(40.0, 16), "scale 2.5");
 }
+
+/// How many staging buffers the belt holds, in all its lists.
+fn staging_buffers(r: &Renderer) -> usize {
+    let said = format!("{:?}", r.belt);
+    ["active_chunks: ", "closed_chunks: ", "free_chunks: "]
+        .iter()
+        .map(|name| {
+            let rest = &said[said.find(name).expect("the belt's lists") + name.len()..];
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<usize>().expect("a count")
+        })
+        .sum()
+}
+
+/// A window never waits for the card after a frame, as `--bench` does: it goes
+/// straight on to the next. Drawn that way, three hundred frames one after
+/// another, each frame's sprites still reach the card as that frame's own --
+/// the last frame shows its own square where it put it and nothing of the
+/// frames before -- and the staging buffers they travel in go round rather than
+/// pile up: there are never more of them than frames the card may have at once,
+/// and one being filled.
+#[test]
+fn frames_drawn_without_waiting_reuse_their_staging_buffers() {
+    let Some(mut r) = renderer(64, 8) else {
+        return;
+    };
+    let t = r.create_texture(1, 1, &[255; 4]);
+    let texel = Region {
+        x: 0,
+        y: 0,
+        w: 1,
+        h: 1,
+    };
+    let mut most = 0;
+    for i in 0..300u32 {
+        // A square that moves along the row, and a different number of
+        // sprites from frame to frame.
+        for _ in 0..=i % 7 {
+            r.quad(t, texel, (i % 56) as f32, 0.0, 8.0, 8.0, [1.0; 4], false);
+        }
+        match r.render(None, 0.0) {
+            Ok(()) | Err(FrameError::Skip) => {}
+            Err(FrameError::Fatal(e)) => panic!("frame {i}: {e}"),
+        }
+        most = most.max(staging_buffers(&r));
+    }
+    assert!(
+        most <= MAX_FRAMES_IN_FLIGHT + 1,
+        "{most} staging buffers for {MAX_FRAMES_IN_FLIGHT} frames in flight"
+    );
+    r.quad(t, texel, 40.0, 0.0, 8.0, 8.0, [1.0; 4], false);
+    let rgba = frame(&mut r);
+    for x in 0..64usize {
+        let lit = rgba[x * 4] == 255;
+        assert_eq!(lit, (40..48).contains(&x), "pixel {x} of the last frame");
+    }
+}

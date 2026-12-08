@@ -372,6 +372,21 @@ impl<I> InFlight<I> {
     }
 }
 
+/// The size of one of the staging buffers a frame's globals and sprites are
+/// written into on their way to the card: room for some 5,400 sprites, four
+/// times what a busy screen at 1920x1080 draws. A frame with more is given a
+/// buffer of its own size, which is kept for the next such frame.
+///
+/// `Queue::write_buffer` makes a staging buffer for every call, copies into
+/// it, and frees it once the card has taken the copy: two buffers made and
+/// two freed for every frame drawn. The belt keeps its buffers instead, each
+/// mapped again when the card has finished with it, so a frame makes none:
+/// after the first few frames there are as many as there are frames with the
+/// card at once, and they go round. The bytes that reach the globals and the
+/// sprite buffer, and the order they arrive in before the frame's pass, are
+/// the same.
+const BELT_CHUNK: u64 = 256 * 1024;
+
 /// Which fragment entry point the sprite pipeline uses: a direct texel fetch,
 /// or `OSS_GFX_SAMPLE=sample` for the filtered read it replaced.
 ///
@@ -428,6 +443,9 @@ pub struct Renderer {
     vbuf: wgpu::Buffer,
     /// How many sprites `vbuf` holds.
     vbuf_capacity: usize,
+    /// What carries each frame's globals and sprites to their buffers: see
+    /// [`BELT_CHUNK`].
+    belt: wgpu::util::StagingBelt,
     sprites: Vec<Sprite>,
     batches: Vec<Batch>,
     pub present_mode: wgpu::PresentMode,
@@ -997,6 +1015,7 @@ impl Renderer {
             .and_then(|_| PassTimer::new(&device, &queue));
         let vbuf_capacity = 4 * 1024;
         let vbuf = Self::make_vbuf(&device, vbuf_capacity);
+        let belt = wgpu::util::StagingBelt::new(device.clone(), BELT_CHUNK);
 
         Self {
             surface,
@@ -1018,6 +1037,7 @@ impl Renderer {
             textures: Slots::default(),
             vbuf,
             vbuf_capacity,
+            belt,
             sprites: Vec::new(),
             batches: Vec::new(),
             present_mode,
@@ -1438,17 +1458,27 @@ impl Renderer {
             time,
             _pad: [0.0; 2],
         };
-        self.queue
-            .write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
-
         if self.sprites.len() > self.vbuf_capacity {
             self.vbuf_capacity = self.sprites.len().next_power_of_two();
             self.vbuf = Self::make_vbuf(&self.device, self.vbuf_capacity);
         }
-        if !self.sprites.is_empty() {
-            self.queue
-                .write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&self.sprites));
+        // The globals and the sprites go to their buffers as copies at the
+        // head of the frame's own commands, from staging buffers that are
+        // kept from frame to frame: see [`BELT_CHUNK`].
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        for (buffer, bytes) in [
+            (&self.globals_buf, bytemuck::bytes_of(&globals)),
+            (&self.vbuf, bytemuck::cast_slice(&self.sprites)),
+        ] {
+            if let Some(size) = wgpu::BufferSize::new(bytes.len() as u64) {
+                self.belt
+                    .write_buffer(&mut encoder, buffer, 0, size)
+                    .copy_from_slice(bytes);
+            }
         }
+        self.belt.finish();
         feed(
             &mut self.fed,
             &[
@@ -1460,9 +1490,6 @@ impl Renderer {
 
         self.perf.end(Stage::Write);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let mut drawn = 0u32;
         let stars_drawn;
         // A copy, carried through the pass and put back after it.
@@ -1582,6 +1609,9 @@ impl Renderer {
         });
         self.perf.end(Stage::Encode);
         let submission = self.queue.submit([encoder.finish()]);
+        // Asks for this frame's staging buffers back once the card has
+        // finished with them.
+        self.belt.recall();
         self.in_flight.push(submission.clone());
         self.last_submission = Some(submission);
         self.perf.end(Stage::Submit);
