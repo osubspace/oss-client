@@ -44,7 +44,10 @@ impl Region {
 /// `size`: see [`AtlasBuilder::into_pixels`].
 pub struct AtlasBuilder {
     size: u32,
-    /// The rows filled so far: it grows as shelves are added.
+    /// All `size` rows, clear. Asked for whole and at once, the memory comes
+    /// from the system already clear and costs nothing until a row is
+    /// written, so the rows no shelf reaches are never paid for; grown shelf
+    /// by shelf instead, it was copied to a larger place again and again.
     pixels: Vec<u8>,
     cursor_x: u32,
     cursor_y: u32,
@@ -55,7 +58,7 @@ impl AtlasBuilder {
     pub fn new(size: u32) -> Self {
         Self {
             size,
-            pixels: Vec::new(),
+            pixels: vec![0; size as usize * size as usize * 4],
             cursor_x: 0,
             cursor_y: 0,
             shelf_h: 0,
@@ -77,10 +80,6 @@ impl AtlasBuilder {
             return None;
         }
         let (x0, y0) = (self.cursor_x, self.cursor_y);
-        let rows = ((y0 + h) * self.size * 4) as usize;
-        if self.pixels.len() < rows {
-            self.pixels.resize(rows, 0);
-        }
         for row in 0..h {
             let src = (row * w * 4) as usize;
             let dst = (((y0 + row) * self.size + x0) * 4) as usize;
@@ -111,7 +110,7 @@ impl AtlasBuilder {
         let used = self.cursor_y + self.shelf_h;
         let height = used.max(1).next_power_of_two().min(self.size);
         self.pixels
-            .resize(self.size as usize * height as usize * 4, 0);
+            .truncate(self.size as usize * height as usize * 4);
         ((self.size, height), self.pixels)
     }
 }
