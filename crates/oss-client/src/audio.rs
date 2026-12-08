@@ -162,9 +162,68 @@ impl Mixer {
 pub struct Audio {
     _stream: cpal::Stream,
     tx: Sender<Command>,
+    sounds: Sounds,
+}
+
+/// The sounds loaded so far, ready for the device: each read from the install
+/// once, by name, and one that could not be read remembered as silent.
+struct Sounds {
     rate: u32,
     dir: AssetDirs,
     cache: HashMap<String, Option<Samples>>,
+}
+
+impl Sounds {
+    /// A sound read from the install and made ready for the device.
+    fn read(&self, name: &str) -> Result<Samples, oss_assets::AssetError> {
+        let sound = self.dir.load_sound(name)?;
+        Ok(to_mono_resampled(&sound, self.rate))
+    }
+
+    /// Remembers what reading `name` gave, saying so if it gave nothing.
+    fn keep(
+        &mut self,
+        name: &str,
+        read: Result<Samples, oss_assets::AssetError>,
+    ) -> Option<Samples> {
+        let loaded = match read {
+            Ok(samples) => Some(samples),
+            Err(e) => {
+                log::warn!("{e}");
+                None
+            }
+        };
+        self.cache.insert(name.to_string(), loaded.clone());
+        loaded
+    }
+
+    fn get(&mut self, name: &str) -> Option<Samples> {
+        if let Some(s) = self.cache.get(name) {
+            return s.clone();
+        }
+        let read = self.read(name);
+        self.keep(name, read)
+    }
+
+    /// Loads sounds ahead of time so the first play doesn't hitch.
+    ///
+    /// On the way into an arena that is every sound the game has, some
+    /// eighty files to read and stretch to the device's rate, and no sound
+    /// depends on another: the ones not yet loaded are read several at a
+    /// time on a few threads. Each is the samples it would have been, and
+    /// they are remembered, and a missing one reported, in the order given.
+    fn preload(&mut self, names: &[&str]) {
+        let mut fresh: Vec<&str> = Vec::new();
+        for name in names {
+            if !self.cache.contains_key(*name) && !fresh.contains(name) {
+                fresh.push(name);
+            }
+        }
+        let read = crate::parallel::each(fresh.len(), |i| self.read(fresh[i]));
+        for (name, read) in fresh.iter().zip(read) {
+            self.keep(name, read);
+        }
+    }
 }
 
 impl Audio {
@@ -209,32 +268,21 @@ impl Audio {
         Some(Self {
             _stream: stream,
             tx,
-            rate,
-            dir: dir.clone(),
-            cache: HashMap::new(),
+            sounds: Sounds {
+                rate,
+                dir: dir.clone(),
+                cache: HashMap::new(),
+            },
         })
     }
 
     fn samples(&mut self, name: &str) -> Option<Samples> {
-        if let Some(s) = self.cache.get(name) {
-            return s.clone();
-        }
-        let loaded = match self.dir.load_sound(name) {
-            Ok(snd) => Some(to_mono_resampled(&snd, self.rate)),
-            Err(e) => {
-                log::warn!("{e}");
-                None
-            }
-        };
-        self.cache.insert(name.to_string(), loaded.clone());
-        loaded
+        self.sounds.get(name)
     }
 
     /// Loads sounds ahead of time so the first play doesn't hitch.
     pub fn preload(&mut self, names: &[&str]) {
-        for n in names {
-            let _ = self.samples(n);
-        }
+        self.sounds.preload(names);
     }
 
     /// Plays a sound once. `pan` is -1 (left) to 1 (right).
@@ -345,6 +393,60 @@ mod tests {
         let out = to_mono_resampled(&stereo, 8000);
         assert_eq!(out.len(), 2);
         assert!(out[0].abs() < 1e-3 && (out[1] - 0.5).abs() < 1e-3);
+    }
+
+    /// The sounds that ship with the game, for a device at `rate`.
+    fn classic(rate: u32) -> Sounds {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/classic");
+        Sounds {
+            rate,
+            dir: AssetDirs::from_roots(vec![dir]),
+            cache: HashMap::new(),
+        }
+    }
+
+    /// Loaded ahead several at a time, every sound is sample for sample the
+    /// one loaded by itself when first played; one there is no file for is
+    /// silent either way, a name given twice is read once, and one loaded
+    /// already is left alone.
+    #[test]
+    fn sounds_loaded_ahead_are_the_sounds_loaded_one_by_one() {
+        let bongs: Vec<String> = (1..=32).map(|n| format!("bong{n}")).collect();
+        let mut names = vec![
+            "gun1",
+            "no such sound",
+            "bomb3",
+            "thrust",
+            "gun1",
+            "victoryl",
+        ];
+        names.extend(bongs.iter().map(String::as_str));
+        for rate in [48_000, 44_100, 22_050] {
+            let mut ahead = classic(rate);
+            // Played before the rest are loaded, as the menu's sounds are.
+            let first = ahead.get("bomb3").unwrap();
+            ahead.preload(&names);
+            let mut one_by_one = classic(rate);
+            assert_eq!(
+                ahead.cache.len(),
+                names.len() - 1,
+                "one name is there twice"
+            );
+            for name in &names {
+                let (a, b) = (ahead.cache[*name].clone(), one_by_one.get(name));
+                assert_eq!(a.is_some(), b.is_some(), "{name} at {rate}");
+                assert_eq!(a.is_some(), *name != "no such sound", "{name} at {rate}");
+                if let (Some(a), Some(b)) = (a, b) {
+                    assert!(!a.is_empty(), "{name} at {rate}");
+                    let bits = |s: &Samples| s.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                    assert!(bits(&a) == bits(&b), "{name} at {rate} differs");
+                }
+            }
+            assert!(
+                Arc::ptr_eq(&first, ahead.cache["bomb3"].as_ref().unwrap()),
+                "a sound already loaded is not loaded again"
+            );
+        }
     }
 
     #[test]
