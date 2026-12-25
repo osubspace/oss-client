@@ -6,7 +6,9 @@ use oss_assets::{AssetDirs, Image, decode_image};
 
 use crate::gfx::{AtlasBuilder, Region};
 
-/// Atlas side length. Every stock Continuum sheet fits comfortably.
+/// The atlas's width, and the most it may be tall. Every stock Continuum sheet
+/// fits comfortably; it is made only as tall as the sheets given it need
+/// (`AtlasBuilder::into_pixels`).
 const ATLAS_SIZE: u32 = 4096;
 
 /// Tileset grid: 19×10 tiles of 16×16 pixels (ids 1..=190).
@@ -140,9 +142,12 @@ pub fn prepare_tileset(mut img: Image) -> Image {
     img
 }
 
+/// The art, the atlas's width and height, and its pixels.
+pub type Loaded = (Art, (u32, u32), Vec<u8>);
+
 /// Builds the atlas. `level_tileset` is the `.lvl`'s embedded BMP, if any; otherwise
 /// the install's `tiles.bm2` is used.
-pub fn load(dir: &AssetDirs, level_tileset: Option<&[u8]>) -> Result<(Art, u32, Vec<u8>), String> {
+pub fn load(dir: &AssetDirs, level_tileset: Option<&[u8]>) -> Result<Loaded, String> {
     load_with(dir, level_tileset, &HashMap::new())
 }
 
@@ -152,7 +157,50 @@ pub fn load_with(
     dir: &AssetDirs,
     level_tileset: Option<&[u8]>,
     overrides: &HashMap<String, Image>,
-) -> Result<(Art, u32, Vec<u8>), String> {
+) -> Result<Loaded, String> {
+    load_as(dir, level_tileset, overrides, true)
+}
+
+/// The sheets read from the install, in the order they are packed, after the
+/// tileset. Read ahead by [`load_as`]; one left out of this list is merely
+/// read in its turn.
+const STOCK: &[&str] = &[
+    "colors", "ships", "bullets", "bombs", "mines", "explode0", "explode1", "explode2", "warp",
+    "exhaust", "over1", "over2", "over3", "over4", "over5", "goal", "flag", "hlthbar", "gradient",
+    "engyfont", "tallfont", "prizes", "shrapnel", "wall", "warppnt", "repel", "shield", "super",
+    "Icons", "icondoor", "empburst", "rocket", "powerb",
+];
+
+/// [`load_with`], with the install's sheets read and decoded `ahead`, several
+/// at a time on a few threads, or each in its turn.
+///
+/// Reading and decoding the thirty-odd files is two thirds of this, and no
+/// file's pixels depend on another's. Everything that has an order keeps it:
+/// the sheets are packed, and a missing one is reported, in the turn it
+/// always had, from what was read ahead. So the atlas is the same bytes either
+/// way, which a test holds it to.
+fn load_as(
+    dir: &AssetDirs,
+    level_tileset: Option<&[u8]>,
+    overrides: &HashMap<String, Image>,
+    ahead: bool,
+) -> Result<Loaded, String> {
+    // A sheet an LVZ file replaces is never read from the install.
+    let wanted: Vec<&str> = STOCK
+        .iter()
+        .copied()
+        .filter(|name| *name == "colors" || !overrides.contains_key(&name.to_ascii_lowercase()))
+        .collect();
+    let mut read: HashMap<&str, _> = if ahead {
+        let images = crate::parallel::each(wanted.len(), |i| dir.load_graphic(wanted[i]));
+        wanted.iter().copied().zip(images).collect()
+    } else {
+        HashMap::new()
+    };
+    let mut graphic = |name: &str| {
+        debug_assert!(STOCK.contains(&name), "{name} is not read ahead");
+        read.remove(name).unwrap_or_else(|| dir.load_graphic(name))
+    };
     let mut atlas = AtlasBuilder::new(ATLAS_SIZE);
     let mut add = |img: &Image| {
         atlas
@@ -176,7 +224,7 @@ pub fn load_with(
     art.tiles = add(&prepare_tileset(tileset))?;
     // Loaded before the sheet helper below, because black is a colour here (row 0
     // is "blank") and must not be keyed out.
-    art.colors = match dir.load_graphic("colors") {
+    art.colors = match graphic("colors") {
         Ok(img) => add(&img)?,
         Err(e) => {
             log::warn!("{e}");
@@ -188,7 +236,7 @@ pub fn load_with(
         if let Some(img) = overrides.get(&name.to_ascii_lowercase()) {
             return add(img);
         }
-        match dir.load_graphic(name) {
+        match graphic(name) {
             Ok(mut img) => {
                 img.key_black_transparent();
                 add(&img)
@@ -243,6 +291,77 @@ pub fn load_with(
         }
     }
 
-    let size = atlas.size();
-    Ok((art, size, atlas.into_pixels()))
+    let (size, pixels) = atlas.into_pixels();
+    Ok((art, size, pixels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The art that ships with the game.
+    fn classic() -> AssetDirs {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/classic");
+        AssetDirs::from_roots(vec![dir])
+    }
+
+    /// Read ahead on several threads or each sheet in its turn, the atlas is
+    /// the same bytes and every sheet is in the same place: with the stock
+    /// art alone, with sheets an LVZ file replaced, and with a level's own
+    /// tileset that cannot be read.
+    #[test]
+    fn art_read_ahead_is_the_art_read_in_turn() {
+        let mut replaced = HashMap::new();
+        let made_up = |w, h, c| Image::filled(w, h, [c, 200, 30, 255]).unwrap();
+        replaced.insert("bombs".to_string(), made_up(48, 16, 1));
+        replaced.insert("super".to_string(), made_up(9, 7, 2));
+        replaced.insert("icons".to_string(), made_up(26, 24, 3));
+        replaced.insert("ship3".to_string(), made_up(80, 8, 4));
+        let none = HashMap::new();
+        // A name, a level's own tileset, and the sheets an LVZ file replaced.
+        type Case<'a> = (&'a str, Option<&'a [u8]>, &'a HashMap<String, Image>);
+        let cases: [Case; 3] = [
+            ("stock", None, &none),
+            ("replaced", None, &replaced),
+            (
+                "a tileset that is no image",
+                Some(b"not an image"),
+                &replaced,
+            ),
+        ];
+        for (name, tileset, overrides) in cases {
+            let (art_a, size_a, pixels_a) = load_as(&classic(), tileset, overrides, true).unwrap();
+            let (art_b, size_b, pixels_b) = load_as(&classic(), tileset, overrides, false).unwrap();
+            assert_eq!(format!("{art_a:?}"), format!("{art_b:?}"), "{name}");
+            assert_eq!(size_a, size_b, "{name}");
+            assert!(pixels_a == pixels_b, "{name}: the atlas differs");
+            assert!(art_a.ships.w > 0 && art_a.powerb.w > 0, "{name}");
+            // What `load_with` gives is the one read ahead.
+            let (art, size, pixels) = load_with(&classic(), tileset, overrides).unwrap();
+            assert_eq!(format!("{art:?}"), format!("{art_a:?}"), "{name}");
+            assert!(size == size_a && pixels == pixels_a, "{name}");
+        }
+        let (art, ..) = load_as(&classic(), None, &replaced, true).unwrap();
+        assert_eq!((art.bombs.w, art.bombs.h), (48, 16));
+        assert_eq!((art.icons.w, art.icons.h), (26, 24));
+        assert_eq!(
+            art.ship_sheets[2].map(|(r, side)| (r.w, side)),
+            Some((80, 4))
+        );
+    }
+
+    /// A folder with no art in it fails the same way either way: on the first
+    /// sheet the game cannot do without.
+    #[test]
+    fn missing_art_is_refused_alike_read_ahead_or_in_turn() {
+        let empty = std::env::temp_dir().join(format!("oss-art-none-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        let dir = AssetDirs::from_roots(vec![empty.clone()]);
+        let none = HashMap::new();
+        let ahead = load_as(&dir, None, &none, true).map(|_| ()).unwrap_err();
+        let in_turn = load_as(&dir, None, &none, false).map(|_| ()).unwrap_err();
+        let _ = std::fs::remove_dir(&empty);
+        assert_eq!(ahead, in_turn);
+        assert!(ahead.contains("tiles"), "{ahead}");
+    }
 }

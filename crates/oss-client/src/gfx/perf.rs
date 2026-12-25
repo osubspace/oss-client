@@ -314,7 +314,7 @@ impl Perf {
             self.frames,
         );
         log::info!(
-            "perf [{label}] {:>8} {:>7} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+            "perf [{label}] {:>8} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
             "stage",
             "n",
             "min",
@@ -330,7 +330,7 @@ impl Perf {
                 continue;
             };
             log::info!(
-                "perf [{label}] {:>8} {n:>7} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+                "perf [{label}] {:>8} {n:>7} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
                 stage.name(),
                 us(min),
                 us(med),
@@ -367,9 +367,11 @@ impl FrameWork {
     }
 }
 
-/// Microseconds as milliseconds to two places, which is the scale a frame lives at.
+/// Microseconds as milliseconds, to the microsecond they were measured in: a
+/// stage of a frame on a graphics card is a few hundredths of a millisecond,
+/// and to two places a tenth of it gained or lost does not show.
 fn us(v: u32) -> String {
-    format!("{:.2}ms", f64::from(v) / 1000.0)
+    format!("{:.3}ms", f64::from(v) / 1000.0)
 }
 
 #[cfg(test)]

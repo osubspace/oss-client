@@ -209,25 +209,47 @@ fn between_texels(len: f32, texels: u32) -> bool {
     k > 1.0 && k.is_finite() && k.fract() != 0.0
 }
 
-/// Whether a texel is wholly clear but holds a colour.
+/// Whether a texel is wholly clear but holds a colour: what [`survey`] looks
+/// for, said plainly, and what a test holds it to.
+#[cfg(test)]
 fn stray(px: &[u8; 4]) -> bool {
     px[3] == 0 && px[..3] != [0, 0, 0]
 }
 
-/// Whether a texel is neither wholly clear nor wholly opaque.
+/// Whether a texel is neither wholly clear nor wholly opaque: the other thing
+/// [`survey`] looks for.
+#[cfg(test)]
 fn partly_clear(px: &[u8; 4]) -> bool {
     px[3] != 0 && px[3] != 255
 }
 
 /// What an upload holds that the middle-scale reads care about: a clear
 /// texel with a colour, and a texel only partly clear. One pass.
+///
+/// The atlas is millions of texels and is read here on the way into every
+/// arena, so the pass is written for the processor to take several texels in
+/// an instruction: a texel is read as one number, both questions are asked
+/// of it without a branch, and a block's answers are gathered before anything
+/// is decided. A texture that has shown both is read no further.
 fn survey(rgba: &[u8]) -> (bool, bool) {
-    rgba.as_chunks::<4>()
-        .0
-        .iter()
-        .fold((false, false), |(s, p), px| {
-            (s || stray(px), p || partly_clear(px))
-        })
+    let mut found = (false, false);
+    for block in rgba.as_chunks::<4>().0.chunks(4096) {
+        let (mut strays, mut partly) = (false, false);
+        for px in block {
+            // Red in the low byte and opacity in the high one.
+            let texel = u32::from_le_bytes(*px);
+            let opacity = texel >> 24;
+            // Clear, and yet not nothing: what is left is a colour.
+            strays |= (opacity == 0) & (texel != 0);
+            // From 1 to 254.
+            partly |= opacity.wrapping_sub(1) < 254;
+        }
+        found = (found.0 | strays, found.1 | partly);
+        if found == (true, true) {
+            break;
+        }
+    }
+    found
 }
 
 /// `rgba` with every wholly clear texel black, borrowed when it already is.
@@ -372,6 +394,21 @@ impl<I> InFlight<I> {
     }
 }
 
+/// The size of one of the staging buffers a frame's globals and sprites are
+/// written into on their way to the card: room for some 5,400 sprites, four
+/// times what a busy screen at 1920x1080 draws. A frame with more is given a
+/// buffer of its own size, which is kept for the next such frame.
+///
+/// `Queue::write_buffer` makes a staging buffer for every call, copies into
+/// it, and frees it once the card has taken the copy: two buffers made and
+/// two freed for every frame drawn. The belt keeps its buffers instead, each
+/// mapped again when the card has finished with it, so a frame makes none:
+/// after the first few frames there are as many as there are frames with the
+/// card at once, and they go round. The bytes that reach the globals and the
+/// sprite buffer, and the order they arrive in before the frame's pass, are
+/// the same.
+const BELT_CHUNK: u64 = 256 * 1024;
+
 /// Which fragment entry point the sprite pipeline uses: a direct texel fetch,
 /// or `OSS_GFX_SAMPLE=sample` for the filtered read it replaced.
 ///
@@ -428,6 +465,9 @@ pub struct Renderer {
     vbuf: wgpu::Buffer,
     /// How many sprites `vbuf` holds.
     vbuf_capacity: usize,
+    /// What carries each frame's globals and sprites to their buffers: see
+    /// [`BELT_CHUNK`].
+    belt: wgpu::util::StagingBelt,
     sprites: Vec<Sprite>,
     batches: Vec<Batch>,
     pub present_mode: wgpu::PresentMode,
@@ -450,6 +490,9 @@ pub struct Renderer {
     uploaded: u64,
     /// The last frame handed to the GPU, for [`Renderer::finish`].
     last_submission: Option<wgpu::SubmissionIndex>,
+    /// A hash of everything handed to the card so far, when one is kept: see
+    /// [`Renderer::watch_input`].
+    fed: Option<u64>,
     /// What times the card's own work on a frame, on an offscreen renderer
     /// whose card can write timestamps; `None` otherwise.
     pass_timer: Option<PassTimer>,
@@ -575,9 +618,27 @@ fn write_screenshot(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) {
 }
 
 fn pixel_hash(rgba: &[u8]) -> u64 {
-    rgba.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+    hash_on(0xcbf2_9ce4_8422_2325, rgba)
+}
+
+/// FNV-1a carried on from `h` over `bytes`.
+fn hash_on(h: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(h, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
+}
+
+/// Carries the card-input hash, when one is kept, on over `parts`: see
+/// [`Renderer::watch_input`].
+fn feed(fed: &mut Option<u64>, parts: &[&[u8]]) {
+    if let Some(h) = fed.as_mut() {
+        *h = parts.iter().fold(*h, |h, part| hash_on(h, part));
+    }
+}
+
+/// `words` as bytes, for [`feed`].
+fn words<const N: usize>(words: [u32; N]) -> [[u8; 4]; N] {
+    words.map(u32::to_le_bytes)
 }
 
 #[derive(Debug)]
@@ -976,6 +1037,7 @@ impl Renderer {
             .and_then(|_| PassTimer::new(&device, &queue));
         let vbuf_capacity = 4 * 1024;
         let vbuf = Self::make_vbuf(&device, vbuf_capacity);
+        let belt = wgpu::util::StagingBelt::new(device.clone(), BELT_CHUNK);
 
         Self {
             surface,
@@ -997,6 +1059,7 @@ impl Renderer {
             textures: Slots::default(),
             vbuf,
             vbuf_capacity,
+            belt,
             sprites: Vec::new(),
             batches: Vec::new(),
             present_mode,
@@ -1007,6 +1070,7 @@ impl Renderer {
             quad_px: 0,
             uploaded: 0,
             last_submission: None,
+            fed: None,
             pass_timer,
             saving: Vec::new(),
         }
@@ -1055,10 +1119,34 @@ impl Renderer {
         }
     }
 
+    /// Keeps a hash, from now on, of everything this renderer hands the card:
+    /// every texture made, freed and uploaded, with its pixels as sent, and for
+    /// every frame its globals, its sprites, and each draw's texture, range and
+    /// shader. Two runs whose hashes agree gave the card the same work in the
+    /// same order, so with the same shaders they drew the same pictures: on
+    /// any card, and for every frame rather than the ones saved. `--bench-shots`
+    /// turns it on, to show that a change to the game's own code leaves the
+    /// card's input as it was.
+    pub fn watch_input(&mut self) {
+        self.fed.get_or_insert(0xcbf2_9ce4_8422_2325);
+    }
+
+    /// The hash [`Renderer::watch_input`] keeps, if it was asked for.
+    pub fn input_hash(&self) -> Option<u64> {
+        self.fed
+    }
+
     /// Uploads an RGBA8 texture and returns its handle.
     pub fn create_texture(&mut self, width: u32, height: u32, rgba: &[u8]) -> TextureId {
         let t = self.make_texture(width, height);
         let id = self.textures.insert(t);
+        feed(
+            &mut self.fed,
+            &[
+                b"new",
+                words([id.slot, id.generation, width, height]).as_flattened(),
+            ],
+        );
         self.update_texture(id, rgba);
         id
     }
@@ -1067,13 +1155,25 @@ impl Renderer {
     /// drawing anything; the arena change that freed them drops them in the same
     /// breath.
     pub fn free_texture(&mut self, id: TextureId) {
-        self.textures.free(id);
+        if self.textures.free(id) {
+            feed(
+                &mut self.fed,
+                &[b"free", words([id.slot, id.generation]).as_flattened()],
+            );
+        }
     }
 
     /// Replaces a texture with a new one of a different size, keeping its handle.
     pub fn recreate_texture(&mut self, id: TextureId, width: u32, height: u32, rgba: &[u8]) {
         let t = self.make_texture(width, height);
         if self.textures.replace(id, t) {
+            feed(
+                &mut self.fed,
+                &[
+                    b"resized",
+                    words([id.slot, id.generation, width, height]).as_flattened(),
+                ],
+            );
             self.update_texture(id, rgba);
         }
     }
@@ -1160,6 +1260,14 @@ impl Renderer {
             },
         );
         self.uploaded += rgba.len() as u64;
+        feed(
+            &mut self.fed,
+            &[
+                b"whole",
+                words([id.slot, id.generation, u32::from(partly)]).as_flattened(),
+                &rgba,
+            ],
+        );
         if let Some(t) = self.textures.get_mut(id) {
             t.partly_clear = partly;
         }
@@ -1228,6 +1336,23 @@ impl Renderer {
             },
         );
         self.uploaded += u64::from(w * h * 4);
+        if self.fed.is_some() {
+            feed(
+                &mut self.fed,
+                &[
+                    b"part",
+                    words([id.slot, id.generation, x, y, w, h, u32::from(partly)]).as_flattened(),
+                ],
+            );
+            // The rows as they were sent, whichever of the two forms that was.
+            for row in 0..h {
+                let at = match &fixed {
+                    Some(_) => (row * w * 4) as usize,
+                    None => offset as usize + (row * stride) as usize,
+                };
+                feed(&mut self.fed, &[&data[at..at + (w * 4) as usize]]);
+            }
+        }
         if partly && let Some(t) = self.textures.get_mut(id) {
             t.partly_clear = true;
         }
@@ -1355,25 +1480,42 @@ impl Renderer {
             time,
             _pad: [0.0; 2],
         };
-        self.queue
-            .write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
-
         if self.sprites.len() > self.vbuf_capacity {
             self.vbuf_capacity = self.sprites.len().next_power_of_two();
             self.vbuf = Self::make_vbuf(&self.device, self.vbuf_capacity);
         }
-        if !self.sprites.is_empty() {
-            self.queue
-                .write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&self.sprites));
-        }
-
-        self.perf.end(Stage::Write);
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // The globals and the sprites go to their buffers as copies at the
+        // head of the frame's own commands, from staging buffers that are
+        // kept from frame to frame: see [`BELT_CHUNK`].
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        for (buffer, bytes) in [
+            (&self.globals_buf, bytemuck::bytes_of(&globals)),
+            (&self.vbuf, bytemuck::cast_slice(&self.sprites)),
+        ] {
+            if let Some(size) = wgpu::BufferSize::new(bytes.len() as u64) {
+                self.belt
+                    .write_buffer(&mut encoder, buffer, 0, size)
+                    .copy_from_slice(bytes);
+            }
+        }
+        self.belt.finish();
+        feed(
+            &mut self.fed,
+            &[
+                b"frame",
+                bytemuck::bytes_of(&globals),
+                bytemuck::cast_slice(&self.sprites),
+            ],
+        );
+
+        self.perf.end(Stage::Write);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut drawn = 0u32;
         let stars_drawn;
+        // A copy, carried through the pass and put back after it.
+        let mut fed = self.fed;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main"),
@@ -1399,6 +1541,13 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.globals_bg, &[]);
             let starred = stars.is_some() && !self.skip_stars;
+            feed(
+                &mut fed,
+                &[
+                    words([self.config.width, self.config.height, u32::from(starred)])
+                        .as_flattened(),
+                ],
+            );
             if starred {
                 pass.set_pipeline(&self.star_pipeline);
                 pass.draw(0..3, 0..1);
@@ -1431,11 +1580,18 @@ impl Renderer {
                         pass.set_vertex_buffer(0, self.vbuf.slice(from..to));
                         pass.draw(0..6, 0..b.count);
                         drawn += 1;
+                        let texture = [b.texture.slot, b.texture.generation];
+                        feed(
+                            &mut fed,
+                            &[words([texture[0], texture[1], b.start, b.count, which])
+                                .as_flattened()],
+                        );
                     }
                 }
             }
             stars_drawn = starred;
         }
+        self.fed = fed;
         if let Some(t) = self.pass_timer.as_mut() {
             encoder.resolve_query_set(&t.set, 0..2, &t.resolved, 0);
             encoder.copy_buffer_to_buffer(&t.resolved, 0, &t.read, 0, t.read.size());
@@ -1475,6 +1631,9 @@ impl Renderer {
         });
         self.perf.end(Stage::Encode);
         let submission = self.queue.submit([encoder.finish()]);
+        // Asks for this frame's staging buffers back once the card has
+        // finished with them.
+        self.belt.recall();
         self.in_flight.push(submission.clone());
         self.last_submission = Some(submission);
         self.perf.end(Stage::Submit);
@@ -1619,6 +1778,71 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hash logged with a saved frame is FNV-1a, as it has been, and the
+    /// card-input hash is the same hash carried on from part to part: over
+    /// "ab" and then "c", "" and "d" it is the hash of "abcd". Left off, it
+    /// stays off.
+    #[test]
+    fn the_card_input_hash_carries_on_from_part_to_part() {
+        assert_eq!(
+            pixel_hash(b"a"),
+            0xaf63_dc4c_8601_ec8c,
+            "FNV-1a's own vector"
+        );
+        let mut fed = Some(pixel_hash(b"ab"));
+        feed(&mut fed, &[b"c", b"", b"d"]);
+        assert_eq!(fed, Some(pixel_hash(b"abcd")));
+        let mut off = None;
+        feed(&mut off, &[b"x"]);
+        assert_eq!(off, None);
+        assert_eq!(
+            words([1, 0x0403_0201]).as_flattened(),
+            [1, 0, 0, 0, 1, 2, 3, 4]
+        );
+    }
+
+    /// The quick survey of an upload answers as the plain questions do: for
+    /// one texel of every opacity, with and without a colour; for either kind
+    /// of texel alone at each place in a long run of plain ones, across the
+    /// blocks it is read in; with both kinds, in either order, which is where
+    /// it stops reading; and for no texels at all.
+    #[test]
+    fn the_survey_of_an_upload_is_the_plain_one() {
+        let plain = |rgba: &[u8]| {
+            let texels = rgba.as_chunks::<4>().0;
+            (texels.iter().any(stray), texels.iter().any(partly_clear))
+        };
+        for opacity in 0..=255u8 {
+            for colour in [[0, 0, 0], [0, 0, 1], [0, 1, 0], [1, 0, 0], [255, 255, 255]] {
+                let px = [colour[0], colour[1], colour[2], opacity];
+                assert_eq!(survey(&px), plain(&px), "{px:?}");
+            }
+        }
+        assert_eq!(survey(&[]), (false, false));
+        let opaque = [9, 9, 9, 255];
+        let clear = [0, 0, 0, 0];
+        let stray_one = [0, 7, 0, 0];
+        let partly_one = [7, 7, 7, 128];
+        let run: Vec<u8> = (0..9000)
+            .flat_map(|i| if i % 2 == 0 { opaque } else { clear })
+            .collect();
+        assert_eq!(survey(&run), (false, false));
+        for at in [0, 1, 4095, 4096, 4097, 8191, 8192, 8999] {
+            for (odd, wanted) in [(stray_one, (true, false)), (partly_one, (false, true))] {
+                let mut rgba = run.clone();
+                rgba[at * 4..at * 4 + 4].copy_from_slice(&odd);
+                assert_eq!(survey(&rgba), wanted, "texel {at}");
+                assert_eq!(survey(&rgba), plain(&rgba), "texel {at}");
+            }
+        }
+        for (first, second) in [(stray_one, partly_one), (partly_one, stray_one)] {
+            let mut rgba = run.clone();
+            rgba[40..44].copy_from_slice(&first);
+            rgba[8500 * 4..8500 * 4 + 4].copy_from_slice(&second);
+            assert_eq!(survey(&rgba), (true, true));
+        }
+    }
 
     /// The frame that would not stop.
     ///

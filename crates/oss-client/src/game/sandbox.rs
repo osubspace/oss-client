@@ -534,8 +534,8 @@ impl Sandbox {
             let bongs: Vec<String> = (1..=32).map(|n| format!("bong{n}")).collect();
             a.preload(&bongs.iter().map(String::as_str).collect::<Vec<_>>());
         }
-        let (art, atlas_size, atlas_pixels) = art::load(dir, tileset)?;
-        let atlas = renderer.create_texture(atlas_size, atlas_size, &atlas_pixels);
+        let (art, (width, height), atlas_pixels) = art::load(dir, tileset)?;
+        let atlas = renderer.create_texture(width, height, &atlas_pixels);
         // Turf flags sit on the map's flag tiles, numbered in file order.
         let flag_tiles = objects
             .iter()
@@ -2101,11 +2101,11 @@ impl Sandbox {
             &self.lvz.art_overrides,
         );
         match built {
-            Ok((art, size, pixels)) => {
+            Ok((art, (width, height), pixels)) => {
                 // The old atlas is nobody's now: this frame's canvases are built from
                 // `self.atlas` after this runs.
                 r.free_texture(self.atlas);
-                self.atlas = r.create_texture(size, size, &pixels);
+                self.atlas = r.create_texture(width, height, &pixels);
                 self.art = art;
                 self.map_revision += 1;
             }

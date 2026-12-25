@@ -966,16 +966,74 @@ pub(super) fn fps_line_y(statbox_bottom: f32) -> f32 {
 }
 
 /// Builds the whole-map radar image, `dim`×`dim` RGBA. Colours match Continuum's radar.
+///
+/// Shrunk (`dim` under 1024), a pixel stands for several tiles and shows the
+/// last of them that is not left out, so a thin wall is never lost. Grown, the
+/// pixel at (gx, gy) shows the tile at (gx * 1024 / dim, gy * 1024 / dim).
+///
+/// That is a million tiles or up to sixteen million pixels, on the frame an
+/// arena is entered, so neither is worked out a pixel at a time: which pixel
+/// (or tile) a column lands on is worked out once for the column, a tile's
+/// colour once for the tile id, and, grown, a row of pixels is drawn once for
+/// each row of tiles and copied to the pixel rows below it that show the same
+/// tiles. The image is the one the plain reading gives, byte for byte (see
+/// `the_radar_image_is_the_plain_one` below).
 pub fn radar_image(map: &TileMap, dim: u32) -> Vec<u8> {
-    const BG: [u8; 4] = RADAR_BG;
-    let color = radar_color;
+    const N: usize = 1024;
+    let n = dim as usize;
+    let cells = map.cells();
+    let colors: [[u8; 4]; 256] = std::array::from_fn(|id| radar_color(id as u8));
+    if cells.len() != N * N {
+        // Never so; and then the plain reading, which asks the map tile by tile.
+        return radar_image_plain(map, dim);
+    }
+    let mut out = vec![0u8; n * n * 4];
+    if n < N {
+        for px in out.as_chunks_mut::<4>().0 {
+            *px = RADAR_BG;
+        }
+        // Downsampling: draw every non-empty tile so thin walls are never lost.
+        let columns: Vec<usize> = (0..N).map(|x| x * n / N * 4).collect();
+        for (y, tiles) in cells.as_chunks::<N>().0.iter().enumerate() {
+            let row = &mut out[(y * n / N) * n * 4..][..n * 4];
+            for (&id, &at) in tiles.iter().zip(&columns) {
+                if !radar_skips(id) {
+                    row[at..at + 4].copy_from_slice(&colors[usize::from(id)]);
+                }
+            }
+        }
+    } else {
+        let columns: Vec<usize> = (0..n).map(|gx| gx * N / n).collect();
+        // The row of tiles last drawn, and the pixel row it was drawn on.
+        let mut drawn: Option<(usize, usize)> = None;
+        for gy in 0..n {
+            let y = gy * N / n;
+            let at = gy * n * 4;
+            match drawn {
+                Some((tiles, from)) if tiles == y => out.copy_within(from..from + n * 4, at),
+                _ => {
+                    let tiles = &cells[y * N..][..N];
+                    let row = out[at..at + n * 4].as_chunks_mut::<4>().0;
+                    for (px, &tx) in row.iter_mut().zip(&columns) {
+                        *px = colors[usize::from(tiles[tx])];
+                    }
+                    drawn = Some((y, at));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// [`radar_image`] as it is defined, a tile and a pixel at a time: what the
+/// quick form is held to.
+fn radar_image_plain(map: &TileMap, dim: u32) -> Vec<u8> {
     let n = dim as usize;
     let mut out = vec![0u8; n * n * 4];
     for px in out.as_chunks_mut::<4>().0 {
-        *px = BG;
+        *px = RADAR_BG;
     }
     if dim < 1024 {
-        // Downsampling: draw every non-empty tile so thin walls are never lost.
         for y in 0..1024u32 {
             let dy = (y * dim / 1024) as usize;
             for x in 0..1024u32 {
@@ -984,7 +1042,7 @@ pub fn radar_image(map: &TileMap, dim: u32) -> Vec<u8> {
                     continue;
                 }
                 let i = (dy * n + (x * dim / 1024) as usize) * 4;
-                out[i..i + 4].copy_from_slice(&color(id));
+                out[i..i + 4].copy_from_slice(&radar_color(id));
             }
         }
     } else {
@@ -993,7 +1051,7 @@ pub fn radar_image(map: &TileMap, dim: u32) -> Vec<u8> {
             for gx in 0..dim {
                 let id = map.get((gx * 1024 / dim) as i32, y as i32);
                 let i = (gy as usize * n + gx as usize) * 4;
-                out[i..i + 4].copy_from_slice(&color(id));
+                out[i..i + 4].copy_from_slice(&radar_color(id));
             }
         }
     }
@@ -1174,6 +1232,26 @@ mod tests {
         let img = radar_image(&map, 512);
         let i = (250 * 512 + 250) * 4;
         assert_eq!(&img[i..i + 4], &[90, 90, 90, 255]);
+    }
+
+    /// The quick drawing of the radar image gives the plain one's bytes: at
+    /// every size the radar takes, shrunk and grown, the smallest and the
+    /// largest allowed, sizes that divide 1024 and sizes that do not, over an
+    /// arena with every kind of tile the radar tells apart and over an empty
+    /// one.
+    #[test]
+    fn the_radar_image_is_the_plain_one() {
+        let (arena, _) = arena_with_doors(7);
+        for map in [&arena, &TileMap::empty()] {
+            for dim in [
+                64, 65, 312, 640, 1000, 1023, 1024, 1025, 1280, 1536, 1920, 2048, 2560, 4096,
+            ] {
+                assert!(
+                    radar_image(map, dim) == radar_image_plain(map, dim),
+                    "radar {dim} across"
+                );
+            }
+        }
     }
 
     /// A made-up arena: walls, safe zone, goals, flags and a scattering of doors,

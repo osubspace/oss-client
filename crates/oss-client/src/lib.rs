@@ -81,6 +81,7 @@ mod config;
 mod game;
 mod gfx;
 mod log_thread;
+mod parallel;
 
 pub use app::{Mode, Options, run, startup_lines};
 pub use cli::{asks_for_version, init_logging, options, options_with, usage, version_line};
