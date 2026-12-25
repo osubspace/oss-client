@@ -2808,6 +2808,8 @@ mod saved_password_on_the_form {
         open: Mutex<bool>,
         opened: Condvar,
         forgets_wait: bool,
+        /// Raised once a delete has begun, before it waits at the gate.
+        forgetting: std::sync::atomic::AtomicBool,
     }
 
     impl Gated {
@@ -2818,6 +2820,16 @@ mod saved_password_on_the_form {
 
         fn shut(&self) {
             *self.open.lock().expect("gate") = false;
+        }
+
+        /// Waits for a delete to be under way: asked for is not yet begun,
+        /// and on a busy machine the store's thread can be some way behind.
+        fn forget_under_way(&self) {
+            let until = Instant::now() + Duration::from_secs(20);
+            while !self.forgetting.load(std::sync::atomic::Ordering::SeqCst) {
+                assert!(Instant::now() < until, "no delete was ever begun");
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
 
         fn wait(&self) {
@@ -2851,6 +2863,8 @@ mod saved_password_on_the_form {
             self.inner.load(who)
         }
         fn forget(&self, who: &str) -> Result<(), StoreError> {
+            self.forgetting
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             if self.forgets_wait {
                 self.wait();
             }
@@ -6653,6 +6667,7 @@ mod saved_password_on_the_form {
         let choice = f.frame(&[Stroke::press(KeyCode::Space).typing(' '), enter()]);
         assert!(matches!(choice, Some(Choice::Connect(_))));
         f.back_at_once(WRONG);
+        gated.forget_under_way();
         // The program ends: the delete under way finishes, the check never
         // begins.
         remember::abandon_pending();

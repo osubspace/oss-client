@@ -188,17 +188,27 @@ fn every_texel_gets_the_same_share_of_the_screen_at_a_middle_scale() {
 
 /// A picture at a whole scale never blends, even where a quad in it is
 /// stretched to a size that is not a whole multiple of its texels, as the big
-/// radar is: that quad reads the nearest texel exactly as it always did, 1, 2,
-/// 1, 2 ... pixels wide at 1.5.
+/// radar is: that quad reads the nearest texel exactly as it always did, one
+/// whole pixel or two to each texel.
+///
+/// Stretched by 1.4, because there no pixel's centre falls on the edge between
+/// two texels: it is always at least a fourteenth of a texel away. At 1.5 every
+/// third one falls exactly there, as near to one texel as to the other, and
+/// which of the two it reads is down to the last bit of the card's arithmetic:
+/// a Mac's went the other way.
 #[test]
 fn a_whole_scale_picture_never_blends_a_stretched_quad() {
+    let k = 1.4_f32;
     for sharp in SHARP {
-        let Some(cov) = stripe_coverage(1.5, false, sharp) else {
+        let Some(cov) = stripe_coverage(k, false, sharp) else {
             return;
         };
         for (i, c) in cov.iter().enumerate() {
-            let want = if i % 2 == 0 { 1.0 } else { 2.0 };
-            assert_eq!(*c, want, "white texel {} came out {c} pixels wide", i * 3);
+            let texel = i * 3;
+            let want = (0..100)
+                .filter(|x| ((*x as f32 + 0.5) / k) as usize == texel)
+                .count() as f32;
+            assert_eq!(*c, want, "white texel {texel} came out {c} pixels wide");
         }
     }
 }
