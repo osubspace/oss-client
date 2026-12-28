@@ -55,6 +55,10 @@ pub struct Art {
     pub icondoor: Region,
     pub empburst: Region,
     pub rocket: Region,
+    /// The gun a turret is drawn as, on its host: 40 directions.
+    pub turret: Region,
+    /// Your own, inside the ring that shows where it points.
+    pub turret_sight: Region,
     /// Powerball: normal, phased and trail frames, a third each.
     pub powerb: Region,
     /// Per-ship replacement sheets from LVZ files (`ship1`..`ship8`): region and
@@ -67,7 +71,8 @@ pub struct Art {
 pub const OVERRIDABLE: &[&str] = &[
     "ships", "bullets", "bombs", "mines", "explode0", "explode1", "explode2", "warp", "exhaust",
     "goal", "flag", "prizes", "shrapnel", "warppnt", "repel", "shield", "super", "empburst",
-    "rocket", "powerb", "over1", "over2", "over3", "over4", "over5", "wall", "gradient",
+    "rocket", "powerb", "over1", "over2", "over3", "over4", "over5", "wall", "gradient", "turret",
+    "turret2",
 ];
 
 /// Whether an LVZ file named `stem` (no extension, lowercase) replaces a standard sheet.
@@ -92,6 +97,18 @@ impl Art {
         }
         self.ships
             .frame(36, 36, kind as u32 * 40 + direction as u32 % 40)
+    }
+
+    /// A turret facing `direction` (0..40), and `sighted` in its ring; `None`
+    /// where the art has no such sheet.
+    pub fn turret(&self, sighted: bool, direction: u8) -> Option<Region> {
+        let (sheet, side) = if sighted {
+            (self.turret_sight, 40)
+        } else {
+            (self.turret, 16)
+        };
+        (sheet.frame_count(side, side) >= 40)
+            .then(|| sheet.frame(side, side, direction as u32 % 40))
     }
 }
 
@@ -168,7 +185,7 @@ const STOCK: &[&str] = &[
     "colors", "ships", "bullets", "bombs", "mines", "explode0", "explode1", "explode2", "warp",
     "exhaust", "over1", "over2", "over3", "over4", "over5", "goal", "flag", "hlthbar", "gradient",
     "engyfont", "tallfont", "prizes", "shrapnel", "wall", "warppnt", "repel", "shield", "super",
-    "Icons", "icondoor", "empburst", "rocket", "powerb",
+    "Icons", "icondoor", "empburst", "rocket", "powerb", "turret", "turret2",
 ];
 
 /// [`load_with`], with the install's sheets read and decoded `ahead`, several
@@ -280,6 +297,8 @@ fn load_as(
     art.empburst = sheet("empburst", false)?;
     art.rocket = sheet("rocket", false)?;
     art.powerb = sheet("powerb", false)?;
+    art.turret = sheet("turret2", false)?;
+    art.turret_sight = sheet("turret", false)?;
     drop(sheet);
     for (k, slot) in art.ship_sheets.iter_mut().enumerate() {
         if let Some(img) = overrides.get(&format!("ship{}", k + 1)) {

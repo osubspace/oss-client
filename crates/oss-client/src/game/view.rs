@@ -853,24 +853,26 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
     let mut labels = s.labels.take();
     labels.at.clear();
     labels.text.clear();
-    for ship in &world.ships {
-        if !ship.is_alive() {
-            continue;
-        }
+    // Draws a ship, or the gun it is while it rides another as a turret, centred
+    // on a place, and keeps its name to draw that many rows down.
+    let mut draw_ship = |ship: &Ship, (x, y): (f32, f32), row: u32| {
         let is_me = ship.id == me.id;
         let cloaked = ship.is_on(toggle::CLOAK);
         if cloaked && !is_me && !xradar {
-            continue;
+            return;
         }
-        let (x, y) = c.held_ship(s, ship, alpha);
         let dir = s.drawn_direction(ship, alpha);
         let alpha_tint = if cloaked { 0.35 } else { 1.0 };
-        let region = a.ship(ship.kind, dir);
+        let region = s
+            .shown_host(ship.id)
+            .and_then(|_| a.turret(is_me, dir))
+            .unwrap_or_else(|| a.ship(ship.kind, dir));
         let start = labels.text.len();
         if !is_me && s.write_player_label(ship, &mut labels.text) {
             // Continuum puts the name and bounty at the ship's lower right, in team
             // colour (yellow for your team, blue for enemies).
             let (ux, uy) = c.world_to_ui_offset(x, y, 14.0, 10.0);
+            let uy = uy + row as f32 * 12.0;
             let col = if ship.freq == me.freq {
                 color::YELLOW
             } else {
@@ -883,6 +885,25 @@ pub fn draw_world(s: &Sandbox, c: &Canvas, ui: &Canvas, r: &mut Renderer, alpha:
             }
         }
         c.world_centered_tint(r, region, x, y, [1.0, 1.0, 1.0, alpha_tint]);
+    };
+    for ship in &world.ships {
+        // A turret is drawn with its host.
+        if !ship.is_alive() || s.shown_host(ship.id).is_some() {
+            continue;
+        }
+        let at = c.held_ship(s, ship, alpha);
+        draw_ship(ship, at, 0);
+        // Its turrets, on it and facing their own way, with their names in rows
+        // under its own (nullspace `PlayerManager::Render`, MIT).
+        let mut row = 0;
+        for id in s.riders(ship.id) {
+            if let Some(rider) = world.ship_index(id).map(|i| &world.ships[i])
+                && rider.is_alive()
+            {
+                row += u32::from(id != me.id);
+                draw_ship(rider, at, row);
+            }
+        }
     }
 
     // Not rounded here: the place is already a whole screen pixel, and

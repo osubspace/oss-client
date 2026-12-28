@@ -35,6 +35,7 @@ use super::statbox::{self, StatBox};
 use super::view::{self, Canvas, color};
 use crate::audio::Audio;
 use crate::gfx::{Renderer, StarParams, TextureId};
+use turrets::Turrets;
 
 mod arenas;
 mod commands;
@@ -43,6 +44,7 @@ mod menu;
 mod music;
 mod safety;
 mod sounds;
+mod turrets;
 
 const TICK: Duration = Duration::from_millis(10);
 /// Most sim ticks run per frame before we give up catching up (e.g. after a stall).
@@ -134,10 +136,8 @@ pub struct Sandbox {
     /// Accessibility: colour palette and extra interface scale.
     pub palette: super::palette::PaletteKind,
     pub ui_scale_extra: f32,
-    /// The ship you're attached to as a turret.
-    attached_to: Option<u16>,
-    /// Every turret in the arena: rider → host.
-    attachments: std::collections::BTreeMap<u16, u16>,
+    /// Who rides whom as a turret, you included.
+    turrets: Turrets,
     /// Players wearing a crown (king of the hill).
     crowned: std::collections::BTreeSet<u16>,
     /// When your crown runs out (world tick).
@@ -491,6 +491,7 @@ impl Sandbox {
             }
         }
         s.spectating = spectating;
+        s.read_turrets();
         s.last_ship = [own_ship, wanted]
             .into_iter()
             .find(|&k| k != SPECTATOR)
@@ -562,8 +563,7 @@ impl Sandbox {
             dropped_for_silence: false,
             jitter_left: 0.0,
             balls: Balls::default(),
-            attached_to: None,
-            attachments: Default::default(),
+            turrets: Turrets::default(),
             chat: ChatLog::default(),
             last_killed: None,
             last_killer: None,
@@ -985,11 +985,11 @@ impl Sandbox {
         if !self.spectating
             && self.me().is_alive()
             && let Some(pid) = host
-            && let Some(n) = self.net.as_mut()
         {
-            n.attach = None;
-            n.session.attach(pid);
-            n.flush();
+            // Kept until it works: the first try is before your ship is full.
+            if self.attach_refusal(pid as u16).is_none() {
+                self.attach_to(pid as u16);
+            }
         }
         // --follow: once that player is in a ship.
         let wanted = self.net.as_ref().and_then(|n| {
@@ -1027,6 +1027,7 @@ impl Sandbox {
             ticks += self.run_ticks(None, u32::MAX);
         }
         self.pump_network();
+        self.give_up_unanswered();
 
         if self.leaving && self.can_leave() {
             self.leave = true;
@@ -1118,6 +1119,11 @@ impl Sandbox {
             if self.riding_hidden_host() {
                 ship_input = ShipInput::default();
             }
+            // A turret goes where its host goes: it turns and fires, and has no
+            // engines to spend energy on (nullspace `ShipController`, MIT).
+            if self.my_host().is_some() {
+                (ship_input.forward, ship_input.backward) = (false, false);
+            }
             // Carrying a ball: Insert passes it rather than warping, and Ctrl and
             // Tab shoot it instead of their weapon unless the arena allows that
             // weapon ([`Balls::fire`](super::balls::Balls::fire)).
@@ -1154,12 +1160,12 @@ impl Sandbox {
             }
             // Ship:Turret*Penalty: hosts carrying turrets.
             for ship in &mut self.world.ships {
-                let riders = self.attachments.values().filter(|h| **h == ship.id).count();
-                ship.turrets = riders.min(u8::MAX as usize) as u8;
+                ship.turrets = self.turrets.riders(ship.id).count().min(255) as u8;
             }
             let events = self.world.step(&inputs);
             self.ease_remote_ships(&events);
-            self.turret_and_crown();
+            self.ride_hosts();
+            self.crown_timer();
             self.step_balls();
             self.handle_events(&events);
             self.report(&events);
@@ -1353,13 +1359,11 @@ impl Sandbox {
                     }
                 }
                 Action::StatBox => self.statbox.cycle(),
-                Action::Attach => self.toggle_attach(),
-                Action::DetachTurrets => {
-                    if let Some(net) = self.net.as_mut() {
-                        net.session.detach_turrets();
-                        net.flush();
-                    }
-                }
+                // F7 with any modifier is Attach, so Ctrl+F7 arrives as both;
+                // shaking your turrets off is what was meant.
+                Action::Attach if !edges.contains(&Action::DetachTurrets) => self.toggle_attach(),
+                Action::Attach => {}
+                Action::DetachTurrets => self.shake_off_turrets(),
                 // A settings file written before the page keys existed binds
                 // PgUp and PgDn with any modifier, so Shift+PgUp can arrive as
                 // both; the page is what was meant.
@@ -1676,13 +1680,12 @@ impl Sandbox {
                             self.world
                                 .add_remote_ship(pid as u16, p.ship, p.freq as u16);
                         }
+                        self.listed_turret(&p);
                         self.message(format!("{} entered arena", p.name), color::GREEN);
                     }
                 }
                 SessionEvent::PlayerLeft(pid) => {
-                    let id = pid as u16;
-                    self.attachments
-                        .retain(|rider, host| *rider != id && *host != id);
+                    self.detach(pid as u16);
                     if pid as u16 != self.me_id {
                         self.world.remove_ship(pid as u16);
                     }
@@ -1834,6 +1837,15 @@ impl Sandbox {
                         }
                     }
                     self.detach(killed as u16);
+                    // `Kill:BountyIncreaseForKill`: each client raises its own ship's
+                    // bounty, and the others read it from its reports (nullspace
+                    // `OnPlayerDeath`, MIT).
+                    if killer as u16 == self.me_id && killed != killer && bounty > 0 {
+                        let i = self.me_index();
+                        let more = self.world.settings.bounty_increase_for_kill;
+                        let mine = &mut self.world.ships[i].bounty;
+                        *mine = mine.saturating_add(more);
+                    }
                     if killed as u16 != self.me_id {
                         self.world
                             .kill_ship(killed as u16, killer as u16, &mut sim_events);
@@ -1942,26 +1954,31 @@ impl Sandbox {
                     balls.report(&p, now, &me, ball_rules, carrier, &solid);
                 }
                 SessionEvent::Attached { pid, host } => {
-                    if host >= 0 {
-                        self.attachments.insert(pid as u16, host as u16);
+                    let (rider, host) = (pid as u16, u16::try_from(host).ok());
+                    if rider == self.me_id {
+                        self.zone_attached_you(host);
                     } else {
-                        self.attachments.remove(&(pid as u16));
-                    }
-                    if pid as u16 == self.me_id {
-                        self.attached_to = (host >= 0).then_some(host as u16);
-                        let msg = match self.attached_to {
-                            Some(h) => format!("Attached to {}", self.player_name(h as i16)),
-                            None => "Detached".to_string(),
-                        };
-                        self.message(msg, color::GREEN);
+                        self.turrets.set(rider, host);
+                        // The two of you attached to each other at once, and would
+                        // hang in space: both let go.
+                        if host == Some(self.me_id) && self.my_host() == Some(rider) {
+                            self.let_go();
+                        }
                     }
                 }
-                SessionEvent::TurretsDetached { pid } => {
-                    self.attachments.retain(|_, host| *host != pid as u16);
-                    if self.attached_to == Some(pid as u16) {
-                        self.attached_to = None;
-                        self.message("Detached", color::GREEN);
+                SessionEvent::TakenOffHost { pid } => {
+                    if pid as u16 == self.me_id {
+                        self.let_go();
                     }
+                    self.turrets.set(pid as u16, None);
+                }
+                // The host shook its turrets off, or the zone did.
+                SessionEvent::TurretsDetached { pid } => {
+                    let host = pid as u16;
+                    if self.my_host() == Some(host) {
+                        self.let_go();
+                    }
+                    self.turrets.free_riders(host);
                 }
                 SessionEvent::Crown { on, ticks, pid } => {
                     let me = self.me_id;
@@ -2120,28 +2137,6 @@ impl Sandbox {
             .map_or_else(|| "?".to_string(), |p| p.name.clone())
     }
 
-    /// F7: attach to the stat box's selected player, or detach if attached.
-    fn toggle_attach(&mut self) {
-        let target = if self.attached_to.is_some() {
-            -1
-        } else {
-            match self.statbox.selected().filter(|&p| p != self.me_id as i16) {
-                Some(p) => p,
-                None => {
-                    self.message(
-                        "Select a teammate in the stat box first (Page Up/Down).",
-                        color::YELLOW,
-                    );
-                    return;
-                }
-            }
-        };
-        if let Some(net) = self.net.as_mut() {
-            net.session.attach(target);
-            net.flush();
-        }
-    }
-
     /// Whether player `pid` shows as a flagger on the radar: carrying flags (when
     /// `Flag:FlaggerOnRadar` is set) or a ball (always, as in nullspace).
     pub(super) fn radar_flagger(&self, pid: u16) -> bool {
@@ -2163,51 +2158,8 @@ impl Sandbox {
             .map(|d| (d.wrapping_sub(self.world.tick) as i32).max(0) as f32 / 100.0)
     }
 
-    /// `pid` was killed or changed ship or freq: it leaves its host and its
-    /// turrets leave it, you included either way, as the original client does
-    /// (nullspace `DetachPlayer` and `DetachAllChildren`, MIT). The server sends
-    /// nothing for these, so this side has to follow on its own.
-    fn detach(&mut self, pid: u16) {
-        detach_from(
-            &mut self.attachments,
-            &mut self.attached_to,
-            self.me_id,
-            pid,
-        );
-    }
-
-    /// Riding as a turret on a host hidden for silence.
-    fn riding_hidden_host(&self) -> bool {
-        self.attached_to
-            .and_then(|h| self.world.ship_index(h))
-            .is_some_and(|h| !self.world.ships[h].is_alive())
-    }
-
-    /// Rides on the host while attached; reports your crown running out.
-    fn turret_and_crown(&mut self) {
-        if let Some(host) = self.attached_to {
-            match self.world.ship_index(host) {
-                Some(h) if self.world.ships[h].is_alive() => {
-                    let (pos, vel) = (self.world.ships[h].pos, self.world.ships[h].vel);
-                    let i = self.me_index();
-                    let me = &mut self.world.ships[i];
-                    me.pos = pos;
-                    me.vel = vel;
-                }
-                // Hidden for silence: still attached, as far as the server knows.
-                // Stay where you were, not moved by the tick or your keys, until
-                // it is heard from again; nothing is sent meanwhile. A host killed
-                // or changing ship or freq is let go of where that is handled.
-                Some(_) => {
-                    let i = self.me_index();
-                    let me = &mut self.world.ships[i];
-                    me.pos = me.prev_pos;
-                    me.vel = Default::default();
-                }
-                // Gone: the server detaches us; stop following meanwhile.
-                None => self.attached_to = None,
-            }
-        }
+    /// Reports your crown running out.
+    fn crown_timer(&mut self) {
         if let Some(d) = self.crown_deadline
             && (self.world.tick.wrapping_sub(d) as i32) >= 0
         {
@@ -2254,7 +2206,7 @@ impl Sandbox {
             vx: v.x,
             vy: v.y,
             direction: me.direction(),
-            can_play: me.is_alive() && !self.spectating,
+            can_play: me.is_alive() && !self.spectating && self.my_host().is_none(),
         }
     }
 
@@ -2483,7 +2435,7 @@ impl Sandbox {
             self.lvz.objects().len(),
             self.lvz.images.len(),
             self.crowned.len(),
-            self.attachments.len(),
+            self.turrets.len(),
         );
         self.arena_change = true;
         self.safety_left = 0;
@@ -2511,8 +2463,7 @@ impl Sandbox {
         self.flags = Flags::new(Vec::new());
         self.flag_deadline = None;
         self.balls = Balls::default();
-        self.attached_to = None;
-        self.attachments.clear();
+        self.turrets.clear();
         self.crowned.clear();
         self.crown_deadline = None;
         self.effects.clear();
@@ -2579,6 +2530,7 @@ impl Sandbox {
         );
         self.ball_rules = BallRules::from_arena(&world.settings);
         self.world = world;
+        self.read_turrets();
         self.drawn.clear();
         self.spectating = own_ship == SPECTATOR;
         self.spec_follow = None;
@@ -2712,18 +2664,18 @@ impl Sandbox {
     /// offset in one frame, and the offset built up meanwhile came back in one
     /// frame when you let go.
     fn ease_remote_ships(&mut self, events: &[Event]) {
+        let host = self.my_host();
         let Self {
             world,
             drawn,
             drawn_ids,
             me_id,
-            attached_to,
             ..
         } = self;
         keep_drawn(drawn, drawn_ids, &world.ships, *me_id);
         for ship in world.ships.iter().filter(|s| drawn_apart(s, *me_id)) {
             let turn = world.settings.ships[ship.kind as usize % 8].initial_rotation;
-            let step = drawn_step(ship, events, *attached_to == Some(ship.id));
+            let step = drawn_step(ship, events, host == Some(ship.id));
             drawn
                 .entry(ship.id)
                 .or_insert_with(|| DrawnShip::new(ship.rotation))
@@ -3422,20 +3374,6 @@ impl FpsCounter {
     }
 }
 
-/// [`Sandbox::detach`]: `pid` leaves its host and its turrets leave it, in the
-/// turret table (rider to host) and in your own `attached_to`.
-fn detach_from(
-    attachments: &mut std::collections::BTreeMap<u16, u16>,
-    attached_to: &mut Option<u16>,
-    me: u16,
-    pid: u16,
-) {
-    attachments.retain(|rider, host| *rider != pid && *host != pid);
-    if pid == me || *attached_to == Some(pid) {
-        *attached_to = None;
-    }
-}
-
 /// Sends a chat line the player typed, and says whether it changed their own
 /// password at the zone ([`chat::changes_own_password`]). The game sets
 /// [`Sandbox::password_changed`] from the answer, and the app deletes the
@@ -3454,8 +3392,8 @@ pub(crate) fn send_chat_line(
 
 #[cfg(test)]
 mod tests {
+    use super::spawn_area;
     use super::view::lerp_direction;
-    use super::{detach_from, spawn_area};
     use oss_proto::settings::{ClientSettings, SpawnPosition};
 
     #[test]
@@ -3476,30 +3414,6 @@ mod tests {
         assert_eq!(spawn_area(&cs, 0), Some(((100, 200), 5)));
         assert_eq!(spawn_area(&cs, 1), Some(((512, 900), 10)));
         assert_eq!(spawn_area(&cs, 2), Some(((100, 200), 5)));
-    }
-
-    /// A player killed or changing ship or freq leaves its host and its turrets
-    /// leave it; you leave yours when you are that player or its rider.
-    #[test]
-    fn detaching_a_player_frees_its_host_and_its_riders() {
-        // Rider -> host: 5 rides 7, 6 rides 7, you (1) ride 7, 8 rides 9.
-        let table = || std::collections::BTreeMap::from([(5, 7), (6, 7), (1, 7), (8, 9)]);
-        let (mut t, mut me) = (table(), Some(7));
-        detach_from(&mut t, &mut me, 1, 7);
-        assert_eq!(
-            t,
-            std::collections::BTreeMap::from([(8, 9)]),
-            "the host's riders go"
-        );
-        assert_eq!(me, None);
-        let (mut t, mut me) = (table(), Some(7));
-        detach_from(&mut t, &mut me, 1, 5);
-        assert_eq!(t.len(), 3, "one rider goes");
-        assert_eq!(me, Some(7), "you stay on");
-        let (mut t, mut me) = (table(), Some(7));
-        detach_from(&mut t, &mut me, 1, 1);
-        assert_eq!(me, None, "you, killed or changing, let go");
-        assert!(!t.contains_key(&1));
     }
 
     /// The drawn ships kept each tick are exactly those the world's own ship

@@ -772,11 +772,19 @@ fn draw_radar(s: &mut Sandbox, c: &Canvas, r: &mut Renderer) {
     let blink = (s.clock * 2.5).fract() < 0.5;
     let xradar = s.xradar();
     for ship in &s.world.ships {
-        if !ship.is_alive() {
+        // A turret has no mark of its own: its host's is for both.
+        if !ship.is_alive() || s.shown_host(ship.id).is_some() {
             continue;
         }
         let is_me = ship.id == me.id;
-        if (is_me && !blink) || (!is_me && ship.is_on(toggle::STEALTH) && !xradar) {
+        // A turret without stealth gives its host away (nullspace `Radar`, MIT).
+        let stealthy = |id| {
+            let i = s.world.ship_index(id);
+            i.is_none_or(|i| s.world.ships[i].is_on(toggle::STEALTH))
+        };
+        let hidden =
+            ship.freq != me.freq && !xradar && stealthy(ship.id) && s.riders(ship.id).all(stealthy);
+        if (is_me && !blink) || hidden {
             continue;
         }
         let (x, y) = ship.pos.to_f32();

@@ -427,6 +427,11 @@ pub struct Player {
     pub losses: i16,
     /// Flags carried.
     pub flags: i16,
+    /// The host this player rides as a turret, or -1, as far as the zone has said.
+    /// The zone says nothing when a death, or a change of ship or freq, ends a
+    /// ride, so those end it here too. Your own is not to be trusted: not every
+    /// zone tells you of it.
+    pub attached_to: i16,
     /// Last position received (pixels, pixels/10 s), if any.
     pub position: Option<RemotePosition>,
 }
@@ -612,6 +617,11 @@ pub enum SessionEvent {
     Attached {
         pid: i16,
         host: i16,
+    },
+    /// The zone took `pid`, who is you or a replay's recorder, off the host it
+    /// rides (S2C `0x0E` naming nobody).
+    TakenOffHost {
+        pid: i16,
     },
     /// Everyone attached to `pid` was detached (S2C `0x15`).
     TurretsDetached {
@@ -1428,9 +1438,35 @@ impl Session {
         self.state = State::EnteringArena;
     }
 
+    /// Everyone riding `host` is off it.
+    fn free_riders(&mut self, host: i16) {
+        for p in self.players.values_mut().filter(|p| p.attached_to == host) {
+            p.attached_to = -1;
+        }
+    }
+
+    /// `pid` is off its host, and its turrets are off it.
+    fn end_rides(&mut self, pid: i16) {
+        if let Some(p) = self.players.get_mut(&pid) {
+            p.attached_to = -1;
+        }
+        self.free_riders(pid);
+    }
+
     fn handle_packet(&mut self, now_ms: u64, data: &[u8]) {
         if let Some(r) = self.recorder.as_mut() {
             r.server_packet(now_ms, data);
+        }
+        // Too short to name a host: you are off yours (nullspace
+        // `OnCreateTurretLink`, MIT).
+        if data.first() == Some(&s2c::kind::TURRET) && data.len() < s2c::Turret::LEN {
+            if let Some(pid) = self.pid {
+                if let Some(p) = self.players.get_mut(&pid) {
+                    p.attached_to = -1;
+                }
+                self.events.push_back(SessionEvent::TakenOffHost { pid });
+            }
+            return;
         }
         let packet = match S2CPacket::decode(data) {
             Ok(p) => p,
@@ -1558,6 +1594,7 @@ impl Session {
                         wins: d.wins,
                         losses: d.losses,
                         flags: d.flags_carried,
+                        attached_to: d.attached_to,
                         position: None,
                     };
                     let pid = p.pid;
@@ -1567,6 +1604,7 @@ impl Session {
                 }
             }
             S2CPacket::PlayerLeaving(p) => {
+                self.end_rides(p.pid);
                 self.players.remove(&p.pid);
                 self.last_report.remove(&p.pid);
                 self.events.push_back(SessionEvent::PlayerLeft(p.pid));
@@ -1692,13 +1730,20 @@ impl Session {
                 freq: g.freq,
                 points: g.points,
             }),
-            S2CPacket::Turret(t) => self.events.push_back(SessionEvent::Attached {
-                pid: t.pid,
-                host: t.host,
-            }),
-            S2CPacket::TurretKickoff(t) => self
-                .events
-                .push_back(SessionEvent::TurretsDetached { pid: t.pid }),
+            S2CPacket::Turret(t) => {
+                if let Some(p) = self.players.get_mut(&t.pid) {
+                    p.attached_to = t.host;
+                }
+                self.events.push_back(SessionEvent::Attached {
+                    pid: t.pid,
+                    host: t.host,
+                });
+            }
+            S2CPacket::TurretKickoff(t) => {
+                self.free_riders(t.pid);
+                self.events
+                    .push_back(SessionEvent::TurretsDetached { pid: t.pid });
+            }
             S2CPacket::Bricks(b) => self.events.push_back(SessionEvent::Bricks(b.bricks)),
             S2CPacket::Koth(k) => self.events.push_back(SessionEvent::Crown {
                 on: k.action != 0,
@@ -1786,6 +1831,7 @@ impl Session {
             }
             S2CPacket::ShipChange(c) => {
                 let ship = (c.ship as u8).min(SPECTATOR);
+                self.end_rides(c.pid);
                 if let Some(p) = self.players.get_mut(&c.pid) {
                     p.ship = ship;
                     p.freq = c.freq;
@@ -1803,6 +1849,7 @@ impl Session {
                 });
             }
             S2CPacket::FreqChange(c) => {
+                self.end_rides(c.pid);
                 if let Some(p) = self.players.get_mut(&c.pid) {
                     p.freq = c.freq;
                 }
@@ -1814,6 +1861,7 @@ impl Session {
             S2CPacket::Kill(k) => {
                 // Score the kill the way Continuum clients do: the killer gets the
                 // bounty as points and a win, the killed a loss and drops its flags.
+                self.end_rides(k.killed);
                 if let Some(p) = self.players.get_mut(&k.killed) {
                     p.losses = p.losses.saturating_add(1);
                     p.flags = 0;
@@ -3217,6 +3265,54 @@ fn challenge_line(key: u32, state: Challenge) -> String {
 mod tests {
     use super::*;
 
+    /// Who rides whom is known from the list of players on arriving and kept up
+    /// with everything that ends a ride, said by the zone or not: a game that
+    /// starts later, once the map is in, must not begin with a ride that is over.
+    #[test]
+    fn who_rides_whom_is_kept_up() {
+        let mut s = Session::new(SessionConfig::default(), 0, 1);
+        s.state = State::Playing;
+        s.pid = Some(4);
+        let mut list = Vec::new();
+        for (pid, attached_to) in [(5, 7), (6, 7), (7, -1), (8, 9), (9, -1)] {
+            oss_proto::common::PlayerData {
+                pid,
+                attached_to,
+                ..Default::default()
+            }
+            .write(&mut list);
+        }
+        let of = |s: &Session| [5, 6, 7, 8, 9].map(|p| s.player(p).map_or(-9, |p| p.attached_to));
+        let mut after = |packet: &[u8]| {
+            s.handle_packet(0, &list);
+            assert_eq!(of(&s), [7, 7, -1, 9, -1]);
+            s.handle_packet(0, packet);
+            of(&s)
+        };
+        use s2c::kind;
+        assert_eq!(after(&[kind::TURRET, 5, 0, 9, 0]), [9, 7, -1, 9, -1]);
+        assert_eq!(after(&[kind::TURRET, 5, 0, 0xFF, 0xFF]), [-1, 7, -1, 9, -1]);
+        assert_eq!(after(&[kind::TURRET_KICKOFF, 7, 0]), [-1, -1, -1, 9, -1]);
+        assert_eq!(after(&[kind::PLAYER_LEAVING, 7, 0]), [-1, -1, -9, 9, -1]);
+        let died = |pid| [kind::KILL, 0, 9, 0, pid, 0, 0, 0, 0, 0];
+        assert_eq!(after(&died(5)), [-1, 7, -1, 9, -1]);
+        assert_eq!(after(&died(7)), [-1, -1, -1, 9, -1]);
+        assert_eq!(
+            after(&[kind::FREQ_CHANGE, 7, 0, 3, 0, 0xFF]),
+            [-1, -1, -1, 9, -1]
+        );
+        assert_eq!(
+            after(&[kind::SHIP_CHANGE, 2, 8, 0, 0, 0]),
+            [7, 7, -1, -1, -1]
+        );
+        s.events.clear();
+        s.handle_packet(0, &[kind::TURRET, 0xFF, 0xFF]);
+        assert!(matches!(
+            s.events.front(),
+            Some(SessionEvent::TakenOffHost { pid: 4 })
+        ));
+    }
+
     /// This thread's log lines while `f` runs, for the tests that check what is
     /// logged. Other threads' lines are dropped, so tests running alongside do
     /// not show up in each other's captures.
@@ -3420,6 +3516,7 @@ mod tests {
                 wins: 0,
                 losses: 0,
                 flags: 0,
+                attached_to: -1,
                 position: None,
             },
         );
@@ -3452,6 +3549,7 @@ mod tests {
             wins: 0,
             losses: 0,
             flags: 0,
+            attached_to: -1,
             position: None,
         }
     }

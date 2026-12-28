@@ -937,6 +937,7 @@ mod tests {
                 wins: 0,
                 losses: 0,
                 flags: 0,
+                attached_to: -1,
                 position: None,
             },
         );
